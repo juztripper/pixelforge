@@ -128,10 +128,12 @@ local toggleButton = toolbar:CreateButton(
 	"rbxassetid://127445541434435"
 )
 
+-- 3rd arg (InitialEnabledShouldOverrideRestore) = true so the dock always starts
+-- closed on Studio launch, regardless of whether the user left it open last session.
 local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Right,
+	Enum.InitialDockState.Left,
 	false,
-	false,
+	true,
 	320,
 	720,
 	280,
@@ -1762,5 +1764,129 @@ plugin.Unloading:Connect(function()
 		pcall(function() state.lastEditableImage:Destroy() end)
 	end
 end)
+
+-- =====================================================================
+-- First-run welcome dialog
+-- =====================================================================
+
+local WELCOME_SETTING = SETTING_PREFIX .. "WelcomeShown"
+
+local function showWelcomeDialog()
+	local info = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		true, true,
+		500, 380, 420, 320
+	)
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeWelcome", info)
+	w.Title = "Welcome to PixelForge"
+	w.Name = "PixelForgeWelcome"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 20)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 20)
+	pad.PaddingRight = UDim.new(0, 20)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 12)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 20
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+	title.TextWrapped = true
+	title.Text = "Thank you for purchasing PixelForge!"
+	title.Size = UDim2.new(1, 0, 0, 26)
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	local subtitle = Instance.new("TextLabel")
+	subtitle.BackgroundTransparency = 1
+	subtitle.Font = Enum.Font.Gotham
+	subtitle.TextSize = 13
+	subtitle.TextColor3 = Color3.fromRGB(180, 180, 200)
+	subtitle.TextXAlignment = Enum.TextXAlignment.Center
+	subtitle.TextWrapped = true
+	subtitle.Text = "We hope you enjoy creating icons with it."
+	subtitle.Size = UDim2.new(1, 0, 0, 20)
+	subtitle.LayoutOrder = 2
+	subtitle.Parent = bg
+
+	local card = Instance.new("Frame")
+	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BorderSizePixel = 0
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.LayoutOrder = 3
+	corner(card, 6)
+	stroke(card, Color3.fromRGB(180, 140, 60), 1)
+	card.Parent = bg
+
+	local cardPad = Instance.new("UIPadding")
+	cardPad.PaddingTop = UDim.new(0, 12)
+	cardPad.PaddingBottom = UDim.new(0, 12)
+	cardPad.PaddingLeft = UDim.new(0, 14)
+	cardPad.PaddingRight = UDim.new(0, 14)
+	cardPad.Parent = card
+
+	local cardList = Instance.new("UIListLayout")
+	cardList.Padding = UDim.new(0, 6)
+	cardList.SortOrder = Enum.SortOrder.LayoutOrder
+	cardList.Parent = card
+
+	local heading = Instance.new("TextLabel")
+	heading.BackgroundTransparency = 1
+	heading.Font = Enum.Font.GothamBold
+	heading.TextSize = 13
+	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
+	heading.TextXAlignment = Enum.TextXAlignment.Left
+	heading.TextWrapped = true
+	heading.Text = "Important — enable this Studio Beta:"
+	heading.Size = UDim2.new(1, 0, 0, 18)
+	heading.Parent = card
+
+	local body = Instance.new("TextLabel")
+	body.BackgroundTransparency = 1
+	body.Font = Enum.Font.Gotham
+	body.TextSize = 13
+	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextXAlignment = Enum.TextXAlignment.Left
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.TextWrapped = true
+	body.Text = "Open  File → Beta Features  and enable\n\"Allow CreateAssetAsync to be used in Studio\", then restart Studio.\n\nWithout this beta enabled, the Upload to Roblox button will not work."
+	body.Size = UDim2.new(1, 0, 0, 0)
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.Parent = card
+
+	local btn = makeButton("Got it", bg)
+	btn.LayoutOrder = 4
+	btn.Size = UDim2.new(0, 140, 0, 36)
+	btn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	btn.MouseButton1Click:Connect(function()
+		w:Destroy()
+	end)
+end
+
+do
+	local ok, shown = pcall(function() return plugin:GetSetting(WELCOME_SETTING) end)
+	if not ok or not shown then
+		pcall(function() plugin:SetSetting(WELCOME_SETTING, true) end)
+		task.delay(0.5, function()
+			pcall(showWelcomeDialog)
+		end)
+	end
+end
 
 setStatus("Ready. Select a model and click 'Center camera on selection'.")
