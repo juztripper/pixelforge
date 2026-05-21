@@ -1,0 +1,10 @@
+# Force LF line endings on text files so the repo is portable across OSes.
+# Especially important: build.sh would break on macOS with CRLF line endings.
+* text=auto eol=lf
+
+# Treat .rbxmx/.rbxm as binary even though it's XML — Rojo's output should not
+# be diffed or normalized.
+*.rbxmx binary
+*.rbxm binary
+*.rbxl binary
+*.rbxlx binary
