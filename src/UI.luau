@@ -52,6 +52,34 @@ local function makeButton(text: string, parent: Instance, color: Color3?)
 	return b
 end
 
+-- Decorate a button with an icon glyph on the left edge. UIPadding pushes the
+-- button's text right so it doesn't overlap the icon (text remains centered
+-- inside the padded area). The icon itself is a child of the button so it
+-- inherits the same padding; we cancel that with a negative X offset so the
+-- icon still sits at the button's true left edge.
+local function addLeftIcon(button: GuiButton, assetId: string, opts: { size: number?, color: Color3?, leftInset: number?, gap: number? }?)
+	opts = opts or {}
+	local size = (opts :: any).size or 16
+	local inset = (opts :: any).leftInset or 8
+	local gap = (opts :: any).gap or 6
+	local padLeft = inset + size + gap
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, padLeft)
+	pad.Parent = button
+
+	local img = Instance.new("ImageLabel")
+	img.BackgroundTransparency = 1
+	img.Image = "rbxassetid://" .. assetId
+	img.ImageColor3 = (opts :: any).color or Color3.fromRGB(240, 240, 240)
+	img.Size = UDim2.fromOffset(size, size)
+	img.AnchorPoint = Vector2.new(0, 0.5)
+	img.Position = UDim2.new(0, inset - padLeft, 0.5, 0)
+	img.ZIndex = button.ZIndex + 1
+	img.Parent = button
+	return img
+end
+
 local function makeTextBox(default: string, parent: Instance, width: number?)
 	local tb = Instance.new("TextBox")
 	tb.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
@@ -391,6 +419,7 @@ local UI = {
 	stroke = stroke,
 	makeLabel = makeLabel,
 	makeButton = makeButton,
+	addLeftIcon = addLeftIcon,
 	makeTextBox = makeTextBox,
 	makeSection = makeSection,
 	makeCycle = makeCycle,

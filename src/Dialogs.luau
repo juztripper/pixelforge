@@ -242,4 +242,408 @@ function Dialogs.showWelcome(plugin, ui)
 	end)
 end
 
+-- Changelog dialog shown after a version bump (gated by the caller against the
+-- plugin's LastSeenVersion setting — see init.server.luau). Entries are the
+-- newest-first list returned by `Changelog.entriesSince(lastSeen)`; each one
+-- has a version string, an optional date, and a list of human-readable bullets.
+function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
+	local corner = ui.corner
+	local stroke = ui.stroke
+	local makeButton = ui.makeButton
+
+	-- Height is sized for a typical one-entry changelog. The scroller's
+	-- AutomaticCanvasSize means longer changelogs (more versions accumulated)
+	-- just scroll — bump H here if multi-entry releases become the norm.
+	local W, H = 500, 340
+	local info = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		true, true,
+		W, H, W, H
+	)
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeChangelog", info)
+	w.Title = "What's new in PixelForge"
+	w.Name = "PixelForgeChangelog"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 20)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 20)
+	pad.PaddingRight = UDim.new(0, 20)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 10)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 20
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+	title.TextWrapped = true
+	title.Text = "What's new in PixelForge"
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	local subtitle = Instance.new("TextLabel")
+	subtitle.BackgroundTransparency = 1
+	subtitle.Font = Enum.Font.Gotham
+	subtitle.TextSize = 12
+	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
+	subtitle.TextXAlignment = Enum.TextXAlignment.Center
+	subtitle.TextWrapped = true
+	subtitle.Text = "Now on version " .. currentVersion
+	subtitle.Size = UDim2.new(1, 0, 0, 0)
+	subtitle.AutomaticSize = Enum.AutomaticSize.Y
+	subtitle.LayoutOrder = 2
+	subtitle.Parent = bg
+
+	-- Scrolling content area: long changelogs across multiple versions still
+	-- fit, and very short ones don't pad awkwardly because the canvas grows to
+	-- match its children.
+	local scroller = Instance.new("ScrollingFrame")
+	scroller.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	scroller.BorderSizePixel = 0
+	scroller.Size = UDim2.new(1, 0, 1, -140)
+	scroller.CanvasSize = UDim2.new()
+	scroller.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroller.ScrollBarThickness = 6
+	scroller.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+	scroller.LayoutOrder = 3
+	corner(scroller, 6)
+	stroke(scroller, Color3.fromRGB(60, 62, 75), 1)
+	scroller.Parent = bg
+
+	local scrollerPad = Instance.new("UIPadding")
+	scrollerPad.PaddingTop = UDim.new(0, 12)
+	scrollerPad.PaddingBottom = UDim.new(0, 12)
+	scrollerPad.PaddingLeft = UDim.new(0, 14)
+	scrollerPad.PaddingRight = UDim.new(0, 14)
+	scrollerPad.Parent = scroller
+
+	local scrollList = Instance.new("UIListLayout")
+	scrollList.Padding = UDim.new(0, 14)
+	scrollList.SortOrder = Enum.SortOrder.LayoutOrder
+	scrollList.Parent = scroller
+
+	for idx, entry in entries do
+		local section = Instance.new("Frame")
+		section.BackgroundTransparency = 1
+		section.Size = UDim2.new(1, 0, 0, 0)
+		section.AutomaticSize = Enum.AutomaticSize.Y
+		section.LayoutOrder = idx
+		section.Parent = scroller
+
+		local sectionList = Instance.new("UIListLayout")
+		sectionList.Padding = UDim.new(0, 4)
+		sectionList.SortOrder = Enum.SortOrder.LayoutOrder
+		sectionList.Parent = section
+
+		local heading = Instance.new("TextLabel")
+		heading.BackgroundTransparency = 1
+		heading.Font = Enum.Font.GothamBold
+		heading.TextSize = 14
+		heading.TextColor3 = Color3.fromRGB(220, 180, 100)
+		heading.TextXAlignment = Enum.TextXAlignment.Left
+		heading.TextWrapped = true
+		local headingText = "v" .. entry.version
+		if entry.date and entry.date ~= "" then
+			headingText = headingText .. "  —  " .. entry.date
+		end
+		heading.Text = headingText
+		heading.Size = UDim2.new(1, 0, 0, 0)
+		heading.AutomaticSize = Enum.AutomaticSize.Y
+		heading.LayoutOrder = 1
+		heading.Parent = section
+
+		for ci, change in entry.changes do
+			local line = Instance.new("TextLabel")
+			line.BackgroundTransparency = 1
+			line.Font = Enum.Font.Gotham
+			line.TextSize = 13
+			line.TextColor3 = Color3.fromRGB(220, 220, 230)
+			line.TextXAlignment = Enum.TextXAlignment.Left
+			line.TextYAlignment = Enum.TextYAlignment.Top
+			line.TextWrapped = true
+			line.Text = "•  " .. change
+			line.Size = UDim2.new(1, 0, 0, 0)
+			line.AutomaticSize = Enum.AutomaticSize.Y
+			line.LayoutOrder = 1 + ci
+			line.Parent = section
+		end
+	end
+
+	local closeBtn = makeButton("Got it", bg)
+	closeBtn.LayoutOrder = 4
+	closeBtn.Size = UDim2.new(0, 140, 0, 36)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	closeBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+	end)
+end
+
+-- About dialog opened from the status-bar ⓘ button. Shows version, author,
+-- support contact, the CreateAssetAsync beta reminder, and third-party icon
+-- attribution. `opts.onViewChangelog` is invoked when the user clicks the
+-- "View changelog" button — the caller wires this back to Dialogs.showChangelog
+-- so changelog state lives in one place (Changelog.luau via init.server.luau).
+function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())? })
+	local corner = ui.corner
+	local stroke = ui.stroke
+	local makeButton = ui.makeButton
+
+	local W, H = 460, 360
+	local info = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		true, true,
+		W, H, W, H
+	)
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeAbout", info)
+	w.Title = "About PixelForge"
+	w.Name = "PixelForgeAbout"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 20)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 20)
+	pad.PaddingRight = UDim.new(0, 20)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 10)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 20
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+	title.TextWrapped = true
+	title.Text = "PixelForge - Icon Tool"
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	local subtitle = Instance.new("TextLabel")
+	subtitle.BackgroundTransparency = 1
+	subtitle.Font = Enum.Font.Gotham
+	subtitle.TextSize = 13
+	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
+	subtitle.TextXAlignment = Enum.TextXAlignment.Center
+	subtitle.TextWrapped = true
+	subtitle.Text = "Version " .. opts.version .. "  ·  Made by Ripper"
+	subtitle.Size = UDim2.new(1, 0, 0, 0)
+	subtitle.AutomaticSize = Enum.AutomaticSize.Y
+	subtitle.LayoutOrder = 2
+	subtitle.Parent = bg
+
+	-- Beta reminder card (matches the welcome dialog's amber style).
+	local betaCard = Instance.new("Frame")
+	betaCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	betaCard.BorderSizePixel = 0
+	betaCard.Size = UDim2.new(1, 0, 0, 0)
+	betaCard.AutomaticSize = Enum.AutomaticSize.Y
+	betaCard.LayoutOrder = 3
+	corner(betaCard, 6)
+	stroke(betaCard, Color3.fromRGB(180, 140, 60), 1)
+	betaCard.Parent = bg
+
+	local betaPad = Instance.new("UIPadding")
+	betaPad.PaddingTop = UDim.new(0, 10)
+	betaPad.PaddingBottom = UDim.new(0, 10)
+	betaPad.PaddingLeft = UDim.new(0, 12)
+	betaPad.PaddingRight = UDim.new(0, 12)
+	betaPad.Parent = betaCard
+
+	local betaList = Instance.new("UIListLayout")
+	betaList.Padding = UDim.new(0, 4)
+	betaList.SortOrder = Enum.SortOrder.LayoutOrder
+	betaList.Parent = betaCard
+
+	local betaHead = Instance.new("TextLabel")
+	betaHead.BackgroundTransparency = 1
+	betaHead.Font = Enum.Font.GothamBold
+	betaHead.TextSize = 12
+	betaHead.TextColor3 = Color3.fromRGB(220, 180, 100)
+	betaHead.TextXAlignment = Enum.TextXAlignment.Left
+	betaHead.TextWrapped = true
+	betaHead.Text = "Upload requires a Studio Beta"
+	betaHead.Size = UDim2.new(1, 0, 0, 0)
+	betaHead.AutomaticSize = Enum.AutomaticSize.Y
+	betaHead.LayoutOrder = 1
+	betaHead.Parent = betaCard
+
+	local betaBody = Instance.new("TextLabel")
+	betaBody.BackgroundTransparency = 1
+	betaBody.Font = Enum.Font.Gotham
+	betaBody.TextSize = 12
+	betaBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	betaBody.TextXAlignment = Enum.TextXAlignment.Left
+	betaBody.TextYAlignment = Enum.TextYAlignment.Top
+	betaBody.TextWrapped = true
+	betaBody.Text = "File → Beta Features → enable \"Allow CreateAssetAsync to be used in Studio\", then restart Studio."
+	betaBody.Size = UDim2.new(1, 0, 0, 0)
+	betaBody.AutomaticSize = Enum.AutomaticSize.Y
+	betaBody.LayoutOrder = 2
+	betaBody.Parent = betaCard
+
+	-- Support / contact card.
+	local supportCard = Instance.new("Frame")
+	supportCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	supportCard.BorderSizePixel = 0
+	supportCard.Size = UDim2.new(1, 0, 0, 0)
+	supportCard.AutomaticSize = Enum.AutomaticSize.Y
+	supportCard.LayoutOrder = 4
+	corner(supportCard, 6)
+	stroke(supportCard, Color3.fromRGB(60, 62, 75), 1)
+	supportCard.Parent = bg
+
+	local supportPad = Instance.new("UIPadding")
+	supportPad.PaddingTop = UDim.new(0, 10)
+	supportPad.PaddingBottom = UDim.new(0, 10)
+	supportPad.PaddingLeft = UDim.new(0, 12)
+	supportPad.PaddingRight = UDim.new(0, 12)
+	supportPad.Parent = supportCard
+
+	local supportList = Instance.new("UIListLayout")
+	supportList.Padding = UDim.new(0, 4)
+	supportList.SortOrder = Enum.SortOrder.LayoutOrder
+	supportList.Parent = supportCard
+
+	local supportHead = Instance.new("TextLabel")
+	supportHead.BackgroundTransparency = 1
+	supportHead.Font = Enum.Font.GothamBold
+	supportHead.TextSize = 12
+	supportHead.TextColor3 = Color3.fromRGB(170, 180, 200)
+	supportHead.TextXAlignment = Enum.TextXAlignment.Left
+	supportHead.Text = "Support"
+	supportHead.Size = UDim2.new(1, 0, 0, 0)
+	supportHead.AutomaticSize = Enum.AutomaticSize.Y
+	supportHead.LayoutOrder = 1
+	supportHead.Parent = supportCard
+
+	local supportBody = Instance.new("TextLabel")
+	supportBody.BackgroundTransparency = 1
+	supportBody.Font = Enum.Font.Gotham
+	supportBody.TextSize = 12
+	supportBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	supportBody.TextXAlignment = Enum.TextXAlignment.Left
+	supportBody.TextYAlignment = Enum.TextYAlignment.Top
+	supportBody.TextWrapped = true
+	supportBody.Text = "Discord DM: @juztripper"
+	supportBody.Size = UDim2.new(1, 0, 0, 0)
+	supportBody.AutomaticSize = Enum.AutomaticSize.Y
+	supportBody.LayoutOrder = 2
+	supportBody.Parent = supportCard
+
+	-- Credits / attribution card. Flaticon's free license requires visible
+	-- attribution back to flaticon.com; this card is the one place it lives.
+	local creditsCard = Instance.new("Frame")
+	creditsCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	creditsCard.BorderSizePixel = 0
+	creditsCard.Size = UDim2.new(1, 0, 0, 0)
+	creditsCard.AutomaticSize = Enum.AutomaticSize.Y
+	creditsCard.LayoutOrder = 5
+	corner(creditsCard, 6)
+	stroke(creditsCard, Color3.fromRGB(60, 62, 75), 1)
+	creditsCard.Parent = bg
+
+	local creditsPad = Instance.new("UIPadding")
+	creditsPad.PaddingTop = UDim.new(0, 10)
+	creditsPad.PaddingBottom = UDim.new(0, 10)
+	creditsPad.PaddingLeft = UDim.new(0, 12)
+	creditsPad.PaddingRight = UDim.new(0, 12)
+	creditsPad.Parent = creditsCard
+
+	local creditsList = Instance.new("UIListLayout")
+	creditsList.Padding = UDim.new(0, 4)
+	creditsList.SortOrder = Enum.SortOrder.LayoutOrder
+	creditsList.Parent = creditsCard
+
+	local creditsHead = Instance.new("TextLabel")
+	creditsHead.BackgroundTransparency = 1
+	creditsHead.Font = Enum.Font.GothamBold
+	creditsHead.TextSize = 12
+	creditsHead.TextColor3 = Color3.fromRGB(170, 180, 200)
+	creditsHead.TextXAlignment = Enum.TextXAlignment.Left
+	creditsHead.Text = "Credits"
+	creditsHead.Size = UDim2.new(1, 0, 0, 0)
+	creditsHead.AutomaticSize = Enum.AutomaticSize.Y
+	creditsHead.LayoutOrder = 1
+	creditsHead.Parent = creditsCard
+
+	-- A TextBox (read-only) instead of a TextLabel so the URL is selectable
+	-- for Ctrl+C — plugin GUIs don't auto-link http(s) text.
+	local creditsBody = Instance.new("TextBox")
+	creditsBody.BackgroundTransparency = 1
+	creditsBody.Font = Enum.Font.Gotham
+	creditsBody.TextSize = 12
+	creditsBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	creditsBody.TextXAlignment = Enum.TextXAlignment.Left
+	creditsBody.TextYAlignment = Enum.TextYAlignment.Top
+	creditsBody.TextWrapped = true
+	creditsBody.ClearTextOnFocus = false
+	creditsBody.TextEditable = false
+	creditsBody.MultiLine = true
+	creditsBody.Text = "Icons by Flaticon — https://www.flaticon.com"
+	creditsBody.Size = UDim2.new(1, 0, 0, 0)
+	creditsBody.AutomaticSize = Enum.AutomaticSize.Y
+	creditsBody.LayoutOrder = 2
+	creditsBody.Parent = creditsCard
+
+	-- Action row.
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.LayoutOrder = 6
+	row.Parent = bg
+
+	local rowList = Instance.new("UIListLayout")
+	rowList.FillDirection = Enum.FillDirection.Horizontal
+	rowList.Padding = UDim.new(0, 10)
+	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	rowList.SortOrder = Enum.SortOrder.LayoutOrder
+	rowList.Parent = row
+
+	local changelogBtn = makeButton("View changelog", row)
+	changelogBtn.LayoutOrder = 1
+	changelogBtn.Size = UDim2.new(0, 150, 0, 36)
+	changelogBtn.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
+	changelogBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+		if opts.onViewChangelog then
+			opts.onViewChangelog()
+		end
+	end)
+
+	local closeBtn = makeButton("Close", row)
+	closeBtn.LayoutOrder = 2
+	closeBtn.Size = UDim2.new(0, 110, 0, 36)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	closeBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+	end)
+end
+
 return Dialogs
