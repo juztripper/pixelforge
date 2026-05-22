@@ -38,6 +38,12 @@ local CaptureModule = require(script:WaitForChild("Capture"))
 local OverlayModule = require(script:WaitForChild("Overlay"))
 local Dialogs = require(script:WaitForChild("Dialogs"))
 local StudioSnapshot = require(script:WaitForChild("StudioSnapshot"))
+local Changelog = require(script:WaitForChild("Changelog"))
+-- Library lives in its own widget with its own toolbar button. We only need
+-- the storage handle at module scope (so the upload success path can record
+-- entries); everything else is built inside a do/end block below to keep main-
+-- chunk locals under Luau's 200-register limit.
+local library = (require(script:WaitForChild("Library"))).create(plugin, "PixelForge_library")
 
 -- =====================================================================
 -- Config
@@ -232,7 +238,7 @@ local toolbar = plugin:CreateToolbar("PixelForge")
 local toggleButton = toolbar:CreateButton(
 	"PixelForge",
 	"Open PixelForge - Icon Tool",
-	"rbxassetid://127445541434435"
+	"rbxassetid://104092215497580"
 )
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true so the dock always starts
@@ -252,6 +258,71 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 local widget = plugin:CreateDockWidgetPluginGui("PixelForgeMain", widgetInfo)
 widget.Title = "PixelForge - Icon Tool"
 widget.Name = "PixelForge"
+
+-- =====================================================================
+-- Library: second toolbar button + its own dock widget.
+--
+-- Wrapped in `do ... end` so the widget / button / UI handle stay out of the
+-- main chunk's local count (the storage handle `library` was created at the
+-- top of the file because the upload success path needs to call into it).
+-- The UI module wires its own widget contents, subscribes to library updates,
+-- and rebuilds on change — no further coupling with the main UI.
+-- =====================================================================
+
+do
+	local libraryButton = toolbar:CreateButton(
+		"Library",
+		"Open PixelForge - Library",
+		"rbxassetid://137290183671991"
+	)
+	local libraryInfo = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		false,
+		true,
+		460,
+		640,
+		340,
+		400
+	)
+	local libraryWidget = plugin:CreateDockWidgetPluginGui("PixelForgeLibrary", libraryInfo)
+	libraryWidget.Title = "PixelForge - Library"
+	libraryWidget.Name = "PixelForgeLibrary"
+
+	libraryButton.Click:Connect(function()
+		libraryWidget.Enabled = not libraryWidget.Enabled
+	end)
+	libraryWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		libraryButton:SetActive(libraryWidget.Enabled)
+	end)
+
+	-- Defensive disable on first load — same workaround the main widget uses
+	-- (see the comment further down) so the toolbar button stays in sync with
+	-- the actual widget visibility after a cold Studio start.
+	task.defer(function()
+		if libraryWidget.Enabled then
+			libraryWidget.Enabled = false
+		end
+	end)
+
+	-- UI built lazily on the very first widget enable. Deferring keeps cold-
+	-- start cost off the boot path and ensures AbsolutePosition reads on
+	-- popup menus see a properly parented widget. The library has its own
+	-- bound UI primitives (separate from the main widget's bind, so the two
+	-- never share GetRelativeMousePosition state).
+	local built = false
+	libraryWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if libraryWidget.Enabled and not built then
+			built = true
+			local LibraryUI = require(script:WaitForChild("LibraryUI"))
+			LibraryUI.create({
+				widget = libraryWidget,
+				plugin = plugin,
+				ui = UIModule.bind(libraryWidget),
+				library = library,
+			})
+		end
+	end)
+end
 
 -- =====================================================================
 -- Studio state snapshot
@@ -317,6 +388,7 @@ local corner = UI.corner
 local stroke = UI.stroke
 local makeLabel = UI.makeLabel
 local makeButton = UI.makeButton
+local addLeftIcon = UI.addLeftIcon
 local makeTextBox = UI.makeTextBox
 local makeSection = UI.makeSection
 local makeSlider = UI.makeSlider
@@ -575,6 +647,7 @@ pickBtn.Size = UDim2.new(0, 106, 1, 0)
 pickBtn.Position = UDim2.new(1, -106, 0, 0)
 pickBtn.TextSize = 12
 pickBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+addLeftIcon(pickBtn, "97526291255414", { size = 14, leftInset = 6 })
 pickBtn.MouseButton1Click:Connect(function()
 	for _, inst in Selection:Get() do
 		if inst:IsA("BasePart") then
@@ -668,6 +741,7 @@ panYSlider = makeSlider(cameraSection, {
 local centerButton = makeButton("Center camera on selection", cameraSection)
 centerButton.Size = UDim2.new(1, 0, 0, 32)
 centerButton.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+addLeftIcon(centerButton, "127849871856182", { size = 16, leftInset = 10 })
 
 local fovHint = Instance.new("TextLabel")
 fovHint.BackgroundTransparency = 1
@@ -1026,6 +1100,7 @@ captureButton.LayoutOrder = 2
 captureButton.Size = UDim2.new(1, 0, 0, 44)
 captureButton.TextSize = 16
 captureButton.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+addLeftIcon(captureButton, "128491199435496", { size = 20, leftInset = 12 })
 
 -- Preview area
 local previewSection = makeSection("Preview", tabCapture, 3)
@@ -1115,7 +1190,8 @@ idBox.Font = Enum.Font.Code
 idBox.TextSize = 14
 idBox.Text = ""
 idBox.ClearTextOnFocus = false
-idBox.TextEditable = true
+-- Read-only: text can be selected (Ctrl+C) but not modified by the user.
+idBox.TextEditable = false
 idBox.MultiLine = false
 idBox.TextXAlignment = Enum.TextXAlignment.Left
 idBox.Size = UDim2.new(1, 0, 0, 28)
@@ -1150,11 +1226,15 @@ copyRow.Parent = resultSection
 local copyIdButton = makeButton("Select ID", copyRow)
 copyIdButton.Size = UDim2.new(0.5, -3, 1, 0)
 copyIdButton.Position = UDim2.new(0, 0, 0, 0)
+copyIdButton.TextSize = 12
 copyIdButton.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
+addLeftIcon(copyIdButton, "79603898316142", { size = 14, leftInset = 6, gap = 4 })
 local copyUriButton = makeButton("Select rbxassetid://", copyRow)
 copyUriButton.Size = UDim2.new(0.5, -3, 1, 0)
 copyUriButton.Position = UDim2.new(0.5, 3, 0, 0)
+copyUriButton.TextSize = 12
 copyUriButton.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
+addLeftIcon(copyUriButton, "79603898316142", { size = 14, leftInset = 6, gap = 4 })
 
 -- Best-effort clipboard. setclipboard isn't reliable in plugin context, so
 -- the box-select-and-Ctrl+C path is the actual guarantee.
@@ -1205,6 +1285,13 @@ copyUriButton.MouseButton1Click:Connect(function()
 end)
 
 -- Status text lives in the persistent status bar at the bottom of the dock.
+-- We reserve a slice on the right for a discreet version label so the user can
+-- always tell which build of PixelForge they're running, and a small ⓘ button
+-- next to it that opens the About dialog.
+local VERSION_LABEL_W = 62
+local INFO_BTN_W = 22
+local RIGHT_RESERVED = VERSION_LABEL_W + INFO_BTN_W + 6
+
 local status = Instance.new("TextLabel")
 status.BackgroundTransparency = 1
 status.TextColor3 = Color3.fromRGB(180, 180, 200)
@@ -1213,9 +1300,56 @@ status.TextSize = 12
 status.TextWrapped = true
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.TextYAlignment = Enum.TextYAlignment.Center
-status.Size = UDim2.new(1, 0, 1, 0)
+status.Size = UDim2.new(1, -RIGHT_RESERVED, 1, 0)
 status.Text = "Ready."
 status.Parent = statusBar
+
+local infoButton = Instance.new("TextButton")
+infoButton.AutoButtonColor = false
+infoButton.BackgroundColor3 = Color3.fromRGB(45, 47, 56)
+infoButton.BorderSizePixel = 0
+infoButton.TextColor3 = Color3.fromRGB(180, 180, 200)
+infoButton.Font = Enum.Font.GothamBold
+infoButton.TextSize = 13
+infoButton.Text = "ⓘ"
+infoButton.AnchorPoint = Vector2.new(1, 0.5)
+infoButton.Position = UDim2.new(1, -VERSION_LABEL_W - 4, 0.5, 0)
+infoButton.Size = UDim2.fromOffset(INFO_BTN_W, INFO_BTN_W)
+corner(infoButton, 4)
+infoButton.Parent = statusBar
+infoButton.MouseEnter:Connect(function()
+	infoButton.BackgroundColor3 = Color3.fromRGB(70, 75, 90)
+	infoButton.TextColor3 = Color3.fromRGB(230, 230, 240)
+end)
+infoButton.MouseLeave:Connect(function()
+	infoButton.BackgroundColor3 = Color3.fromRGB(45, 47, 56)
+	infoButton.TextColor3 = Color3.fromRGB(180, 180, 200)
+end)
+infoButton.MouseButton1Click:Connect(function()
+	pcall(function()
+		Dialogs.showAbout(plugin, UI, {
+			version = Changelog.VERSION,
+			onViewChangelog = function()
+				pcall(function()
+					Dialogs.showChangelog(plugin, UI, Changelog.ENTRIES, Changelog.VERSION)
+				end)
+			end,
+		})
+	end)
+end)
+
+local versionLabel = Instance.new("TextLabel")
+versionLabel.BackgroundTransparency = 1
+versionLabel.AnchorPoint = Vector2.new(1, 0.5)
+versionLabel.Position = UDim2.new(1, 0, 0.5, 0)
+versionLabel.Size = UDim2.new(0, VERSION_LABEL_W, 1, 0)
+versionLabel.TextXAlignment = Enum.TextXAlignment.Right
+versionLabel.TextYAlignment = Enum.TextYAlignment.Center
+versionLabel.TextColor3 = Color3.fromRGB(110, 112, 125)
+versionLabel.Font = Enum.Font.Code
+versionLabel.TextSize = 11
+versionLabel.Text = "v" .. Changelog.VERSION
+versionLabel.Parent = statusBar
 
 local function setStatus(text: string, isError: boolean?)
 	status.Text = text
@@ -1834,27 +1968,32 @@ uploadButton.MouseButton1Click:Connect(function()
 			setStatus("Upload failed: " .. tostring(result), true)
 			return
 		end
-		-- Always print raw return values to Output so we can learn the
-		-- exact shape and refine extraction next iteration.
-		print("[PixelForge] CreateAssetAsync via " .. tostring(lastLabel) .. " returned:")
-		if returns then
-			for i, ret in returns do
-				print(("  [%d] type=%s value=%s"):format(i, typeof(ret), tostring(ret)))
-				if typeof(ret) == "Instance" then
-					for _, key in { "AssetId", "Id", "ContentId", "Name" } do
-						local okp, v = pcall(function() return (ret :: any)[key] end)
-						if okp and v ~= nil then
-							print(("      .%s = %s"):format(key, tostring(v)))
-						end
-					end
-				end
-			end
-		end
 		if assetId then
 			setResult(assetId)
 			setStatus(("Uploaded via %s (moderation may take a few minutes)."):format(lastLabel or "?"))
 			tryClipboard(assetId) -- best-effort; fallback is the buttons
+			-- Record the upload in the Library so the user can browse / rename
+			-- / organize it without going back through the upload flow. Fire-
+			-- and-forget: a failure here must not break the upload UX.
+			pcall(function() library.addItem(assetId, assetName) end)
 		else
+			-- Diagnostic: only print the raw return shape when extraction
+			-- failed, so we can refine the AssetId lookup in a future build.
+			-- Success path stays silent to keep Output uncluttered.
+			print("[PixelForge] CreateAssetAsync via " .. tostring(lastLabel) .. " returned:")
+			if returns then
+				for i, ret in returns do
+					print(("  [%d] type=%s value=%s"):format(i, typeof(ret), tostring(ret)))
+					if typeof(ret) == "Instance" then
+						for _, key in { "AssetId", "Id", "ContentId", "Name" } do
+							local okp, v = pcall(function() return (ret :: any)[key] end)
+							if okp and v ~= nil then
+								print(("      .%s = %s"):format(key, tostring(v)))
+							end
+						end
+					end
+				end
+			end
 			setResult(nil)
 			setStatus(("Uploaded via %s but no ID found in return. Full return printed in Output."):format(lastLabel or "?"), true)
 		end
@@ -1996,17 +2135,43 @@ plugin.Unloading:Connect(function()
 end)
 
 -- =====================================================================
--- First-run welcome dialog (UI in src/Dialogs.luau)
+-- First-run welcome dialog + post-update changelog (UI in src/Dialogs.luau).
+--
+-- Two gates, mutually exclusive: a brand-new install gets the welcome and no
+-- changelog (we don't want to dump release notes on someone seeing the plugin
+-- for the first time); an existing install whose stored version differs from
+-- Changelog.VERSION gets the changelog popup describing what shipped since.
+--
+-- "Existing install" includes pre-versioning installs where LastSeenVersion is
+-- absent but WelcomeShown is set — for those we treat the missing key as
+-- "anything older than current" and `entriesSince(nil)` returns the full list
+-- (which today is just the current entry, so the user sees this release's
+-- notes only, not a confusing empty dialog).
 -- =====================================================================
 
 do
 	local welcomeKey = SETTING_PREFIX .. "WelcomeShown"
-	local ok, shown = pcall(function() return plugin:GetSetting(welcomeKey) end)
-	if not ok or not shown then
+	local versionKey = SETTING_PREFIX .. "LastSeenVersion"
+	local okWelcome, welcomeShown = pcall(function() return plugin:GetSetting(welcomeKey) end)
+	local okVer, lastSeen = pcall(function() return plugin:GetSetting(versionKey) end)
+
+	if not okWelcome or not welcomeShown then
+		-- First install. Record the welcome flag and the current version so
+		-- the very next minor release triggers the changelog dialog cleanly.
 		pcall(function() plugin:SetSetting(welcomeKey, true) end)
+		pcall(function() plugin:SetSetting(versionKey, Changelog.VERSION) end)
 		task.delay(0.5, function()
 			pcall(function() Dialogs.showWelcome(plugin, UI) end)
 		end)
+	elseif (not okVer) or type(lastSeen) ~= "string" or lastSeen ~= Changelog.VERSION then
+		local previous: string? = if type(lastSeen) == "string" then lastSeen else nil
+		local entries = Changelog.entriesSince(previous)
+		pcall(function() plugin:SetSetting(versionKey, Changelog.VERSION) end)
+		if #entries > 0 then
+			task.delay(0.5, function()
+				pcall(function() Dialogs.showChangelog(plugin, UI, entries, Changelog.VERSION) end)
+			end)
+		end
 	end
 end
 
