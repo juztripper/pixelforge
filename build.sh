@@ -4,18 +4,21 @@ set -euo pipefail
 
 OUT="PixelForge.rbxmx"
 
-# Detect plugin folder per OS.
+# Detect plugin folder + Roblox user data root per OS.
 case "$(uname -s)" in
     Darwin)
         PLUGIN_DIR="$HOME/Documents/Roblox/Plugins"
+        ROBLOX_USER_ROOT="$HOME/Documents/Roblox"
         ;;
     Linux)
         # Studio doesn't run natively on Linux, but support running this
         # from WSL or for headless build environments.
         PLUGIN_DIR="${PLUGIN_DIR:-$HOME/Roblox/Plugins}"
+        ROBLOX_USER_ROOT="${ROBLOX_USER_ROOT:-$HOME/Roblox}"
         ;;
     MINGW*|MSYS*|CYGWIN*)
         PLUGIN_DIR="$LOCALAPPDATA/Roblox/Plugins"
+        ROBLOX_USER_ROOT="$LOCALAPPDATA/Roblox"
         ;;
     *)
         echo "Unknown OS: $(uname -s). Set PLUGIN_DIR manually." >&2
@@ -30,4 +33,46 @@ mkdir -p "$PLUGIN_DIR"
 cp "$OUT" "$PLUGIN_DIR/$OUT"
 echo
 echo "Installed: $PLUGIN_DIR/$OUT"
+
+# Optionally wipe persisted plugin state (PixelForge_* keys live in a
+# settings.json shared with other local plugins, so we surgically remove
+# only our keys instead of deleting the file).
+if [[ -t 0 ]]; then
+    echo
+    read -r -p "Reset PixelForge plugin memory (saved settings)? [y/N] " RESET
+    RESET=${RESET:-N}
+    if [[ "$RESET" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            echo "  python3 not found — cannot reset automatically."
+            echo "  Open ${ROBLOX_USER_ROOT}/<userId>/InstalledPlugins/0/settings.json"
+            echo "  and remove every key starting with \"PixelForge_\"."
+        else
+            shopt -s nullglob
+            FILES=( "$ROBLOX_USER_ROOT"/*/InstalledPlugins/0/settings.json )
+            if [[ ${#FILES[@]} -eq 0 ]]; then
+                echo "  No plugin settings file found under $ROBLOX_USER_ROOT — nothing to reset."
+            else
+                for f in "${FILES[@]}"; do
+                    n=$(python3 - "$f" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as fp:
+    data = json.load(fp)
+keys = [k for k in list(data) if k.startswith("PixelForge_")]
+for k in keys:
+    del data[k]
+if keys:
+    with open(path, "w") as fp:
+        json.dump(data, fp)
+print(len(keys))
+PY
+                    )
+                    echo "  $f: removed $n PixelForge_* key(s)"
+                done
+            fi
+        fi
+    fi
+fi
+
+echo
 echo "Restart Studio (or close + reopen the open place) to pick it up."

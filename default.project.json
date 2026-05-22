@@ -1,6 +1,6 @@
 {
   "name": "PixelForge",
   "tree": {
-    "$path": "src/PixelForge.server.luau"
+    "$path": "src"
   }
 }

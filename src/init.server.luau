@@ -10,7 +10,7 @@
 --   2. Click "PixelForge" in the Plugins toolbar to open the dock widget.
 --   3. Adjust size / camera mode / background mode.
 --   4. Click "Center on selection" to frame the model.
---   5. Click "Capture" — runs a two-pass chroma capture for transparent mode,
+--   5. Click "Capture": runs a two-pass chroma capture for transparent mode,
 --      or single-pass for solid color mode.
 --   6. Inspect the preview. If happy, click "Upload to Roblox".
 
@@ -25,6 +25,15 @@ local Workspace = game:GetService("Workspace")
 local StudioService = game:GetService("StudioService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+-- Sibling ModuleScripts (Rojo maps `src/` as the root, so the .luau files in
+-- that folder become children of this Script). Keeping them as standalone
+-- modules so this entry-point file stays focused on orchestration.
+local UIModule = require(script:WaitForChild("UI"))
+local Colors = require(script:WaitForChild("Colors"))
+local CaptureMath = require(script:WaitForChild("CaptureMath"))
+local Presets = require(script:WaitForChild("Presets"))
 
 -- =====================================================================
 -- Config
@@ -34,8 +43,30 @@ local DEFAULT_ICON_SIZE = 256
 local DEFAULT_FOV = 50      -- middle ground: a bit wide-ish, slight near-ortho feel
 local FOV_MIN = 5            -- near-orthographic at very low FOV
 local FOV_MAX = 90
-local FRAMING_MARGIN = 1.15
+-- < 1.0 = camera tighter than the bounding sphere fit (model fills the frame
+-- more aggressively; corners of the bounding sphere may clip but most models
+-- don't actually fill their bounding sphere so this looks fine for icons).
+local FRAMING_MARGIN = 0.9
 local CENTER_TWEEN_TIME = 0.45
+
+-- Orbit sliders: angles in degrees around the model bounding-sphere center.
+-- Distance is a multiplier of the auto-fit distance (1.0 = nicely framed).
+local DEFAULT_ORBIT_YAW = 0
+local DEFAULT_ORBIT_PITCH = -15
+local DEFAULT_ORBIT_DISTANCE = 1.0
+local DEFAULT_PAN_X = 0
+local DEFAULT_PAN_Y = 0
+local ORBIT_YAW_MIN, ORBIT_YAW_MAX = -180, 180
+local ORBIT_PITCH_MIN, ORBIT_PITCH_MAX = -89, 89
+local ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX = 0.3, 4.0
+-- Pan range is a multiplier of the model's bounding-sphere radius, so it
+-- scales sensibly across small/large models. ±2 lets the model travel ~two
+-- radii off-center on screen.
+local PAN_MIN, PAN_MAX = -2.0, 2.0
+
+-- Target on-screen movement per ± click for FOV-dependent sliders (yaw/pitch).
+-- 0.04 ≈ 4% of viewport: precise but visible.
+local STEP_SCREEN_FRACTION = 0.04
 
 -- Aspect ratio presets. Free = independent W/H. Others snap H to W (or W to H)
 -- based on which side changes.
@@ -65,6 +96,15 @@ local state = {
 	iconHeight = DEFAULT_ICON_SIZE,
 	aspectRatio = "1:1",
 	fov = DEFAULT_FOV,
+	orbitYaw = DEFAULT_ORBIT_YAW,
+	orbitPitch = DEFAULT_ORBIT_PITCH,
+	orbitDistance = DEFAULT_ORBIT_DISTANCE,
+	panX = DEFAULT_PAN_X,
+	panY = DEFAULT_PAN_Y,
+	-- "Model" / "PrimaryPart" / "Custom". Custom uses centerCustomPart (in
+	-- memory only; Instance refs can't survive across sessions).
+	centerMode = "Model",
+	centerCustomPart = nil :: BasePart?,
 	backgroundMode = "Transparent", -- or "Solid"
 	solidBg = DEFAULT_SOLID_BG,
 	keyA = DEFAULT_KEY_A,
@@ -91,6 +131,17 @@ local function loadSettings()
 	state.iconWidth = get("iconWidth", DEFAULT_ICON_SIZE)
 	state.iconHeight = get("iconHeight", DEFAULT_ICON_SIZE)
 	state.fov = get("fov", DEFAULT_FOV)
+	state.orbitYaw = get("orbitYaw", DEFAULT_ORBIT_YAW)
+	state.orbitPitch = get("orbitPitch", DEFAULT_ORBIT_PITCH)
+	state.orbitDistance = get("orbitDistance", DEFAULT_ORBIT_DISTANCE)
+	state.panX = get("panX", DEFAULT_PAN_X)
+	state.panY = get("panY", DEFAULT_PAN_Y)
+	local mode = get("centerMode", "Model")
+	-- Coming back as "Custom" is fine; with no part picked yet we just fall
+	-- back to Model framing inside getFramingTarget.
+	if mode == "Model" or mode == "PrimaryPart" or mode == "Custom" then
+		state.centerMode = mode
+	end
 	state.aspectRatio = get("aspectRatio", "1:1")
 	state.backgroundMode = get("backgroundMode", "Transparent")
 	state.keyA = asColor3(get("keyA", nil), DEFAULT_KEY_A)
@@ -108,6 +159,12 @@ local function saveSettings()
 	set("iconWidth", state.iconWidth)
 	set("iconHeight", state.iconHeight)
 	set("fov", state.fov)
+	set("orbitYaw", state.orbitYaw)
+	set("orbitPitch", state.orbitPitch)
+	set("orbitDistance", state.orbitDistance)
+	set("panX", state.panX)
+	set("panY", state.panY)
+	set("centerMode", state.centerMode)
 	set("aspectRatio", state.aspectRatio)
 	set("backgroundMode", state.backgroundMode)
 	set("keyA", fromColor3(state.keyA))
@@ -116,6 +173,26 @@ local function saveSettings()
 end
 
 loadSettings()
+
+-- Presets are stored as a single JSON-encoded list under one settings key.
+-- Each entry is a `Presets.Preset` (name + serialized values).
+local SETTING_PRESETS = "presets"
+local presets: { Presets.Preset } = {}
+
+local function loadPresets()
+	local ok, raw = pcall(function() return plugin:GetSetting(SETTING_PREFIX .. SETTING_PRESETS) end)
+	if not ok or type(raw) ~= "table" then return end
+	for _, p in raw do
+		local clean = Presets.sanitize(p)
+		if clean then table.insert(presets, clean) end
+	end
+end
+
+local function savePresets()
+	pcall(function() plugin:SetSetting(SETTING_PREFIX .. SETTING_PRESETS, presets) end)
+end
+
+loadPresets()
 
 -- =====================================================================
 -- Toolbar + widget
@@ -130,13 +207,15 @@ local toggleButton = toolbar:CreateButton(
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true so the dock always starts
 -- closed on Studio launch, regardless of whether the user left it open last session.
+-- Initial floating size sized to fit either tab without scrolling. Min keeps
+-- some flexibility so the widget can dock comfortably.
 local widgetInfo = DockWidgetPluginGuiInfo.new(
 	Enum.InitialDockState.Left,
 	false,
 	true,
-	320,
-	720,
-	280,
+	340,
+	1120,
+	300,
 	520
 )
 
@@ -144,310 +223,103 @@ local widget = plugin:CreateDockWidgetPluginGui("PixelForgeMain", widgetInfo)
 widget.Title = "PixelForge - Icon Tool"
 widget.Name = "PixelForge"
 
+-- =====================================================================
+-- Studio state snapshot
+--
+-- The plugin is meant to be temporary: anything it touches in Studio while
+-- it's open must be reversible when the user closes the widget, the plugin
+-- is unloaded, or Studio is closing. We never modify saved place data;
+-- only live runtime state (camera + a handful of dev-only Studio settings).
+-- =====================================================================
+
+type CameraSnapshot = { cframe: CFrame, fov: number, cameraType: Enum.CameraType, archivable: boolean, instance: Camera }
+type StudioSnapshot = { camera: CameraSnapshot?, showDevGui: boolean? }
+
+local studioSnapshot: StudioSnapshot? = nil
+
+local function takeStudioSnapshot()
+	if studioSnapshot then return end
+	local snap: StudioSnapshot = {}
+	local cam = Workspace.CurrentCamera
+	if cam then
+		snap.camera = {
+			cframe = cam.CFrame,
+			fov = cam.FieldOfView,
+			cameraType = cam.CameraType,
+			archivable = cam.Archivable,
+			instance = cam,
+		}
+		-- Mark the Camera non-archivable while the plugin owns it. Studio
+		-- excludes Archivable=false instances from the saved place file, so if
+		-- plugin.Unloading fails to fire on Studio close (it's unreliable when
+		-- the close happens before the autosave), our camera tweaks don't
+		-- accidentally end up persisted. Studio recreates a default Camera on
+		-- next load if none is found in the file.
+		pcall(function() cam.Archivable = false end)
+	end
+	pcall(function()
+		snap.showDevGui = game:GetService("StarterGui").ShowDevelopmentGui
+	end)
+	studioSnapshot = snap
+end
+
+local function restoreStudioSnapshot()
+	local snap = studioSnapshot
+	if not snap then return end
+	-- Clear first so a partial failure doesn't loop.
+	studioSnapshot = nil
+
+	local cam = Workspace.CurrentCamera
+	if cam and snap.camera then
+		-- Wrap each property in pcall so a single failure (e.g. Camera was
+		-- replaced) doesn't block restoring the rest.
+		pcall(function()
+			-- Setting CFrame on a non-Scriptable camera in edit mode is
+			-- sometimes ignored; flip to Scriptable, write, then restore type.
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = snap.camera.cframe
+			cam.FieldOfView = snap.camera.fov
+			cam.CameraType = snap.camera.cameraType
+		end)
+	end
+	-- Restore Archivable on the original camera instance (might no longer be
+	-- CurrentCamera if it was swapped during the session).
+	if snap.camera and snap.camera.instance then
+		pcall(function() snap.camera.instance.Archivable = snap.camera.archivable end)
+	end
+	if snap.showDevGui ~= nil then
+		pcall(function()
+			game:GetService("StarterGui").ShowDevelopmentGui = snap.showDevGui
+		end)
+	end
+end
+
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
 end)
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toggleButton:SetActive(widget.Enabled)
+	if widget.Enabled then
+		takeStudioSnapshot()
+	else
+		restoreStudioSnapshot()
+	end
 end)
 
 -- =====================================================================
--- UI primitives
+-- UI primitives (provided by the UI module; bound to `widget` so makeSlider
+-- can read the mouse position via PluginGui:GetRelativeMousePosition()).
 -- =====================================================================
 
-local function corner(parent: Instance, radius: number?)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius or 4)
-	c.Parent = parent
-	return c
-end
-
-local function stroke(parent: Instance, color: Color3, thickness: number?)
-	local s = Instance.new("UIStroke")
-	s.Color = color
-	s.Thickness = thickness or 1
-	s.Parent = parent
-	return s
-end
-
-local function makeLabel(text: string, parent: Instance, opts: { color: Color3?, font: Enum.Font?, size: number? }?)
-	opts = opts or {}
-	local l = Instance.new("TextLabel")
-	l.BackgroundTransparency = 1
-	l.TextColor3 = (opts :: any).color or Color3.fromRGB(220, 220, 220)
-	l.Font = (opts :: any).font or Enum.Font.Gotham
-	l.TextSize = (opts :: any).size or 14
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.TextYAlignment = Enum.TextYAlignment.Center
-	l.Text = text
-	l.Size = UDim2.new(1, 0, 0, 22)
-	l.Parent = parent
-	return l
-end
-
-local function makeButton(text: string, parent: Instance, color: Color3?)
-	local b = Instance.new("TextButton")
-	b.BackgroundColor3 = color or Color3.fromRGB(60, 62, 75)
-	b.BorderSizePixel = 0
-	b.TextColor3 = Color3.fromRGB(240, 240, 240)
-	b.Font = Enum.Font.GothamMedium
-	b.TextSize = 14
-	b.Text = text
-	b.Size = UDim2.new(1, 0, 0, 32)
-	b.AutoButtonColor = true
-	corner(b, 4)
-	b.Parent = parent
-	return b
-end
-
-local function makeTextBox(default: string, parent: Instance, width: number?)
-	local tb = Instance.new("TextBox")
-	tb.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	tb.BorderSizePixel = 0
-	tb.TextColor3 = Color3.fromRGB(240, 240, 240)
-	tb.Font = Enum.Font.Code
-	tb.TextSize = 14
-	tb.Text = default
-	tb.ClearTextOnFocus = false
-	tb.Size = UDim2.new(0, width or 60, 0, 26)
-	corner(tb, 4)
-	tb.Parent = parent
-	return tb
-end
-
-local function makeSection(title: string, parent: Instance, order: number)
-	local frame = Instance.new("Frame")
-	frame.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	frame.BorderSizePixel = 0
-	frame.Size = UDim2.new(1, 0, 0, 0)
-	frame.AutomaticSize = Enum.AutomaticSize.Y
-	frame.LayoutOrder = order
-	corner(frame, 6)
-	stroke(frame, Color3.fromRGB(55, 57, 68), 1)
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 10)
-	pad.PaddingBottom = UDim.new(0, 10)
-	pad.PaddingLeft = UDim.new(0, 12)
-	pad.PaddingRight = UDim.new(0, 12)
-	pad.Parent = frame
-
-	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 8)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = frame
-
-	local header = Instance.new("TextLabel")
-	header.BackgroundTransparency = 1
-	header.TextColor3 = Color3.fromRGB(170, 180, 200)
-	header.Font = Enum.Font.GothamBold
-	header.TextSize = 12
-	header.TextXAlignment = Enum.TextXAlignment.Left
-	header.Text = title:upper()
-	header.Size = UDim2.new(1, 0, 0, 16)
-	header.LayoutOrder = -1
-	header.Parent = frame
-
-	frame.Parent = parent
-	return frame
-end
-
--- Horizontal slider control. Returns { setValue, getValue, frame }.
-local function makeSlider(parent: Instance, opts: {
-	label: string,
-	min: number,
-	max: number,
-	default: number,
-	suffix: string?,
-	format: ((number) -> string)?,
-	onChange: ((number) -> ())?,
-})
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 42)
-	row.Parent = parent
-
-	local lbl = Instance.new("TextLabel")
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.Gotham
-	lbl.TextSize = 13
-	lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = opts.label
-	lbl.Size = UDim2.new(0.6, 0, 0, 16)
-	lbl.Parent = row
-
-	local valueText = Instance.new("TextLabel")
-	valueText.BackgroundTransparency = 1
-	valueText.Font = Enum.Font.Code
-	valueText.TextSize = 13
-	valueText.TextColor3 = Color3.fromRGB(230, 230, 240)
-	valueText.TextXAlignment = Enum.TextXAlignment.Right
-	valueText.Size = UDim2.new(0.4, 0, 0, 16)
-	valueText.Position = UDim2.new(0.6, 0, 0, 0)
-	valueText.Parent = row
-
-	local track = Instance.new("Frame")
-	track.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	track.BorderSizePixel = 0
-	track.Size = UDim2.new(1, 0, 0, 6)
-	track.Position = UDim2.new(0, 0, 0, 26)
-	corner(track, 3)
-	track.Parent = row
-
-	local fill = Instance.new("Frame")
-	fill.BackgroundColor3 = Color3.fromRGB(80, 130, 200)
-	fill.BorderSizePixel = 0
-	fill.Size = UDim2.new(0, 0, 1, 0)
-	corner(fill, 3)
-	fill.Parent = track
-
-	local thumb = Instance.new("TextButton")
-	thumb.Text = ""
-	thumb.AutoButtonColor = false
-	thumb.BackgroundColor3 = Color3.fromRGB(230, 230, 240)
-	thumb.BorderSizePixel = 0
-	thumb.Size = UDim2.new(0, 14, 0, 14)
-	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
-	thumb.Position = UDim2.new(0, 0, 0.5, 0)
-	corner(thumb, 7)
-	stroke(thumb, Color3.fromRGB(50, 50, 60), 1)
-	thumb.Parent = track
-
-	local current = opts.default
-	local formatter = opts.format or function(v) return string.format("%d%s", math.floor(v + 0.5), opts.suffix or "") end
-
-	local function applyVisual(v: number)
-		local t = (v - opts.min) / (opts.max - opts.min)
-		t = math.clamp(t, 0, 1)
-		fill.Size = UDim2.new(t, 0, 1, 0)
-		thumb.Position = UDim2.new(t, 0, 0.5, 0)
-		valueText.Text = formatter(v)
-	end
-
-	local function setValue(v: number, fireChange: boolean?)
-		v = math.clamp(v, opts.min, opts.max)
-		current = v
-		applyVisual(v)
-		if fireChange and opts.onChange then opts.onChange(v) end
-	end
-	applyVisual(current)
-
-	local dragging = false
-	local function setFromMouseX(x: number)
-		local pos = track.AbsolutePosition
-		local size = track.AbsoluteSize
-		if size.X <= 0 then return end
-		local t = math.clamp((x - pos.X) / size.X, 0, 1)
-		setValue(opts.min + (opts.max - opts.min) * t, true)
-	end
-
-	track.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = true
-			setFromMouseX(input.Position.X)
-		end
-	end)
-	thumb.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = true
-		end
-	end)
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-			setFromMouseX(input.Position.X)
-		end
-	end)
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = false
-		end
-	end)
-
-	return { setValue = setValue, getValue = function() return current end, frame = row }
-end
-
--- Cycle picker: a label + ◀ button + value text + ▶ button.
-local function makeCycle(parent: Instance, opts: {
-	label: string,
-	options: { string },
-	default: string,
-	onChange: ((string) -> ())?,
-})
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 30)
-	row.Parent = parent
-
-	local lbl = Instance.new("TextLabel")
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.Gotham
-	lbl.TextSize = 13
-	lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = opts.label
-	lbl.Size = UDim2.new(0, 90, 1, 0)
-	lbl.Parent = row
-
-	local prevBtn = Instance.new("TextButton")
-	prevBtn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-	prevBtn.BorderSizePixel = 0
-	prevBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-	prevBtn.Font = Enum.Font.GothamBold
-	prevBtn.TextSize = 14
-	prevBtn.Text = "◀"
-	prevBtn.Size = UDim2.new(0, 26, 0, 26)
-	prevBtn.Position = UDim2.new(0, 90, 0, 2)
-	corner(prevBtn, 4)
-	prevBtn.Parent = row
-
-	local valueText = Instance.new("TextLabel")
-	valueText.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	valueText.BorderSizePixel = 0
-	valueText.TextColor3 = Color3.fromRGB(240, 240, 240)
-	valueText.Font = Enum.Font.GothamMedium
-	valueText.TextSize = 14
-	valueText.Text = opts.default
-	valueText.Size = UDim2.new(1, -90 - 26 - 26 - 8, 0, 26)
-	valueText.Position = UDim2.new(0, 90 + 26 + 4, 0, 2)
-	corner(valueText, 4)
-	valueText.Parent = row
-
-	local nextBtn = Instance.new("TextButton")
-	nextBtn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-	nextBtn.BorderSizePixel = 0
-	nextBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-	nextBtn.Font = Enum.Font.GothamBold
-	nextBtn.TextSize = 14
-	nextBtn.Text = "▶"
-	nextBtn.Size = UDim2.new(0, 26, 0, 26)
-	nextBtn.Position = UDim2.new(1, -26, 0, 2)
-	corner(nextBtn, 4)
-	nextBtn.Parent = row
-
-	local current = opts.default
-	local function indexOf(v: string): number
-		for i, o in opts.options do if o == v then return i end end
-		return 1
-	end
-	local function setValue(v: string, fireChange: boolean?)
-		current = v
-		valueText.Text = v
-		if fireChange and opts.onChange then opts.onChange(v) end
-	end
-	prevBtn.MouseButton1Click:Connect(function()
-		local i = indexOf(current)
-		i = ((i - 2) % #opts.options) + 1
-		setValue(opts.options[i], true)
-	end)
-	nextBtn.MouseButton1Click:Connect(function()
-		local i = indexOf(current)
-		i = (i % #opts.options) + 1
-		setValue(opts.options[i], true)
-	end)
-
-	return { setValue = setValue, getValue = function() return current end, frame = row }
-end
+local UI = UIModule.bind(widget)
+local corner = UI.corner
+local stroke = UI.stroke
+local makeLabel = UI.makeLabel
+local makeButton = UI.makeButton
+local makeTextBox = UI.makeTextBox
+local makeSection = UI.makeSection
+local makeSlider = UI.makeSlider
+local makeCycle = UI.makeCycle
 
 -- =====================================================================
 -- Build widget UI
@@ -459,35 +331,105 @@ root.BorderSizePixel = 0
 root.Size = UDim2.fromScale(1, 1)
 root.Parent = widget
 
-local scroll = Instance.new("ScrollingFrame")
-scroll.BackgroundTransparency = 1
-scroll.Size = UDim2.new(1, 0, 1, 0)
-scroll.CanvasSize = UDim2.new()
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-scroll.ScrollBarThickness = 6
-scroll.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
-scroll.BorderSizePixel = 0
-scroll.Parent = root
+-- Layout: tab bar (top) + tab content (fills) + status bar (bottom, persistent).
+local TAB_BAR_H = 34
+local STATUS_BAR_H = 44
 
-local mainPad = Instance.new("UIPadding")
-mainPad.PaddingTop = UDim.new(0, 12)
-mainPad.PaddingBottom = UDim.new(0, 12)
-mainPad.PaddingLeft = UDim.new(0, 12)
-mainPad.PaddingRight = UDim.new(0, 12)
-mainPad.Parent = scroll
+local tabBar = Instance.new("Frame")
+tabBar.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+tabBar.BorderSizePixel = 0
+tabBar.Size = UDim2.new(1, 0, 0, TAB_BAR_H)
+tabBar.Parent = root
 
-local mainList = Instance.new("UIListLayout")
-mainList.Padding = UDim.new(0, 10)
-mainList.SortOrder = Enum.SortOrder.LayoutOrder
-mainList.Parent = scroll
+local tabBarList = Instance.new("UIListLayout")
+tabBarList.FillDirection = Enum.FillDirection.Horizontal
+tabBarList.SortOrder = Enum.SortOrder.LayoutOrder
+tabBarList.Parent = tabBar
+
+local TAB_INACTIVE = Color3.fromRGB(34, 36, 44)
+local TAB_ACTIVE = Color3.fromRGB(58, 88, 130)
+
+local function makeTabPage(): ScrollingFrame
+	local s = Instance.new("ScrollingFrame")
+	s.BackgroundTransparency = 1
+	s.Position = UDim2.new(0, 0, 0, TAB_BAR_H)
+	s.Size = UDim2.new(1, 0, 1, -TAB_BAR_H - STATUS_BAR_H)
+	s.CanvasSize = UDim2.new()
+	s.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	s.ScrollBarThickness = 6
+	s.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+	s.BorderSizePixel = 0
+	s.Parent = root
+	local p = Instance.new("UIPadding")
+	p.PaddingTop = UDim.new(0, 12)
+	p.PaddingBottom = UDim.new(0, 12)
+	p.PaddingLeft = UDim.new(0, 12)
+	p.PaddingRight = UDim.new(0, 12)
+	p.Parent = s
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, 10)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Parent = s
+	return s
+end
+
+local tabSetup = makeTabPage()
+local tabCapture = makeTabPage()
+tabCapture.Visible = false
+
+local function makeTabButton(text: string, order: number): TextButton
+	local b = Instance.new("TextButton")
+	b.AutoButtonColor = false
+	b.Text = text
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 13
+	b.TextColor3 = Color3.fromRGB(230, 230, 240)
+	b.BackgroundColor3 = TAB_INACTIVE
+	b.BorderSizePixel = 0
+	b.Size = UDim2.new(0.5, 0, 1, 0)
+	b.LayoutOrder = order
+	b.Parent = tabBar
+	return b
+end
+
+local setupTabBtn = makeTabButton("Setup", 1)
+local captureTabBtn = makeTabButton("Capture", 2)
+setupTabBtn.BackgroundColor3 = TAB_ACTIVE
+
+local function setActiveTab(which: string)
+	tabSetup.Visible = (which == "Setup")
+	tabCapture.Visible = (which == "Capture")
+	setupTabBtn.BackgroundColor3 = if which == "Setup" then TAB_ACTIVE else TAB_INACTIVE
+	captureTabBtn.BackgroundColor3 = if which == "Capture" then TAB_ACTIVE else TAB_INACTIVE
+end
+setupTabBtn.MouseButton1Click:Connect(function() setActiveTab("Setup") end)
+captureTabBtn.MouseButton1Click:Connect(function() setActiveTab("Capture") end)
+
+-- Persistent status bar pinned to the bottom of the dock, visible on both tabs.
+local statusBar = Instance.new("Frame")
+statusBar.AnchorPoint = Vector2.new(0, 1)
+statusBar.Position = UDim2.new(0, 0, 1, 0)
+statusBar.Size = UDim2.new(1, 0, 0, STATUS_BAR_H)
+statusBar.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+statusBar.BorderSizePixel = 0
+statusBar.Parent = root
+local statusPad = Instance.new("UIPadding")
+statusPad.PaddingTop = UDim.new(0, 6)
+statusPad.PaddingBottom = UDim.new(0, 6)
+statusPad.PaddingLeft = UDim.new(0, 12)
+statusPad.PaddingRight = UDim.new(0, 12)
+statusPad.Parent = statusBar
+
+-- Presets section (populated later, once all dependencies exist).
+local presetsSection = makeSection("Presets", tabSetup, 1)
 
 -- Selection section
-local selSection = makeSection("Selection", scroll, 1)
+local selSection = makeSection("Selection", tabSetup, 2)
 local selectionLabel = makeLabel("(nothing selected)", selSection)
 selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
 
 -- Size section
-local sizeSection = makeSection("Icon size", scroll, 2)
+local sizeSection = makeSection("Icon size", tabSetup, 3)
 
 local SIZE_PRESETS = { 64, 128, 256, 512, 1024 }
 local presetRow = Instance.new("Frame")
@@ -575,22 +517,157 @@ aspectCycle = makeCycle(sizeSection, {
 	end,
 })
 
--- Camera section: FOV slider replaces the Perspective/Orthographic toggle.
-local cameraSection = makeSection("Camera", scroll, 3)
-local fovSlider
+-- Camera section: FOV plus orbit (yaw/pitch/distance) around the model.
+-- Forward declarations so frameCameraOnSelection (later) can sync visuals.
+local fovSlider, yawSlider, pitchSlider, distanceSlider, panXSlider, panYSlider
+local applyOrbit: () -> ()
+
+-- Angular step (deg) that produces ~STEP_SCREEN_FRACTION of viewport movement
+-- at the current FOV. Narrow FOV → smaller step (so a ±click doesn't sweep
+-- the model across the screen); wide FOV → larger step.
+local function fovStepDegrees(): number
+	return math.deg(STEP_SCREEN_FRACTION * 2 * math.tan(math.rad(state.fov) / 2))
+end
+local cameraSection = makeSection("Camera", tabSetup, 4)
+
+-- Framing target: what point in the world the camera centers on.
+local customRow
+local customLabel
+local function updateCustomLabel()
+	local p = state.centerCustomPart
+	if customLabel then
+		customLabel.Text = if p and p.Parent then "Custom part: " .. p.Name else "Custom part: (none, pick one)"
+	end
+end
+
+local targetCycle = makeCycle(cameraSection, {
+	label = "Target",
+	options = { "Model", "PrimaryPart", "Custom" },
+	default = state.centerMode,
+	onChange = function(v)
+		state.centerMode = v
+		if customRow then customRow.Visible = (v == "Custom") end
+		if applyOrbit then applyOrbit() end
+	end,
+})
+
+customRow = Instance.new("Frame")
+customRow.BackgroundTransparency = 1
+customRow.Size = UDim2.new(1, 0, 0, 26)
+customRow.Visible = (state.centerMode == "Custom")
+customRow.Parent = cameraSection
+
+customLabel = Instance.new("TextLabel")
+customLabel.BackgroundTransparency = 1
+customLabel.Font = Enum.Font.Gotham
+customLabel.TextSize = 12
+customLabel.TextColor3 = Color3.fromRGB(180, 180, 195)
+customLabel.TextXAlignment = Enum.TextXAlignment.Left
+customLabel.TextTruncate = Enum.TextTruncate.AtEnd
+customLabel.Size = UDim2.new(1, -110, 1, 0)
+customLabel.Position = UDim2.new(0, 0, 0, 0)
+customLabel.Parent = customRow
+updateCustomLabel()
+
+local pickBtn = makeButton("Pick selected", customRow)
+pickBtn.Size = UDim2.new(0, 106, 1, 0)
+pickBtn.Position = UDim2.new(1, -106, 0, 0)
+pickBtn.TextSize = 12
+pickBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+pickBtn.MouseButton1Click:Connect(function()
+	for _, inst in Selection:Get() do
+		if inst:IsA("BasePart") then
+			state.centerCustomPart = inst
+			updateCustomLabel()
+			if applyOrbit then applyOrbit() end
+			return
+		end
+	end
+	customLabel.Text = "Custom part: select a BasePart in Explorer first"
+end)
+
 fovSlider = makeSlider(cameraSection, {
 	label = "Field of view",
 	min = FOV_MIN,
 	max = FOV_MAX,
 	default = state.fov,
 	suffix = "°",
+	step = 1,
 	onChange = function(v)
 		state.fov = v
-		-- Live-preview: also push to camera FOV so the user sees the framing change.
 		local cam = Workspace.CurrentCamera
 		if cam then cam.FieldOfView = v end
+		-- If we already drive the camera, distance is FOV-dependent, so reapply.
+		if cam and cam.CameraType == Enum.CameraType.Scriptable then
+			if applyOrbit then applyOrbit() end
+		end
 	end,
 })
+yawSlider = makeSlider(cameraSection, {
+	label = "Yaw",
+	min = ORBIT_YAW_MIN,
+	max = ORBIT_YAW_MAX,
+	default = state.orbitYaw,
+	format = function(v) return string.format("%.1f°", v) end,
+	step = fovStepDegrees,
+	onChange = function(v)
+		state.orbitYaw = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+pitchSlider = makeSlider(cameraSection, {
+	label = "Pitch",
+	min = ORBIT_PITCH_MIN,
+	max = ORBIT_PITCH_MAX,
+	default = state.orbitPitch,
+	format = function(v) return string.format("%.1f°", v) end,
+	step = fovStepDegrees,
+	onChange = function(v)
+		state.orbitPitch = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+distanceSlider = makeSlider(cameraSection, {
+	label = "Distance",
+	min = ORBIT_DISTANCE_MIN,
+	max = ORBIT_DISTANCE_MAX,
+	default = state.orbitDistance,
+	format = function(v) return string.format("%.2fx", v) end,
+	step = 0.05,
+	onChange = function(v)
+		state.orbitDistance = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+panXSlider = makeSlider(cameraSection, {
+	label = "Pan X (←→)",
+	min = PAN_MIN,
+	max = PAN_MAX,
+	default = state.panX,
+	format = function(v) return string.format("%+.2f", v) end,
+	step = 0.05,
+	onChange = function(v)
+		state.panX = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+panYSlider = makeSlider(cameraSection, {
+	label = "Pan Y (↑↓)",
+	min = PAN_MIN,
+	max = PAN_MAX,
+	default = state.panY,
+	format = function(v) return string.format("%+.2f", v) end,
+	step = 0.05,
+	onChange = function(v)
+		state.panY = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+
+local centerButton = makeButton("Center camera on selection", cameraSection)
+centerButton.Size = UDim2.new(1, 0, 0, 32)
+centerButton.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+
 local fovHint = Instance.new("TextLabel")
 fovHint.BackgroundTransparency = 1
 fovHint.TextColor3 = Color3.fromRGB(120, 122, 135)
@@ -598,12 +675,12 @@ fovHint.Font = Enum.Font.Gotham
 fovHint.TextSize = 11
 fovHint.TextXAlignment = Enum.TextXAlignment.Left
 fovHint.TextWrapped = true
-fovHint.Text = "Low FOV = orthographic look. High FOV = realistic perspective."
-fovHint.Size = UDim2.new(1, 0, 0, 28)
+fovHint.Text = "Yaw/Pitch orbit the model. Distance scales auto-fit (FOV-aware). Pan slides view without rotating. Studio camera is restored when you close the plugin."
+fovHint.Size = UDim2.new(1, 0, 0, 44)
 fovHint.Parent = cameraSection
 
 -- Background mode section
-local bgSection = makeSection("Background", scroll, 4)
+local bgSection = makeSection("Background", tabCapture, 1)
 local bgRow = Instance.new("Frame")
 bgRow.BackgroundTransparency = 1
 bgRow.Size = UDim2.new(1, 0, 0, 32)
@@ -616,38 +693,11 @@ solidButton.Size = UDim2.new(0.5, -3, 1, 0)
 solidButton.Position = UDim2.new(0.5, 3, 0, 0)
 
 -- Color rows: hex input + clickable swatch that cycles through preset
--- key-friendly colors (high-saturation, far apart in RGB space).
-local COLOR_PRESETS = {
-	Color3.fromRGB(255, 0, 255),  -- magenta
-	Color3.fromRGB(0, 255, 0),    -- green
-	Color3.fromRGB(0, 255, 255),  -- cyan
-	Color3.fromRGB(255, 255, 0),  -- yellow
-	Color3.fromRGB(255, 0, 0),    -- red
-	Color3.fromRGB(0, 0, 255),    -- blue
-	Color3.fromRGB(255, 255, 255),-- white
-	Color3.fromRGB(0, 0, 0),      -- black
-}
-
-local function parseHex(s: string): Color3?
-	s = s:gsub("[#%s]", "")
-	if #s == 3 then
-		-- "#FA0" → "FFAA00"
-		s = s:sub(1, 1):rep(2) .. s:sub(2, 2):rep(2) .. s:sub(3, 3):rep(2)
-	end
-	if #s ~= 6 then return nil end
-	local r = tonumber(s:sub(1, 2), 16)
-	local g = tonumber(s:sub(3, 4), 16)
-	local b = tonumber(s:sub(5, 6), 16)
-	if not r or not g or not b then return nil end
-	return Color3.fromRGB(r, g, b)
-end
-
-local function colorToHex(c: Color3): string
-	return string.format("#%02X%02X%02X",
-		math.floor(c.R * 255 + 0.5),
-		math.floor(c.G * 255 + 0.5),
-		math.floor(c.B * 255 + 0.5))
-end
+-- key-friendly colors (high-saturation, far apart in RGB space). The
+-- parser/formatter/palette live in the Colors module.
+local COLOR_PRESETS = Colors.PRESETS
+local parseHex = Colors.parseHex
+local colorToHex = Colors.toHex
 
 local function colorRow(parent: Instance, label: string, initial: Color3, onChange: ((Color3) -> ())?)
 	local row = Instance.new("Frame")
@@ -693,11 +743,11 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	hint.Position = UDim2.new(0, 194, 0, 0)
 	hint.Parent = row
 
-	local function setCurrent(c: Color3)
+	local function setCurrent(c: Color3, silent: boolean?)
 		current = c
 		swatch.BackgroundColor3 = c
 		hexBox.Text = colorToHex(c)
-		if onChange then onChange(c) end
+		if not silent and onChange then onChange(c) end
 	end
 
 	hexBox.FocusLost:Connect(function()
@@ -719,27 +769,25 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	local function read(): Color3
 		return current
 	end
-	return read
+	return read, setCurrent
 end
 
-local readKeyA = colorRow(bgSection, "Key A", state.keyA, function(c) state.keyA = c end)
-local readKeyB = colorRow(bgSection, "Key B", state.keyB, function(c) state.keyB = c end)
-local readSolid = colorRow(bgSection, "Solid", state.solidBg, function(c) state.solidBg = c end)
+local readKeyA, setKeyA = colorRow(bgSection, "Key A", state.keyA, function(c) state.keyA = c end)
+local readKeyB, setKeyB = colorRow(bgSection, "Key B", state.keyB, function(c) state.keyB = c end)
+local readSolid, setSolid = colorRow(bgSection, "Solid", state.solidBg, function(c) state.solidBg = c end)
 
 local keyBLabel = bgSection:FindFirstChildOfClass("Frame") -- placeholder; we'll find labels by walking
 -- We don't need to hide Key B in solid mode (it's harmless), just visually subtle.
 
--- Action buttons
-local centerButton = makeButton("Center camera on selection", scroll)
-centerButton.LayoutOrder = 5
-centerButton.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
-
-local captureButton = makeButton("Capture", scroll)
-captureButton.LayoutOrder = 6
+-- Capture button lives on the Capture tab, just above the preview.
+local captureButton = makeButton("Capture", tabCapture)
+captureButton.LayoutOrder = 2
+captureButton.Size = UDim2.new(1, 0, 0, 44)
+captureButton.TextSize = 16
 captureButton.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 
 -- Preview area
-local previewSection = makeSection("Preview", scroll, 7)
+local previewSection = makeSection("Preview", tabCapture, 3)
 local previewFrame = Instance.new("Frame")
 previewFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 previewFrame.BorderSizePixel = 0
@@ -786,14 +834,14 @@ previewImage.Position = UDim2.new(0, 8, 0, 8)
 previewImage.Image = ""
 previewImage.Parent = previewFrame
 
-local uploadButton = makeButton("Upload to Roblox", scroll)
-uploadButton.LayoutOrder = 8
+local uploadButton = makeButton("Upload to Roblox", tabCapture)
+uploadButton.LayoutOrder = 4
 uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
 -- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", scroll, 9)
+local resultSection = makeSection("Last upload", tabCapture, 5)
 resultSection.Visible = false
 
 -- Helper text above the box
@@ -803,7 +851,7 @@ idHint.TextColor3 = Color3.fromRGB(150, 152, 165)
 idHint.Font = Enum.Font.Gotham
 idHint.TextSize = 11
 idHint.TextXAlignment = Enum.TextXAlignment.Left
-idHint.Text = "Click a button below — text will be selected, then Ctrl+C."
+idHint.Text = "Click a button below: text will be selected, then Ctrl+C."
 idHint.Size = UDim2.new(1, 0, 0, 14)
 idHint.Parent = resultSection
 
@@ -895,7 +943,7 @@ copyIdButton.MouseButton1Click:Connect(function()
 	idBox.Text = currentAssetId
 	selectAll()
 	local copied = tryClipboard(currentAssetId)
-	flashButton(copyIdButton, copyIdOriginal, if copied then "Copied ✓" else "Selected — Ctrl+C")
+	flashButton(copyIdButton, copyIdOriginal, if copied then "Copied ✓" else "Selected, press Ctrl+C")
 end)
 copyUriButton.MouseButton1Click:Connect(function()
 	if currentAssetId == "" then return end
@@ -903,10 +951,10 @@ copyUriButton.MouseButton1Click:Connect(function()
 	idBox.Text = uri
 	selectAll()
 	local copied = tryClipboard(uri)
-	flashButton(copyUriButton, copyUriOriginal, if copied then "Copied ✓" else "Selected — Ctrl+C")
+	flashButton(copyUriButton, copyUriOriginal, if copied then "Copied ✓" else "Selected, press Ctrl+C")
 end)
 
--- Status text
+-- Status text lives in the persistent status bar at the bottom of the dock.
 local status = Instance.new("TextLabel")
 status.BackgroundTransparency = 1
 status.TextColor3 = Color3.fromRGB(180, 180, 200)
@@ -914,11 +962,10 @@ status.Font = Enum.Font.Gotham
 status.TextSize = 12
 status.TextWrapped = true
 status.TextXAlignment = Enum.TextXAlignment.Left
-status.TextYAlignment = Enum.TextYAlignment.Top
-status.Size = UDim2.new(1, 0, 0, 40)
-status.LayoutOrder = 10
+status.TextYAlignment = Enum.TextYAlignment.Center
+status.Size = UDim2.new(1, 0, 1, 0)
 status.Text = "Ready."
-status.Parent = scroll
+status.Parent = statusBar
 
 local function setStatus(text: string, isError: boolean?)
 	status.Text = text
@@ -978,7 +1025,10 @@ heightBox.FocusLost:Connect(function() readSizes(heightBox) end)
 
 local overlayGui = Instance.new("ScreenGui")
 overlayGui.Name = "PixelForgeOverlay"
-overlayGui.IgnoreGuiInset = true
+-- IgnoreGuiInset must be false so the overlay's coordinate origin matches
+-- Camera.ViewportSize (below the topbar). Otherwise the crop rectangle and
+-- dim regions get shifted up by the topbar inset.
+overlayGui.IgnoreGuiInset = false
 overlayGui.DisplayOrder = 5
 overlayGui.ResetOnSpawn = false
 overlayGui.Enabled = false
@@ -1047,7 +1097,7 @@ local function setOverlayActive(active: boolean)
 	if overlayConn then overlayConn:Disconnect() end
 	if active then
 		updateOverlay()
-		overlayConn = game:GetService("RunService").RenderStepped:Connect(updateOverlay)
+		overlayConn = RunService.RenderStepped:Connect(updateOverlay)
 	else
 		overlayConn = nil
 	end
@@ -1096,10 +1146,88 @@ refreshSelectionLabel()
 -- Camera framing
 -- =====================================================================
 
-local function boundingSphereRadius(model: Model): (Vector3, number)
+-- Full-model bounding sphere; used by backdrop sizing and geometry hiding
+-- which always need to cover the entire visible model.
+local function modelBoundingSphere(model: Model): (Vector3, number)
 	local cf, size = model:GetBoundingBox()
 	local r = math.sqrt(size.X * size.X + size.Y * size.Y + size.Z * size.Z) / 2
 	return cf.Position, r
+end
+
+-- The framing target depends on state.centerMode. PrimaryPart / Custom both
+-- collapse to "Model" when their referenced part is unavailable, so the
+-- camera always has something sensible to look at.
+local function partBoundingSphere(p: BasePart): (Vector3, number)
+	local s = p.Size
+	return p.Position, math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z) / 2
+end
+
+local function getFramingTarget(model: Model): (Vector3, number)
+	if state.centerMode == "PrimaryPart" and model.PrimaryPart then
+		return partBoundingSphere(model.PrimaryPart)
+	elseif state.centerMode == "Custom" then
+		local p = state.centerCustomPart
+		if p and p.Parent then
+			return partBoundingSphere(p)
+		end
+	end
+	return modelBoundingSphere(model)
+end
+
+local activeCameraTween: Tween? = nil
+
+local function orbitTargetCFrame(model: Model): (CFrame, number, Vector3, number)
+	local center, radius = getFramingTarget(model)
+	local fovRad = math.rad(state.fov)
+	local autoDist = (radius * FRAMING_MARGIN) / math.tan(fovRad / 2)
+	local dist = autoDist * state.orbitDistance
+	local yaw = math.rad(state.orbitYaw)
+	local pitch = math.rad(state.orbitPitch)
+	local cy, sy = math.cos(yaw), math.sin(yaw)
+	local cp, sp = math.cos(pitch), math.sin(pitch)
+	-- Offset from target: yaw rotates around +Y, pitch tilts up/down.
+	-- At yaw=0/pitch=0 the camera sits on +Z, looking toward -Z (toward model).
+	local offset = Vector3.new(cp * sy, sp, cp * cy) * dist
+	local basePos = center + offset
+	local baseCF = CFrame.lookAt(basePos, center, Vector3.yAxis)
+	-- Pan slides both camera + target along the view's right/up axes by the
+	-- same vector, so rotation is preserved.
+	local shift = baseCF.RightVector * (state.panX * radius) + baseCF.UpVector * (state.panY * radius)
+	return CFrame.lookAt(basePos + shift, center + shift, Vector3.yAxis), dist, center, radius
+end
+
+-- Snap-apply orbit driven by the sliders. Used while dragging the orbit
+-- controls. Puts the camera into Scriptable so Studio doesn't fight us.
+applyOrbit = function()
+	local m = getSelectedModel()
+	if not m then return end
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local target = orbitTargetCFrame(m)
+	if cam.CameraType ~= Enum.CameraType.Scriptable then
+		cam.CameraType = Enum.CameraType.Scriptable
+	end
+	cam.CFrame = target
+	cam.FieldOfView = state.fov
+end
+
+-- Tweened variant for state changes the user expects to feel deliberate (e.g.
+-- applying a preset). Snapping there is jarring when the framing flips far.
+local function applyOrbitTweened()
+	local m = getSelectedModel()
+	if not m then return false end
+	local cam = Workspace.CurrentCamera
+	if not cam then return false end
+	local target = orbitTargetCFrame(m)
+	cam.CameraType = Enum.CameraType.Scriptable
+	local tweenInfo = TweenInfo.new(CENTER_TWEEN_TIME, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+	local tween = TweenService:Create(cam, tweenInfo, { FieldOfView = state.fov, CFrame = target })
+	activeCameraTween = tween
+	tween.Completed:Connect(function()
+		if activeCameraTween == tween then activeCameraTween = nil end
+	end)
+	tween:Play()
+	return true
 end
 
 local function frameCameraOnSelection()
@@ -1111,33 +1239,247 @@ local function frameCameraOnSelection()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
 
-	local center, radius = boundingSphereRadius(m)
-	local fovDeg = state.fov
-	local fovRad = math.rad(fovDeg)
-	local distance = (radius * FRAMING_MARGIN) / math.tan(fovRad / 2)
-
-	-- Robust direction: use the vector from camera to model so the framing
-	-- works even if the camera was looking away (current LookVector might
-	-- not point at the model at all). Fall back to a 30°-down angle if the
-	-- camera is exactly on the model center.
-	local camPos = cam.CFrame.Position
-	local toModel = center - camPos
-	local dir: Vector3
-	if toModel.Magnitude > 0.001 then
-		dir = toModel.Unit
+	-- Preserve the user's current viewing angle: derive yaw/pitch from the
+	-- camera's current position relative to the framing target. Reset distance
+	-- and pan so the target lands nicely framed (the angle-only fix).
+	local center, radius = getFramingTarget(m)
+	local offset = cam.CFrame.Position - center
+	if offset.Magnitude < 0.001 then
+		state.orbitYaw = DEFAULT_ORBIT_YAW
+		state.orbitPitch = DEFAULT_ORBIT_PITCH
 	else
-		dir = Vector3.new(0, -0.3, -1).Unit
+		local horiz = math.sqrt(offset.X * offset.X + offset.Z * offset.Z)
+		state.orbitYaw = math.deg(math.atan2(offset.X, offset.Z))
+		state.orbitPitch = math.clamp(math.deg(math.atan2(offset.Y, horiz)), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
 	end
-	local newPos = center - dir * distance
-	local targetCFrame = CFrame.lookAt(newPos, center, Vector3.yAxis)
+	state.orbitDistance = DEFAULT_ORBIT_DISTANCE
+	state.panX = DEFAULT_PAN_X
+	state.panY = DEFAULT_PAN_Y
+	yawSlider.setValue(state.orbitYaw, false)
+	pitchSlider.setValue(state.orbitPitch, false)
+	distanceSlider.setValue(state.orbitDistance, false)
+	panXSlider.setValue(state.panX, false)
+	panYSlider.setValue(state.panY, false)
 
-	-- Smooth lerp via TweenService so the camera glides into place.
+	local targetCFrame, distance = orbitTargetCFrame(m)
+	cam.CameraType = Enum.CameraType.Scriptable
+
 	local tweenInfo = TweenInfo.new(CENTER_TWEEN_TIME, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
-	TweenService:Create(cam, tweenInfo, { FieldOfView = fovDeg, CFrame = targetCFrame }):Play()
-	setStatus(string.format("Framed '%s'  (radius=%.1f  dist=%.1f  fov=%d°)", m.Name, radius, distance, fovDeg))
+	local tween = TweenService:Create(cam, tweenInfo, { FieldOfView = state.fov, CFrame = targetCFrame })
+	activeCameraTween = tween
+	tween.Completed:Connect(function()
+		if activeCameraTween == tween then
+			activeCameraTween = nil
+		end
+	end)
+	tween:Play()
+	setStatus(string.format("Framed '%s'  (radius=%.1f  dist=%.1f  fov=%d°)", m.Name, radius, distance, state.fov))
 end
 
 centerButton.MouseButton1Click:Connect(frameCameraOnSelection)
+
+-- =====================================================================
+-- Presets: populate the Presets section UI.
+--
+-- A preset is a snapshot of every user-tweakable field that affects the
+-- icon (size, aspect, FOV, orbit, pan, target mode, background mode + colors).
+-- Apply a preset to a different Model to reproduce the same icon style.
+-- centerCustomPart is intentionally not stored — Instance refs can't survive
+-- across sessions, and the picked part is model-specific anyway.
+-- =====================================================================
+
+-- List container (each row added as a child later by rebuildPresetsList).
+local presetsList = Instance.new("Frame")
+presetsList.BackgroundTransparency = 1
+presetsList.AutomaticSize = Enum.AutomaticSize.Y
+presetsList.Size = UDim2.new(1, 0, 0, 0)
+presetsList.LayoutOrder = 1
+presetsList.Parent = presetsSection
+local presetsListLayout = Instance.new("UIListLayout")
+presetsListLayout.Padding = UDim.new(0, 4)
+presetsListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+presetsListLayout.Parent = presetsList
+
+local presetsEmptyLabel = Instance.new("TextLabel")
+presetsEmptyLabel.BackgroundTransparency = 1
+presetsEmptyLabel.TextColor3 = Color3.fromRGB(120, 122, 135)
+presetsEmptyLabel.Font = Enum.Font.Gotham
+presetsEmptyLabel.TextSize = 12
+presetsEmptyLabel.TextXAlignment = Enum.TextXAlignment.Left
+presetsEmptyLabel.TextWrapped = true
+presetsEmptyLabel.Text = "(no presets yet — save the current setup below)"
+presetsEmptyLabel.Size = UDim2.new(1, 0, 0, 18)
+presetsEmptyLabel.LayoutOrder = 2
+presetsEmptyLabel.Parent = presetsSection
+
+-- Save row: name input + save button.
+local saveRow = Instance.new("Frame")
+saveRow.BackgroundTransparency = 1
+saveRow.Size = UDim2.new(1, 0, 0, 28)
+saveRow.LayoutOrder = 3
+saveRow.Parent = presetsSection
+
+local nameBox = Instance.new("TextBox")
+nameBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+nameBox.BorderSizePixel = 0
+nameBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+nameBox.PlaceholderText = "Preset name"
+nameBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
+nameBox.Font = Enum.Font.Gotham
+nameBox.TextSize = 13
+nameBox.Text = ""
+nameBox.ClearTextOnFocus = false
+nameBox.TextXAlignment = Enum.TextXAlignment.Left
+nameBox.Size = UDim2.new(1, -78, 0, 26)
+nameBox.Position = UDim2.new(0, 0, 0, 1)
+local nameBoxPad = Instance.new("UIPadding")
+nameBoxPad.PaddingLeft = UDim.new(0, 8)
+nameBoxPad.PaddingRight = UDim.new(0, 8)
+nameBoxPad.Parent = nameBox
+corner(nameBox, 4)
+nameBox.Parent = saveRow
+
+local savePresetBtn = makeButton("Save", saveRow)
+savePresetBtn.Size = UDim2.new(0, 72, 0, 26)
+savePresetBtn.Position = UDim2.new(1, -72, 0, 1)
+savePresetBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
+savePresetBtn.TextSize = 13
+
+-- Forward declaration: applyPreset uses rebuildPresetsList? No, but the row
+-- handlers built by rebuildPresetsList call applyPreset. Declare both.
+local applyPreset: (Presets.Preset) -> ()
+local rebuildPresetsList: () -> ()
+
+rebuildPresetsList = function()
+	-- Clear previous rows.
+	for _, c in presetsList:GetChildren() do
+		if c:IsA("Frame") then c:Destroy() end
+	end
+	presetsEmptyLabel.Visible = (#presets == 0)
+
+	for i, p in presets do
+		local row = Instance.new("Frame")
+		row.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+		row.BorderSizePixel = 0
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = i
+		corner(row, 4)
+		row.Parent = presetsList
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.TextColor3 = Color3.fromRGB(230, 230, 240)
+		nameLbl.Font = Enum.Font.Gotham
+		nameLbl.TextSize = 13
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLbl.Text = p.name
+		nameLbl.Size = UDim2.new(1, -110, 1, 0)
+		nameLbl.Position = UDim2.new(0, 10, 0, 0)
+		nameLbl.Parent = row
+
+		local applyBtn = Instance.new("TextButton")
+		applyBtn.AutoButtonColor = true
+		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+		applyBtn.BorderSizePixel = 0
+		applyBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		applyBtn.Font = Enum.Font.GothamMedium
+		applyBtn.TextSize = 12
+		applyBtn.Text = "Apply"
+		applyBtn.Size = UDim2.new(0, 62, 0, 22)
+		applyBtn.Position = UDim2.new(1, -100, 0, 3)
+		corner(applyBtn, 4)
+		applyBtn.Parent = row
+		applyBtn.MouseButton1Click:Connect(function()
+			applyPreset(p)
+		end)
+
+		local delBtn = Instance.new("TextButton")
+		delBtn.AutoButtonColor = true
+		delBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 60)
+		delBtn.BorderSizePixel = 0
+		delBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 14
+		delBtn.Text = "×"
+		delBtn.Size = UDim2.new(0, 26, 0, 22)
+		delBtn.Position = UDim2.new(1, -32, 0, 3)
+		corner(delBtn, 4)
+		delBtn.Parent = row
+		delBtn.MouseButton1Click:Connect(function()
+			table.remove(presets, i)
+			savePresets()
+			rebuildPresetsList()
+			setStatus("Deleted preset: " .. p.name)
+		end)
+	end
+end
+
+applyPreset = function(p)
+	local v = p.values
+	-- 1. State (raw values first so any downstream code reads consistent data).
+	state.iconWidth = v.iconWidth
+	state.iconHeight = v.iconHeight
+	state.aspectRatio = v.aspectRatio
+	state.fov = v.fov
+	state.orbitYaw = v.orbitYaw
+	state.orbitPitch = v.orbitPitch
+	state.orbitDistance = v.orbitDistance
+	state.panX = v.panX
+	state.panY = v.panY
+	state.centerMode = v.centerMode
+	state.backgroundMode = v.backgroundMode
+	state.keyA = Presets.color3FromRGB(v.keyA)
+	state.keyB = Presets.color3FromRGB(v.keyB)
+	state.solidBg = Presets.color3FromRGB(v.solidBg)
+
+	-- 2. UI: sync each control's display without firing onChange (we've already
+	-- written state; avoid re-applying side effects per slider).
+	widthBox.Text = tostring(state.iconWidth)
+	heightBox.Text = tostring(state.iconHeight)
+	aspectCycle.setValue(state.aspectRatio, false)
+	fovSlider.setValue(state.fov, false)
+	yawSlider.setValue(state.orbitYaw, false)
+	pitchSlider.setValue(state.orbitPitch, false)
+	distanceSlider.setValue(state.orbitDistance, false)
+	panXSlider.setValue(state.panX, false)
+	panYSlider.setValue(state.panY, false)
+	targetCycle.setValue(state.centerMode, false)
+	-- targetCycle's onChange normally toggles customRow + applies orbit; mirror
+	-- the visibility bit here since we passed silent=false.
+	if customRow then customRow.Visible = (state.centerMode == "Custom") end
+	updateCustomLabel()
+	setKeyA(state.keyA, true)
+	setKeyB(state.keyB, true)
+	setSolid(state.solidBg, true)
+	refreshButtonStates()
+	updateOverlay()
+
+	-- 3. Camera: tween to the preset's framing if a model is selected.
+	local moved = applyOrbitTweened()
+	if moved then
+		setStatus("Applied preset: " .. p.name)
+	else
+		setStatus("Applied preset: " .. p.name .. " (select a Model to see the framing)")
+	end
+end
+
+savePresetBtn.MouseButton1Click:Connect(function()
+	local name = nameBox.Text
+	-- Trim whitespace; fall back to "Preset N" if empty.
+	name = (name:gsub("^%s+", ""):gsub("%s+$", ""))
+	if name == "" then
+		name = string.format("Preset %d", #presets + 1)
+	end
+	local p = Presets.fromState(name, state)
+	table.insert(presets, p)
+	savePresets()
+	nameBox.Text = ""
+	rebuildPresetsList()
+	setStatus("Saved preset: " .. name)
+end)
+
+rebuildPresetsList()
 
 -- =====================================================================
 -- Backdrop part + lighting management
@@ -1178,7 +1520,7 @@ local function restoreLighting(snap: LightingSnapshot)
 end
 
 -- Hide visible geometry between the camera and the backdrop. Without this,
--- anything occluding the backdrop (a baseplate, a wall) appears in the icon —
+-- anything occluding the backdrop (a baseplate, a wall) appears in the icon:
 -- those pixels look the same in both passes so the alpha math reads them as
 -- opaque, including any shadows the model casts onto them.
 --
@@ -1197,9 +1539,10 @@ local function hideOtherGeometry(model: Model, backdrop: Part): GeometrySnapshot
 	local cam = Workspace.CurrentCamera
 	if not cam then return snap end
 
-	local _, radius = boundingSphereRadius(model)
+	-- Geometry hiding always needs full-model coverage, regardless of which
+	-- part the camera is framed on.
+	local modelCenter, radius = modelBoundingSphere(model)
 	local camPos = cam.CFrame.Position
-	local modelCenter = model:GetBoundingBox().Position
 	local searchCenter = (camPos + modelCenter) / 2
 	-- Cover the entire camera-to-backdrop axis plus generous lateral margin.
 	local searchRadius = (camPos - modelCenter).Magnitude * 0.5 + radius * 8
@@ -1228,6 +1571,21 @@ local function hideOtherGeometry(model: Model, backdrop: Part): GeometrySnapshot
 		end
 	end
 
+	-- SurfaceGuis / BillboardGuis render independently of part Transparency, so
+	-- hiding the part doesn't hide them. They also can be parented anywhere
+	-- (Adornee may point at a part while the GUI lives in ServerStorage etc.),
+	-- so the spatial part query above doesn't reliably catch them. Walk the
+	-- whole Workspace tree once, skipping anything inside the model we're
+	-- capturing so its own SurfaceGuis stay visible in the icon.
+	for _, descendant in Workspace:GetDescendants() do
+		if (descendant:IsA("SurfaceGui") or descendant:IsA("BillboardGui")) and (descendant :: any).Enabled then
+			if not descendant:IsDescendantOf(model) then
+				record(descendant, "Enabled")
+				;(descendant :: any).Enabled = false
+			end
+		end
+	end
+
 	-- Terrain decoration (grass) can't be spatially queried, so we just toggle
 	-- the global flag. Terrain itself (the ground mesh) has no Transparency.
 	pcall(function()
@@ -1249,12 +1607,14 @@ end
 
 local function spawnBackdrop(model: Model, color: Color3): Part
 	local cam = Workspace.CurrentCamera
-	local center = model:GetBoundingBox().Position
+	-- Backdrop is placed behind the framing target (so it actually sits behind
+	-- whatever the camera is pointed at), but sized for the full model so the
+	-- alpha math works even when the target is just a small inner part.
+	local center = getFramingTarget(model)
+	local _, radius = modelBoundingSphere(model)
 	local lookFrom = cam.CFrame.Position
 	local dir = (center - lookFrom).Unit
 
-	-- Place backdrop beyond the model, perpendicular to view direction.
-	local _, radius = boundingSphereRadius(model)
 	local backdropDist = radius * 4
 	local backdropCenter = center + dir * backdropDist
 
@@ -1327,177 +1687,15 @@ end
 
 -- Crop region (in source pixels) → write into a new EditableImage at target size.
 -- Uses bilinear sampling. `pixelsBuf` is RGBA8.
-local function resizeAndCrop(
-	srcBuf: buffer,
-	srcW: number,
-	srcH: number,
-	cropX: number,
-	cropY: number,
-	cropW: number,
-	cropH: number,
-	targetW: number,
-	targetH: number
-): buffer
-	local out = buffer.create(targetW * targetH * 4)
-	for y = 0, targetH - 1 do
-		local fy = cropY + ((y + 0.5) / targetH) * cropH - 0.5
-		local y0 = math.floor(fy)
-		local y1 = math.min(y0 + 1, srcH - 1)
-		local ty = fy - y0
-		y0 = math.max(0, math.min(y0, srcH - 1))
-		for x = 0, targetW - 1 do
-			local fx = cropX + ((x + 0.5) / targetW) * cropW - 0.5
-			local x0 = math.floor(fx)
-			local x1 = math.min(x0 + 1, srcW - 1)
-			local tx = fx - x0
-			x0 = math.max(0, math.min(x0, srcW - 1))
-
-			local i00 = (y0 * srcW + x0) * 4
-			local i01 = (y0 * srcW + x1) * 4
-			local i10 = (y1 * srcW + x0) * 4
-			local i11 = (y1 * srcW + x1) * 4
-
-			for c = 0, 3 do
-				local a = buffer.readu8(srcBuf, i00 + c)
-				local b = buffer.readu8(srcBuf, i01 + c)
-				local d = buffer.readu8(srcBuf, i10 + c)
-				local e = buffer.readu8(srcBuf, i11 + c)
-				local top = a + (b - a) * tx
-				local bot = d + (e - d) * tx
-				local v = top + (bot - top) * ty
-				buffer.writeu8(out, (y * targetW + x) * 4 + c, math.clamp(math.floor(v + 0.5), 0, 255))
-			end
-		end
-	end
-	return out
-end
-
--- Two-pass alpha extraction.
--- For each pixel: D = colorA - colorB (constant vector in RGB).
--- (1 - alpha) = ((P_A - P_B) · D) / (D · D)
--- foreground = (P_A - (1 - alpha) * colorA) / alpha
--- Sample the actual rendered backdrop color from corners of the capture.
--- The crop is always centered so the corners are guaranteed to be pure
--- backdrop, never model. Average four small patches (one per corner) to
--- catch any lighting gradient across the face and to reduce per-pixel noise.
-local function sampleBackdropColor(buf: buffer, width: number, height: number): Color3
-	local r, g, b, n = 0, 0, 0, 0
-	local PATCH = 10
-	local MARGIN = 4
-	local function sampleRect(x0: number, y0: number)
-		local xs, xe = math.max(0, x0), math.min(width - 1, x0 + PATCH - 1)
-		local ys, ye = math.max(0, y0), math.min(height - 1, y0 + PATCH - 1)
-		for y = ys, ye do
-			for x = xs, xe do
-				local i = (y * width + x) * 4
-				r += buffer.readu8(buf, i + 0)
-				g += buffer.readu8(buf, i + 1)
-				b += buffer.readu8(buf, i + 2)
-				n += 1
-			end
-		end
-	end
-	sampleRect(MARGIN, MARGIN)
-	sampleRect(width - MARGIN - PATCH, MARGIN)
-	sampleRect(MARGIN, height - MARGIN - PATCH)
-	sampleRect(width - MARGIN - PATCH, height - MARGIN - PATCH)
-	if n == 0 then return Color3.new(1, 0, 1) end
-	return Color3.new(r / n / 255, g / n / 255, b / n / 255)
-end
-
-local function extractAlpha(
-	bufA: buffer,
-	bufB: buffer,
-	width: number,
-	height: number,
-	colorA: Color3,
-	colorB: Color3
-): buffer
-	local out = buffer.create(width * height * 4)
-	local dR = colorA.R * 255 - colorB.R * 255
-	local dG = colorA.G * 255 - colorB.G * 255
-	local dB = colorA.B * 255 - colorB.B * 255
-	local dDotD = dR * dR + dG * dG + dB * dB
-	if dDotD < 1e-3 then
-		warn("[PixelForge] Key colors A and B are too similar; falling back to opaque.")
-		buffer.copy(out, 0, bufA, 0, width * height * 4)
-		for i = 0, width * height - 1 do
-			buffer.writeu8(out, i * 4 + 3, 255)
-		end
-		return out
-	end
-
-	for i = 0, width * height - 1 do
-		local pA_r = buffer.readu8(bufA, i * 4 + 0)
-		local pA_g = buffer.readu8(bufA, i * 4 + 1)
-		local pA_b = buffer.readu8(bufA, i * 4 + 2)
-		local pB_r = buffer.readu8(bufB, i * 4 + 0)
-		local pB_g = buffer.readu8(bufB, i * 4 + 1)
-		local pB_b = buffer.readu8(bufB, i * 4 + 2)
-
-		local diffR = pA_r - pB_r
-		local diffG = pA_g - pB_g
-		local diffB = pA_b - pB_b
-
-		-- (1 - alpha) = (diff · d) / (d · d), clamped to [0, 1].
-		local oneMinusA = (diffR * dR + diffG * dG + diffB * dB) / dDotD
-		oneMinusA = math.clamp(oneMinusA, 0, 1)
-		local alpha = 1 - oneMinusA
-
-		-- Matte tightening: in practice, opaque pixels come out at ~0.85–0.95
-		-- because the Neon backdrop emits light onto the model differently
-		-- between the two captures, and the math interprets that diff as
-		-- partial transparency. Snap near-opaque to fully opaque and
-		-- near-transparent to fully transparent; stretch the middle to
-		-- preserve genuine anti-aliased edges.
-		local LO, HI = 0.05, 0.85
-		if alpha < LO then
-			alpha = 0
-		elseif alpha > HI then
-			alpha = 1
-		else
-			alpha = (alpha - LO) / (HI - LO)
-		end
-		-- Recompute (1-alpha) for foreground unmix so it stays consistent.
-		oneMinusA = 1 - alpha
-
-		local fr, fg, fb
-		if alpha < 1e-3 then
-			fr, fg, fb = 0, 0, 0
-		else
-			-- foreground = (P_A - (1-a) * colorA) / alpha
-			fr = (pA_r - oneMinusA * colorA.R * 255) / alpha
-			fg = (pA_g - oneMinusA * colorA.G * 255) / alpha
-			fb = (pA_b - oneMinusA * colorA.B * 255) / alpha
-		end
-
-		buffer.writeu8(out, i * 4 + 0, math.clamp(math.floor(fr + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 1, math.clamp(math.floor(fg + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 2, math.clamp(math.floor(fb + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 3, math.clamp(math.floor(alpha * 255 + 0.5), 0, 255))
-	end
-	return out
-end
-
--- =====================================================================
--- Capture pipeline
--- =====================================================================
-
+-- Pure pixel-buffer operations live in src/CaptureMath.luau. computeCrop is
+-- wrapped here so existing call sites can keep their 2-arg form.
+local resizeAndCrop = CaptureMath.resizeAndCrop
+local sampleBackdropColor = CaptureMath.sampleBackdropColor
+local extractAlpha = CaptureMath.extractAlpha
 local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
-	local iconAR = state.iconWidth / state.iconHeight
-	local vpAR = srcW / srcH
-	local cropW, cropH
-	if iconAR > vpAR then
-		cropW = srcW
-		cropH = srcW / iconAR
-	else
-		cropH = srcH
-		cropW = srcH * iconAR
-	end
-	local cropX = (srcW - cropW) / 2
-	local cropY = (srcH - cropH) / 2
-	return cropX, cropY, cropW, cropH
+	return CaptureMath.computeCrop(srcW, srcH, state.iconWidth, state.iconHeight)
 end
+
 
 local function runCapture()
 	local model = getSelectedModel()
@@ -1515,6 +1713,15 @@ local function runCapture()
 	-- Hide overlay during capture
 	local hadOverlay = overlayGui.Enabled
 	overlayGui.Enabled = false
+
+	-- Temporarily turn off StarterGui.ShowDevelopmentGui so StarterGui contents
+	-- don't bleed into the screenshot. Restored after.
+	local starterGui = game:GetService("StarterGui")
+	local prevDevGui: boolean? = nil
+	pcall(function()
+		prevDevGui = starterGui.ShowDevelopmentGui
+		starterGui.ShowDevelopmentGui = false
+	end)
 
 	-- Hide Studio's selection wireframe by clearing selection during capture.
 	local prevSelection = Selection:Get()
@@ -1589,6 +1796,9 @@ local function runCapture()
 	restoreLighting(snap)
 	overlayGui.Enabled = hadOverlay
 	Selection:Set(prevSelection)
+	if prevDevGui ~= nil then
+		pcall(function() starterGui.ShowDevelopmentGui = prevDevGui end)
+	end
 
 	captureButton.AutoButtonColor = true
 	captureButton.Text = "Capture"
@@ -1614,8 +1824,124 @@ local function runCapture()
 	setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
 end
 
+-- One-time warning before the first capture: viewport overlays (other
+-- plugin widgets, gizmos from non-PixelForge tools, Studio chrome) end up
+-- in the screenshot, and PixelForge can't hide those automatically.
+local CAPTURE_WARNING_SETTING = SETTING_PREFIX .. "CaptureWarningShown"
+
+local function showCaptureWarning(onProceed: () -> ())
+	local W, H = 480, 290
+	local info = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		true, true,
+		W, H, W, H
+	)
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeCaptureWarning", info)
+	w.Title = "Before you capture"
+	w.Name = "PixelForgeCaptureWarning"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 20)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 20)
+	pad.PaddingRight = UDim.new(0, 20)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 12)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 18
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+	title.TextWrapped = true
+	title.Text = "Heads up: viewport overlays will appear in the icon"
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	local card = Instance.new("Frame")
+	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BorderSizePixel = 0
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.LayoutOrder = 2
+	corner(card, 6)
+	stroke(card, Color3.fromRGB(180, 140, 60), 1)
+	card.Parent = bg
+
+	local cardPad = Instance.new("UIPadding")
+	cardPad.PaddingTop = UDim.new(0, 12)
+	cardPad.PaddingBottom = UDim.new(0, 12)
+	cardPad.PaddingLeft = UDim.new(0, 14)
+	cardPad.PaddingRight = UDim.new(0, 14)
+	cardPad.Parent = card
+
+	local body = Instance.new("TextLabel")
+	body.BackgroundTransparency = 1
+	body.Font = Enum.Font.Gotham
+	body.TextSize = 13
+	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextXAlignment = Enum.TextXAlignment.Left
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.TextWrapped = true
+	body.Text = "Anything visible in the viewport when you press Capture ends up in the icon: other plugin widgets, gizmos from non-PixelForge tools, Studio overlays, etc.\n\nPixelForge already hides your model's selection box and its own crop overlay during capture, but it can't touch other plugins or Studio chrome. Move or hide them first if needed.\n\nThis notice won't show again after you continue."
+	body.Size = UDim2.new(1, 0, 0, 0)
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.Parent = card
+
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.LayoutOrder = 3
+	row.Parent = bg
+
+	local rowList = Instance.new("UIListLayout")
+	rowList.FillDirection = Enum.FillDirection.Horizontal
+	rowList.Padding = UDim.new(0, 10)
+	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	rowList.SortOrder = Enum.SortOrder.LayoutOrder
+	rowList.Parent = row
+
+	local cancelBtn = makeButton("Cancel", row)
+	cancelBtn.LayoutOrder = 1
+	cancelBtn.Size = UDim2.new(0, 110, 0, 36)
+	cancelBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+	end)
+
+	local proceedBtn = makeButton("Capture now", row)
+	proceedBtn.LayoutOrder = 2
+	proceedBtn.Size = UDim2.new(0, 140, 0, 36)
+	proceedBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	proceedBtn.MouseButton1Click:Connect(function()
+		pcall(function() plugin:SetSetting(CAPTURE_WARNING_SETTING, true) end)
+		w:Destroy()
+		onProceed()
+	end)
+end
+
 captureButton.MouseButton1Click:Connect(function()
-	task.spawn(runCapture)
+	local ok, shown = pcall(function() return plugin:GetSetting(CAPTURE_WARNING_SETTING) end)
+	if ok and shown then
+		task.spawn(runCapture)
+	else
+		showCaptureWarning(function()
+			task.spawn(runCapture)
+		end)
+	end
 end)
 
 -- =====================================================================
@@ -1758,6 +2084,9 @@ end)
 
 plugin.Unloading:Connect(function()
 	saveSettings()
+	-- Final safety net: undo any live Studio modifications. Covers Studio
+	-- close, plugin uninstall/update, and any other reason we get unloaded.
+	pcall(restoreStudioSnapshot)
 	if overlayConn then overlayConn:Disconnect() end
 	if overlayGui then overlayGui:Destroy() end
 	if state.lastEditableImage then
@@ -1772,10 +2101,13 @@ end)
 local WELCOME_SETTING = SETTING_PREFIX .. "WelcomeShown"
 
 local function showWelcomeDialog()
+	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
+	-- resize, but min == initial prevents the user from shrinking it.
+	local W, H = 460, 260
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
-		500, 380, 420, 320
+		W, H, W, H
 	)
 	local w = plugin:CreateDockWidgetPluginGui("PixelForgeWelcome", info)
 	w.Title = "Welcome to PixelForge"
@@ -1808,7 +2140,8 @@ local function showWelcomeDialog()
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "Thank you for purchasing PixelForge!"
-	title.Size = UDim2.new(1, 0, 0, 26)
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
 	title.LayoutOrder = 1
 	title.Parent = bg
 
@@ -1820,7 +2153,8 @@ local function showWelcomeDialog()
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
 	subtitle.Text = "We hope you enjoy creating icons with it."
-	subtitle.Size = UDim2.new(1, 0, 0, 20)
+	subtitle.Size = UDim2.new(1, 0, 0, 0)
+	subtitle.AutomaticSize = Enum.AutomaticSize.Y
 	subtitle.LayoutOrder = 2
 	subtitle.Parent = bg
 
@@ -1853,8 +2187,9 @@ local function showWelcomeDialog()
 	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 	heading.TextXAlignment = Enum.TextXAlignment.Left
 	heading.TextWrapped = true
-	heading.Text = "Important — enable this Studio Beta:"
-	heading.Size = UDim2.new(1, 0, 0, 18)
+	heading.Text = "Important: enable this Studio Beta"
+	heading.Size = UDim2.new(1, 0, 0, 0)
+	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.Parent = card
 
 	local body = Instance.new("TextLabel")
