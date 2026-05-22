@@ -23,6 +23,14 @@ export type PresetValues = {
 	keyA: { number },       -- {R, G, B} floats 0..1
 	keyB: { number },
 	solidBg: { number },
+	-- Post-capture editor. All optional: older presets default these to no-op.
+	hueShift: number,           -- degrees, -180..180
+	saturation: number,         -- -1..1 (0 = no change)
+	brightness: number,         -- -1..1
+	contrast: number,           -- -1..1
+	outlineThickness: number,   -- pixels, 0..16
+	outlineColor: { number },   -- {R, G, B}
+	outlineOpacity: number,     -- 0..1
 }
 
 export type Preset = {
@@ -56,6 +64,13 @@ function Presets.fromState(name: string, state: any): Preset
 			keyA = rgbFromColor3(state.keyA),
 			keyB = rgbFromColor3(state.keyB),
 			solidBg = rgbFromColor3(state.solidBg),
+			hueShift = state.hueShift,
+			saturation = state.saturation,
+			brightness = state.brightness,
+			contrast = state.contrast,
+			outlineThickness = state.outlineThickness,
+			outlineColor = rgbFromColor3(state.outlineColor),
+			outlineOpacity = state.outlineOpacity,
 		},
 	}
 end
@@ -96,6 +111,13 @@ function Presets.sanitize(raw: any): Preset?
 			keyA = rgb(v.keyA, { 1, 0, 1 }),
 			keyB = rgb(v.keyB, { 0, 1, 0 }),
 			solidBg = rgb(v.solidBg, { 40 / 255, 44 / 255, 52 / 255 }),
+			hueShift = num(v.hueShift, 0),
+			saturation = num(v.saturation, 0),
+			brightness = num(v.brightness, 0),
+			contrast = num(v.contrast, 0),
+			outlineThickness = num(v.outlineThickness, 0),
+			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
+			outlineOpacity = num(v.outlineOpacity, 1),
 		},
 	}
 end

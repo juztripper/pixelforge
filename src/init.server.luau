@@ -34,6 +34,10 @@ local UIModule = require(script:WaitForChild("UI"))
 local Colors = require(script:WaitForChild("Colors"))
 local CaptureMath = require(script:WaitForChild("CaptureMath"))
 local Presets = require(script:WaitForChild("Presets"))
+local CaptureModule = require(script:WaitForChild("Capture"))
+local OverlayModule = require(script:WaitForChild("Overlay"))
+local Dialogs = require(script:WaitForChild("Dialogs"))
+local StudioSnapshot = require(script:WaitForChild("StudioSnapshot"))
 
 -- =====================================================================
 -- Config
@@ -65,8 +69,10 @@ local ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX = 0.3, 4.0
 local PAN_MIN, PAN_MAX = -2.0, 2.0
 
 -- Target on-screen movement per ± click for FOV-dependent sliders (yaw/pitch).
--- 0.04 ≈ 4% of viewport: precise but visible.
-local STEP_SCREEN_FRACTION = 0.04
+-- 0.015 ≈ 1.5% of viewport: sub-pixel-precision on the slider drag (which
+-- moves the camera much faster), so ± clicks feel like fine tuning rather
+-- than coarse hops.
+local STEP_SCREEN_FRACTION = 0.015
 
 -- Aspect ratio presets. Free = independent W/H. Others snap H to W (or W to H)
 -- based on which side changes.
@@ -109,7 +115,29 @@ local state = {
 	solidBg = DEFAULT_SOLID_BG,
 	keyA = DEFAULT_KEY_A,
 	keyB = DEFAULT_KEY_B,
-	lastEditableImage = nil :: EditableImage?,
+	-- Post-capture editor: HSV-style colour grading + outline. Stored on the
+	-- state so presets can capture them. They apply on top of the immutable
+	-- `originalBuffer` (full-res capture) for upload, and on top of the
+	-- downsampled `previewBuffer` for the live editor preview so dragging
+	-- sliders doesn't pay the cost of a 1024×1024 HSV+outline pass per frame.
+	hueShift = 0,
+	saturation = 0,
+	brightness = 0,
+	contrast = 0,
+	outlineThickness = 0,
+	outlineColor = Color3.fromRGB(0, 0, 0),
+	outlineOpacity = 1.0,
+	originalBuffer = nil :: buffer?,
+	originalWidth = 0,
+	originalHeight = 0,
+	previewBuffer = nil :: buffer?,
+	previewWidth = 0,
+	previewHeight = 0,
+	previewEditableImage = nil :: EditableImage?,
+	-- Full-resolution EditableImage rendered after a 250ms settle on the
+	-- editor controls. Swapped into the preview ImageLabel so the user sees
+	-- the sharp final result whenever they're not actively dragging.
+	fullEditableImage = nil :: EditableImage?,
 }
 
 -- =====================================================================
@@ -172,7 +200,9 @@ local function saveSettings()
 	set("solidBg", fromColor3(state.solidBg))
 end
 
-loadSettings()
+-- Persisted UI state is intentionally not loaded: closing the widget wipes
+-- it (see editor.resetSession), so every session starts at defaults. Saved
+-- presets are still loaded below since they are explicit user-authored data.
 
 -- Presets are stored as a single JSON-encoded list under one settings key.
 -- Each entry is a `Presets.Preset` (name + serialized values).
@@ -232,79 +262,50 @@ widget.Name = "PixelForge"
 -- only live runtime state (camera + a handful of dev-only Studio settings).
 -- =====================================================================
 
-type CameraSnapshot = { cframe: CFrame, fov: number, cameraType: Enum.CameraType, archivable: boolean, instance: Camera }
-type StudioSnapshot = { camera: CameraSnapshot?, showDevGui: boolean? }
-
-local studioSnapshot: StudioSnapshot? = nil
-
-local function takeStudioSnapshot()
-	if studioSnapshot then return end
-	local snap: StudioSnapshot = {}
-	local cam = Workspace.CurrentCamera
-	if cam then
-		snap.camera = {
-			cframe = cam.CFrame,
-			fov = cam.FieldOfView,
-			cameraType = cam.CameraType,
-			archivable = cam.Archivable,
-			instance = cam,
-		}
-		-- Mark the Camera non-archivable while the plugin owns it. Studio
-		-- excludes Archivable=false instances from the saved place file, so if
-		-- plugin.Unloading fails to fire on Studio close (it's unreliable when
-		-- the close happens before the autosave), our camera tweaks don't
-		-- accidentally end up persisted. Studio recreates a default Camera on
-		-- next load if none is found in the file.
-		pcall(function() cam.Archivable = false end)
-	end
-	pcall(function()
-		snap.showDevGui = game:GetService("StarterGui").ShowDevelopmentGui
-	end)
-	studioSnapshot = snap
-end
-
-local function restoreStudioSnapshot()
-	local snap = studioSnapshot
-	if not snap then return end
-	-- Clear first so a partial failure doesn't loop.
-	studioSnapshot = nil
-
-	local cam = Workspace.CurrentCamera
-	if cam and snap.camera then
-		-- Wrap each property in pcall so a single failure (e.g. Camera was
-		-- replaced) doesn't block restoring the rest.
-		pcall(function()
-			-- Setting CFrame on a non-Scriptable camera in edit mode is
-			-- sometimes ignored; flip to Scriptable, write, then restore type.
-			cam.CameraType = Enum.CameraType.Scriptable
-			cam.CFrame = snap.camera.cframe
-			cam.FieldOfView = snap.camera.fov
-			cam.CameraType = snap.camera.cameraType
-		end)
-	end
-	-- Restore Archivable on the original camera instance (might no longer be
-	-- CurrentCamera if it was swapped during the session).
-	if snap.camera and snap.camera.instance then
-		pcall(function() snap.camera.instance.Archivable = snap.camera.archivable end)
-	end
-	if snap.showDevGui ~= nil then
-		pcall(function()
-			game:GetService("StarterGui").ShowDevelopmentGui = snap.showDevGui
-		end)
-	end
-end
+-- Implementation in src/StudioSnapshot.luau; `studio.take()` captures the
+-- current Camera + StarterGui.ShowDevelopmentGui state, `studio.restore()`
+-- reverts to what was captured. Idempotent on both sides.
+local studio = StudioSnapshot.create()
 
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
 end)
-widget:GetPropertyChangedSignal("Enabled"):Connect(function()
-	toggleButton:SetActive(widget.Enabled)
-	if widget.Enabled then
-		takeStudioSnapshot()
-	else
-		restoreStudioSnapshot()
-	end
-end)
+
+-- `hasBeenOpened` distinguishes a real user-driven close (where we want a
+-- full session reset) from the defensive plugin-load forced-disable below.
+-- Studio occasionally ignores `InitialEnabledShouldOverrideRestore` on first
+-- session load and leaves the dock widget Enabled = true but parked in a
+-- hidden dock pane: the toolbar button shows active while nothing is on
+-- screen. Forcing Enabled = false at boot resyncs the button with the
+-- widget and lets the user's first click open it cleanly.
+--
+-- Wrapped in `do ... end` so the flag stays out of the main chunk's local
+-- register count (we are right up against Luau's 200-local limit).
+do
+	local hasBeenOpened = false
+
+	widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		toggleButton:SetActive(widget.Enabled)
+		if widget.Enabled then
+			hasBeenOpened = true
+			studio.take()
+		else
+			studio.restore()
+			if hasBeenOpened then
+				hasBeenOpened = false
+				if editor and editor.resetSession then
+					editor.resetSession()
+				end
+			end
+		end
+	end)
+
+	task.defer(function()
+		if widget.Enabled then
+			widget.Enabled = false
+		end
+	end)
+end
 
 -- =====================================================================
 -- UI primitives (provided by the UI module; bound to `widget` so makeSlider
@@ -633,7 +634,7 @@ distanceSlider = makeSlider(cameraSection, {
 	max = ORBIT_DISTANCE_MAX,
 	default = state.orbitDistance,
 	format = function(v) return string.format("%.2fx", v) end,
-	step = 0.05,
+	step = 0.01,
 	onChange = function(v)
 		state.orbitDistance = v
 		if applyOrbit then applyOrbit() end
@@ -645,7 +646,7 @@ panXSlider = makeSlider(cameraSection, {
 	max = PAN_MAX,
 	default = state.panX,
 	format = function(v) return string.format("%+.2f", v) end,
-	step = 0.05,
+	step = 0.01,
 	onChange = function(v)
 		state.panX = v
 		if applyOrbit then applyOrbit() end
@@ -657,7 +658,7 @@ panYSlider = makeSlider(cameraSection, {
 	max = PAN_MAX,
 	default = state.panY,
 	format = function(v) return string.format("%+.2f", v) end,
-	step = 0.05,
+	step = 0.01,
 	onChange = function(v)
 		state.panY = v
 		if applyOrbit then applyOrbit() end
@@ -776,6 +777,246 @@ local readKeyA, setKeyA = colorRow(bgSection, "Key A", state.keyA, function(c) s
 local readKeyB, setKeyB = colorRow(bgSection, "Key B", state.keyB, function(c) state.keyB = c end)
 local readSolid, setSolid = colorRow(bgSection, "Solid", state.solidBg, function(c) state.solidBg = c end)
 
+-- =====================================================================
+-- Post-capture editor (Adjust section).
+--
+-- Wrapped in `do ... end` because the main chunk is up against Luau's 200-
+-- local limit: the inner sliders/handlers live in the block's scope and
+-- only the small `editor` table escapes outward for the few cross-section
+-- callers (runCapture, applyPreset).
+--
+-- `applyEdits` re-renders the icon from the immutable `state.originalBuffer`
+-- whenever an editor parameter changes. Slider onChange handlers funnel
+-- through `requestEditRender`, which coalesces multiple events per frame
+-- via task.defer so dragging a slider doesn't queue dozens of full
+-- pixel-buffer passes.
+-- =====================================================================
+
+local editor: any = {}
+
+do
+	-- Adjust section card. Built here (right after `colorRow` is in scope,
+	-- since the outline control reuses it) but hidden until the first
+	-- capture. Sits below the Preview card in the dock via LayoutOrder = 4.
+	local adjustSection = makeSection("Adjust", tabCapture, 4)
+	adjustSection.Visible = false
+	editor.section = adjustSection
+
+	local applyEdits: () -> ()
+	local renderFullResAndSwap: () -> ()
+	local pendingEditRender = false
+	-- Token used to cancel a stale settle-render when the user keeps editing:
+	-- each call replaces the token, and only the most-recent scheduled render
+	-- proceeds when it fires.
+	local fullResToken: any = nil
+
+	local function scheduleFullResRender()
+		if not state.originalBuffer or not state.fullEditableImage then return end
+		local token = {}
+		fullResToken = token
+		task.delay(0.25, function()
+			if fullResToken ~= token then return end
+			renderFullResAndSwap()
+		end)
+	end
+
+	local function requestEditRender()
+		if not state.originalBuffer then return end
+		if not pendingEditRender then
+			pendingEditRender = true
+			task.defer(function()
+				pendingEditRender = false
+				applyEdits()
+				-- Swap the dock preview back to the small image immediately
+				-- so the user gets responsive feedback while we wait for the
+				-- full-res settle render.
+				if editor.swapImage and state.previewEditableImage then
+					editor.swapImage(state.previewEditableImage)
+				end
+			end)
+		end
+		scheduleFullResRender()
+	end
+	editor.requestEditRender = requestEditRender
+	editor.scheduleFullResRender = scheduleFullResRender
+
+	-- Render the edits onto a given source buffer at a given size. Outline
+	-- radius is scaled by `outlineScale` so a stroke specified in target
+	-- pixels still looks the right thickness on the downsampled preview.
+	local function renderEdits(src: buffer, w: number, h: number, outlineScale: number): buffer
+		local hasGrade = state.hueShift ~= 0
+			or state.saturation ~= 0
+			or state.brightness ~= 0
+			or state.contrast ~= 0
+		local working: buffer
+		if hasGrade then
+			working = CaptureMath.applyHSV(src, w, h, state.hueShift, state.saturation, state.brightness, state.contrast)
+		else
+			working = buffer.create(w * h * 4)
+			buffer.copy(working, 0, src, 0, w * h * 4)
+		end
+
+		local scaledRadius = math.floor(state.outlineThickness * outlineScale + 0.5)
+		if state.outlineThickness > 0 and scaledRadius < 1 then scaledRadius = 1 end
+		if scaledRadius > 0 and state.outlineOpacity > 0 then
+			return CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
+		end
+		return working
+	end
+
+	-- Live preview render: cheap, runs on every slider change.
+	applyEdits = function()
+		local src = state.previewBuffer
+		local img = state.previewEditableImage
+		if not src or not img then return end
+		local w, h = state.previewWidth, state.previewHeight
+		local scale = if state.originalWidth > 0 then w / state.originalWidth else 1
+		local final = renderEdits(src, w, h, scale)
+		pcall(function()
+			img:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), final)
+		end)
+	end
+	editor.applyEdits = applyEdits
+
+	-- Full-resolution render: writes into `state.fullEditableImage` and swaps
+	-- the dock preview to show it. Runs after the 250ms settle (or once at
+	-- capture time if the user already had edits dialled in).
+	renderFullResAndSwap = function()
+		local src = state.originalBuffer
+		local img = state.fullEditableImage
+		if not src or not img then return end
+		local w, h = state.originalWidth, state.originalHeight
+		local final = renderEdits(src, w, h, 1)
+		pcall(function()
+			img:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), final)
+		end)
+		if editor.swapImage then editor.swapImage(img) end
+	end
+	editor.renderFullResAndSwap = renderFullResAndSwap
+
+	-- One-shot full-res bake used by Upload. Independent from the preview
+	-- swap so we don't have to worry about whether the settle render had
+	-- time to complete before the user clicked Upload.
+	editor.buildFullResBuffer = function(): (buffer?, number, number)
+		local src = state.originalBuffer
+		if not src then return nil, 0, 0 end
+		local w, h = state.originalWidth, state.originalHeight
+		return renderEdits(src, w, h, 1), w, h
+	end
+
+	local hueSlider = makeSlider(adjustSection, {
+		label = "Hue",
+		min = -180, max = 180, default = state.hueShift,
+		step = 1,
+		format = function(v) return string.format("%+d°", math.floor(v + 0.5)) end,
+		onChange = function(v) state.hueShift = v; requestEditRender() end,
+	})
+	local satSlider = makeSlider(adjustSection, {
+		label = "Saturation",
+		min = -1, max = 1, default = state.saturation,
+		step = 0.01,
+		format = function(v) return string.format("%+.2f", v) end,
+		onChange = function(v) state.saturation = v; requestEditRender() end,
+	})
+	local brSlider = makeSlider(adjustSection, {
+		label = "Brightness",
+		min = -1, max = 1, default = state.brightness,
+		step = 0.01,
+		format = function(v) return string.format("%+.2f", v) end,
+		onChange = function(v) state.brightness = v; requestEditRender() end,
+	})
+	local ctSlider = makeSlider(adjustSection, {
+		label = "Contrast",
+		min = -1, max = 1, default = state.contrast,
+		step = 0.01,
+		format = function(v) return string.format("%+.2f", v) end,
+		onChange = function(v) state.contrast = v; requestEditRender() end,
+	})
+
+	local adjustDivider = Instance.new("Frame")
+	adjustDivider.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
+	adjustDivider.BorderSizePixel = 0
+	adjustDivider.Size = UDim2.new(1, 0, 0, 1)
+	adjustDivider.Parent = adjustSection
+
+	local outlineWidthSlider = makeSlider(adjustSection, {
+		label = "Outline width",
+		min = 0, max = 16, default = state.outlineThickness,
+		step = 1,
+		suffix = "px",
+		onChange = function(v) state.outlineThickness = math.floor(v + 0.5); requestEditRender() end,
+	})
+	local outlineOpSlider = makeSlider(adjustSection, {
+		label = "Outline opacity",
+		min = 0, max = 1, default = state.outlineOpacity,
+		step = 0.01,
+		format = function(v) return string.format("%.2f", v) end,
+		onChange = function(v) state.outlineOpacity = v; requestEditRender() end,
+	})
+	local _readOutlineColor, setOutlineColor = colorRow(adjustSection, "Outline", state.outlineColor, function(c)
+		state.outlineColor = c
+		requestEditRender()
+	end)
+
+	editor.hueSlider = hueSlider
+	editor.satSlider = satSlider
+	editor.brSlider = brSlider
+	editor.ctSlider = ctSlider
+	editor.outlineWidthSlider = outlineWidthSlider
+	editor.outlineOpSlider = outlineOpSlider
+	editor.setOutlineColor = setOutlineColor
+
+	local resetEditsBtn = makeButton("Reset adjustments", adjustSection)
+	resetEditsBtn.Size = UDim2.new(1, 0, 0, 28)
+	resetEditsBtn.TextSize = 13
+	resetEditsBtn.BackgroundColor3 = Color3.fromRGB(80, 60, 100)
+	resetEditsBtn.MouseButton1Click:Connect(function()
+		state.hueShift = 0
+		state.saturation = 0
+		state.brightness = 0
+		state.contrast = 0
+		state.outlineThickness = 0
+		state.outlineOpacity = 1.0
+		state.outlineColor = Color3.fromRGB(0, 0, 0)
+		hueSlider.setValue(0, false)
+		satSlider.setValue(0, false)
+		brSlider.setValue(0, false)
+		ctSlider.setValue(0, false)
+		outlineWidthSlider.setValue(0, false)
+		outlineOpSlider.setValue(1, false)
+		setOutlineColor(state.outlineColor, true)
+		requestEditRender()
+	end)
+
+	-- Collapsible: clicking the section header toggles visibility of every
+	-- non-header child (UIListLayout already skips invisible children, so the
+	-- frame auto-shrinks to just the header). Default collapsed so Upload
+	-- sits close to Preview; user opts in to editing by expanding.
+	local header = adjustSection:FindFirstChildOfClass("TextLabel")
+	local expanded = false
+	local titleText = "ADJUST"
+	local function setExpanded(v: boolean)
+		expanded = v
+		if header then
+			header.Text = (if v then "▾ " else "▸ ") .. titleText
+		end
+		for _, c in adjustSection:GetChildren() do
+			if c ~= header and c:IsA("GuiObject") then
+				c.Visible = v
+			end
+		end
+	end
+	if header then
+		header.Active = true
+		header.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				setExpanded(not expanded)
+			end
+		end)
+	end
+	setExpanded(false)
+end
+
 local keyBLabel = bgSection:FindFirstChildOfClass("Frame") -- placeholder; we'll find labels by walking
 -- We don't need to hide Key B in solid mode (it's harmless), just visually subtle.
 
@@ -834,14 +1075,23 @@ previewImage.Position = UDim2.new(0, 8, 0, 8)
 previewImage.Image = ""
 previewImage.Parent = previewFrame
 
+-- Wire the editor's preview-swap callback now that the ImageLabel exists.
+-- The editor do block was set up earlier, so it stashes a placeholder and
+-- we fill it in here.
+editor.swapImage = function(img)
+	if img then
+		previewImage.ImageContent = Content.fromObject(img)
+	end
+end
+
 local uploadButton = makeButton("Upload to Roblox", tabCapture)
-uploadButton.LayoutOrder = 4
+uploadButton.LayoutOrder = 5
 uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
 -- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", tabCapture, 5)
+local resultSection = makeSection("Last upload", tabCapture, 6)
 resultSection.Visible = false
 
 -- Helper text above the box
@@ -1020,100 +1270,22 @@ widthBox.FocusLost:Connect(function() readSizes(widthBox) end)
 heightBox.FocusLost:Connect(function() readSizes(heightBox) end)
 
 -- =====================================================================
--- On-screen overlay (icon crop area)
+-- On-screen overlay (icon crop area) — implementation in src/Overlay.luau
 -- =====================================================================
 
-local overlayGui = Instance.new("ScreenGui")
-overlayGui.Name = "PixelForgeOverlay"
--- IgnoreGuiInset must be false so the overlay's coordinate origin matches
--- Camera.ViewportSize (below the topbar). Otherwise the crop rectangle and
--- dim regions get shifted up by the topbar inset.
-overlayGui.IgnoreGuiInset = false
-overlayGui.DisplayOrder = 5
-overlayGui.ResetOnSpawn = false
-overlayGui.Enabled = false
-overlayGui.Parent = CoreGui
+local overlay = OverlayModule.create({ state = state, stroke = stroke })
 
-local overlayFrame = Instance.new("Frame")
-overlayFrame.BackgroundTransparency = 1
-overlayFrame.Size = UDim2.fromScale(1, 1)
-overlayFrame.Parent = overlayGui
-
--- Dim regions (top, bottom, left, right of the icon rectangle)
-local function makeDim()
-	local f = Instance.new("Frame")
-	f.BackgroundColor3 = Color3.new(0, 0, 0)
-	f.BackgroundTransparency = 0.55
-	f.BorderSizePixel = 0
-	f.Parent = overlayFrame
-	return f
-end
-local dimTop = makeDim()
-local dimBottom = makeDim()
-local dimLeft = makeDim()
-local dimRight = makeDim()
-
-local cropOutline = Instance.new("Frame")
-cropOutline.BackgroundTransparency = 1
-cropOutline.BorderSizePixel = 0
-cropOutline.Parent = overlayFrame
-stroke(cropOutline, Color3.fromRGB(255, 255, 255), 2)
-
-local function updateOverlay()
-	local cam = Workspace.CurrentCamera
-	if not cam then return end
-	local vp = cam.ViewportSize
-	if vp.X <= 0 or vp.Y <= 0 then return end
-	local iconAR = state.iconWidth / state.iconHeight
-	local vpAR = vp.X / vp.Y
-	local cropW, cropH
-	if iconAR > vpAR then
-		-- Icon is wider relative to viewport: fit width
-		cropW = vp.X
-		cropH = vp.X / iconAR
-	else
-		cropH = vp.Y
-		cropW = vp.Y * iconAR
-	end
-	local cropX = (vp.X - cropW) / 2
-	local cropY = (vp.Y - cropH) / 2
-
-	cropOutline.Position = UDim2.fromOffset(cropX, cropY)
-	cropOutline.Size = UDim2.fromOffset(cropW, cropH)
-
-	dimTop.Position = UDim2.fromOffset(0, 0)
-	dimTop.Size = UDim2.fromOffset(vp.X, cropY)
-	dimBottom.Position = UDim2.fromOffset(0, cropY + cropH)
-	dimBottom.Size = UDim2.fromOffset(vp.X, vp.Y - (cropY + cropH))
-	dimLeft.Position = UDim2.fromOffset(0, cropY)
-	dimLeft.Size = UDim2.fromOffset(cropX, cropH)
-	dimRight.Position = UDim2.fromOffset(cropX + cropW, cropY)
-	dimRight.Size = UDim2.fromOffset(vp.X - (cropX + cropW), cropH)
-end
-
-local overlayConn = nil :: RBXScriptConnection?
-local function setOverlayActive(active: boolean)
-	overlayGui.Enabled = active
-	if overlayConn then overlayConn:Disconnect() end
-	if active then
-		updateOverlay()
-		overlayConn = RunService.RenderStepped:Connect(updateOverlay)
-	else
-		overlayConn = nil
-	end
-end
-
+-- Closing the widget triggers a full session reset (see editor.resetSession),
+-- so we deliberately don't persist UI state anymore. saveSettings is kept on
+-- the module only for the legacy load path on first install.
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
-	setOverlayActive(widget.Enabled)
-	if not widget.Enabled then
-		saveSettings()
-	end
+	overlay.setActive(widget.Enabled)
 end)
-setOverlayActive(widget.Enabled)
+overlay.setActive(widget.Enabled)
 
 -- Recompute overlay when size changes
-widthBox.FocusLost:Connect(updateOverlay)
-heightBox.FocusLost:Connect(updateOverlay)
+widthBox.FocusLost:Connect(overlay.refresh)
+heightBox.FocusLost:Connect(overlay.refresh)
 
 -- =====================================================================
 -- Selection tracking
@@ -1432,6 +1604,13 @@ applyPreset = function(p)
 	state.keyA = Presets.color3FromRGB(v.keyA)
 	state.keyB = Presets.color3FromRGB(v.keyB)
 	state.solidBg = Presets.color3FromRGB(v.solidBg)
+	state.hueShift = v.hueShift
+	state.saturation = v.saturation
+	state.brightness = v.brightness
+	state.contrast = v.contrast
+	state.outlineThickness = v.outlineThickness
+	state.outlineColor = Presets.color3FromRGB(v.outlineColor)
+	state.outlineOpacity = v.outlineOpacity
 
 	-- 2. UI: sync each control's display without firing onChange (we've already
 	-- written state; avoid re-applying side effects per slider).
@@ -1452,8 +1631,20 @@ applyPreset = function(p)
 	setKeyA(state.keyA, true)
 	setKeyB(state.keyB, true)
 	setSolid(state.solidBg, true)
+	editor.hueSlider.setValue(state.hueShift, false)
+	editor.satSlider.setValue(state.saturation, false)
+	editor.brSlider.setValue(state.brightness, false)
+	editor.ctSlider.setValue(state.contrast, false)
+	editor.outlineWidthSlider.setValue(state.outlineThickness, false)
+	editor.outlineOpSlider.setValue(state.outlineOpacity, false)
+	editor.setOutlineColor(state.outlineColor, true)
+	-- If a capture is already on screen, re-render with the new edit params
+	-- so the user immediately sees the preset's grading/outline applied.
+	if state.originalBuffer then
+		editor.requestEditRender()
+	end
 	refreshButtonStates()
-	updateOverlay()
+	overlay.refresh()
 
 	-- 3. Camera: tween to the preset's framing if a model is selected.
 	local moved = applyOrbitTweened()
@@ -1482,464 +1673,43 @@ end)
 rebuildPresetsList()
 
 -- =====================================================================
--- Backdrop part + lighting management
--- =====================================================================
-
-type LightingSnapshot = {
-	effects: { { effect: Instance, enabled: boolean } },
-}
-
--- Surgical: keep Sky (indirect ambient from skybox makes colors vivid), keep
--- Atmosphere (haze is mostly linear and applies equally to both captures),
--- keep ColorCorrection (linear-ish; brightness/contrast/tint are linear,
--- saturation is mildly non-linear but the matte tightening absorbs that
--- error). Disable only effects that break the two-pass math by smearing
--- pixels into their neighbors unevenly between the two captures.
-local DISABLE_EFFECT_CLASSES = {
-	BloomEffect = true,         -- bright magenta/green backdrop blooms into model edges, different per pass
-	DepthOfFieldEffect = true,  -- depth-based blur smears backdrop into model
-	SunRaysEffect = true,       -- adds light scatter depending on sun + bright surfaces
-	BlurEffect = true,          -- uniform blur smears backdrop into model
-}
-
-local function neutralizeLighting(): LightingSnapshot
-	local snap: LightingSnapshot = { effects = {} }
-	for _, child in Lighting:GetChildren() do
-		if DISABLE_EFFECT_CLASSES[child.ClassName] then
-			table.insert(snap.effects, { effect = child, enabled = (child :: any).Enabled })
-			;(child :: any).Enabled = false
-		end
-	end
-	return snap
-end
-
-local function restoreLighting(snap: LightingSnapshot)
-	for _, e in snap.effects do
-		(e.effect :: any).Enabled = e.enabled
-	end
-end
-
--- Hide visible geometry between the camera and the backdrop. Without this,
--- anything occluding the backdrop (a baseplate, a wall) appears in the icon:
--- those pixels look the same in both passes so the alpha math reads them as
--- opaque, including any shadows the model casts onto them.
+-- Capture pipeline (lives in src/Capture.luau)
 --
--- Spatial: instead of iterating the whole Workspace (slow on large places),
--- query a sphere covering camera+model+backdrop region with
--- GetPartBoundsInRadius, then walk the children of those parts for any
--- attached Decals / Particles.
-type GeometrySnapshot = { restorations: { { obj: any, prop: string, value: any } } }
-
-local function hideOtherGeometry(model: Model, backdrop: Part): GeometrySnapshot
-	local snap: GeometrySnapshot = { restorations = {} }
-	local function record(obj: Instance, prop: string)
-		table.insert(snap.restorations, { obj = obj, prop = prop, value = (obj :: any)[prop] })
-	end
-
-	local cam = Workspace.CurrentCamera
-	if not cam then return snap end
-
-	-- Geometry hiding always needs full-model coverage, regardless of which
-	-- part the camera is framed on.
-	local modelCenter, radius = modelBoundingSphere(model)
-	local camPos = cam.CFrame.Position
-	local searchCenter = (camPos + modelCenter) / 2
-	-- Cover the entire camera-to-backdrop axis plus generous lateral margin.
-	local searchRadius = (camPos - modelCenter).Magnitude * 0.5 + radius * 8
-
-	local params = OverlapParams.new()
-	params.MaxParts = 0  -- no limit
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { model, backdrop }
-
-	local candidates = Workspace:GetPartBoundsInRadius(searchCenter, searchRadius, params)
-	for _, part in candidates do
-		if part.Transparency < 1 then
-			record(part, "Transparency")
-			part.Transparency = 1
-		end
-		for _, child in part:GetChildren() do
-			if (child:IsA("Decal") or child:IsA("Texture")) and child.Transparency < 1 then
-				record(child, "Transparency")
-				child.Transparency = 1
-			elseif child:IsA("ParticleEmitter") or child:IsA("Beam") or child:IsA("Trail") or child:IsA("Fire") or child:IsA("Smoke") or child:IsA("Sparkles") then
-				if (child :: any).Enabled then
-					record(child, "Enabled")
-					;(child :: any).Enabled = false
-				end
-			end
-		end
-	end
-
-	-- SurfaceGuis / BillboardGuis render independently of part Transparency, so
-	-- hiding the part doesn't hide them. They also can be parented anywhere
-	-- (Adornee may point at a part while the GUI lives in ServerStorage etc.),
-	-- so the spatial part query above doesn't reliably catch them. Walk the
-	-- whole Workspace tree once, skipping anything inside the model we're
-	-- capturing so its own SurfaceGuis stay visible in the icon.
-	for _, descendant in Workspace:GetDescendants() do
-		if (descendant:IsA("SurfaceGui") or descendant:IsA("BillboardGui")) and (descendant :: any).Enabled then
-			if not descendant:IsDescendantOf(model) then
-				record(descendant, "Enabled")
-				;(descendant :: any).Enabled = false
-			end
-		end
-	end
-
-	-- Terrain decoration (grass) can't be spatially queried, so we just toggle
-	-- the global flag. Terrain itself (the ground mesh) has no Transparency.
-	pcall(function()
-		local terrain = Workspace:FindFirstChildOfClass("Terrain")
-		if terrain and terrain.Decoration then
-			record(terrain, "Decoration")
-			terrain.Decoration = false
-		end
-	end)
-
-	return snap
-end
-
-local function restoreGeometry(snap: GeometrySnapshot)
-	for _, r in snap.restorations do
-		pcall(function() (r.obj :: any)[r.prop] = r.value end)
-	end
-end
-
-local function spawnBackdrop(model: Model, color: Color3): Part
-	local cam = Workspace.CurrentCamera
-	-- Backdrop is placed behind the framing target (so it actually sits behind
-	-- whatever the camera is pointed at), but sized for the full model so the
-	-- alpha math works even when the target is just a small inner part.
-	local center = getFramingTarget(model)
-	local _, radius = modelBoundingSphere(model)
-	local lookFrom = cam.CFrame.Position
-	local dir = (center - lookFrom).Unit
-
-	local backdropDist = radius * 4
-	local backdropCenter = center + dir * backdropDist
-
-	local part = Instance.new("Part")
-	part.Name = "PixelForgeBackdrop"
-	part.Anchored = true
-	part.CanCollide = false
-	part.CanQuery = false
-	part.CanTouch = false
-	part.Massless = true
-	-- SmoothPlastic (not Neon) so the backdrop doesn't emit light onto the
-	-- model. Neon emission was bleeding magenta/green tints into the pet's
-	-- edges. The trade-off is the backdrop's rendered color is now affected
-	-- by Lighting, but we compensate by SAMPLING the actual rendered color
-	-- from a corner pixel of the capture instead of using Part.Color literally.
-	part.Material = Enum.Material.SmoothPlastic
-	part.Color = color
-	-- Make it big enough to fill viewport from this distance.
-	-- At FOV=70, half-width at distance d = d * tan(35°). We're at FOV up to 70,
-	-- so use a generous multiplier on the bounding radius + distance.
-	local size = math.max(radius * 20, backdropDist * 2)
-	part.Size = Vector3.new(size, size, 0.2)
-	part.CFrame = CFrame.lookAt(backdropCenter, lookFrom, Vector3.yAxis)
-	part.Parent = Workspace
-	return part
-end
-
--- =====================================================================
--- Capture (sync wrapper)
+-- All the lighting/geometry-hiding/backdrop-spawning/two-pass chroma math
+-- moved out to its own module so the main chunk stays under Luau's 200
+-- local-register limit. Wire in everything it needs via deps; behaviour
+-- is identical to the previous inline version.
 -- =====================================================================
 
-local function captureScreenshotSync(): string?
-	local done = false
-	local result: string? = nil
-	local ok, err = pcall(function()
-		CaptureService:CaptureScreenshot(function(contentId)
-			result = contentId
-			done = true
-		end)
-	end)
-	if not ok then
-		warn("[PixelForge] CaptureService:CaptureScreenshot failed: " .. tostring(err))
-		return nil
-	end
-	local start = os.clock()
-	while not done do
-		task.wait()
-		if os.clock() - start > 10 then
-			warn("[PixelForge] CaptureScreenshot timed out after 10s")
-			return nil
-		end
-	end
-	return result
-end
+local captureCtl = CaptureModule.create({
+	state = state,
+	CaptureMath = CaptureMath,
+	getFramingTarget = getFramingTarget,
+	modelBoundingSphere = modelBoundingSphere,
+	getSelectedModel = getSelectedModel,
+	setStatus = setStatus,
+	captureButton = captureButton,
+	uploadButton = uploadButton,
+	previewImage = previewImage,
+	overlayGui = overlay.gui,
+	editor = editor,
+	readKeyA = readKeyA,
+	readKeyB = readKeyB,
+	readSolid = readSolid,
+})
 
--- =====================================================================
--- EditableImage helpers
--- =====================================================================
-
-local function loadEditableFromContent(contentId: string): EditableImage?
-	local ok, result = pcall(function()
-		return AssetService:CreateEditableImageAsync(Content.fromUri(contentId))
-	end)
-	if not ok then
-		warn("[PixelForge] CreateEditableImageAsync failed: " .. tostring(result))
-		return nil
-	end
-	return result
-end
-
--- Crop region (in source pixels) → write into a new EditableImage at target size.
--- Uses bilinear sampling. `pixelsBuf` is RGBA8.
--- Pure pixel-buffer operations live in src/CaptureMath.luau. computeCrop is
--- wrapped here so existing call sites can keep their 2-arg form.
-local resizeAndCrop = CaptureMath.resizeAndCrop
-local sampleBackdropColor = CaptureMath.sampleBackdropColor
-local extractAlpha = CaptureMath.extractAlpha
-local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
-	return CaptureMath.computeCrop(srcW, srcH, state.iconWidth, state.iconHeight)
-end
-
-
-local function runCapture()
-	local model = getSelectedModel()
-	if not model then
-		setStatus("Select a Model first.", true)
-		return
-	end
-	captureButton.AutoButtonColor = false
-	captureButton.Text = "Capturing..."
-
-	state.keyA = readKeyA()
-	state.keyB = readKeyB()
-	state.solidBg = readSolid()
-
-	-- Hide overlay during capture
-	local hadOverlay = overlayGui.Enabled
-	overlayGui.Enabled = false
-
-	-- Temporarily turn off StarterGui.ShowDevelopmentGui so StarterGui contents
-	-- don't bleed into the screenshot. Restored after.
-	local starterGui = game:GetService("StarterGui")
-	local prevDevGui: boolean? = nil
-	pcall(function()
-		prevDevGui = starterGui.ShowDevelopmentGui
-		starterGui.ShowDevelopmentGui = false
-	end)
-
-	-- Hide Studio's selection wireframe by clearing selection during capture.
-	local prevSelection = Selection:Get()
-	Selection:Set({})
-
-	local snap = neutralizeLighting()
-	local backdrop: Part? = nil
-	local backdrop2: Part? = nil
-	local edit: EditableImage? = nil
-	local geomSnap: GeometrySnapshot? = nil
-
-	local ok, err = pcall(function()
-		if state.backgroundMode == "Solid" then
-			backdrop = spawnBackdrop(model, state.solidBg)
-			geomSnap = hideOtherGeometry(model, backdrop)
-			task.wait(0.1) -- let render settle
-			local contentId = captureScreenshotSync()
-			if not contentId then error("CaptureScreenshot returned nil") end
-			local srcEdit = loadEditableFromContent(contentId)
-			if not srcEdit then error("Failed to load capture into EditableImage") end
-			local sz = srcEdit.Size
-			local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
-			srcEdit:Destroy()
-			local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-			local outBuf = resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, state.iconWidth, state.iconHeight)
-			-- Force alpha=255
-			for i = 0, state.iconWidth * state.iconHeight - 1 do
-				buffer.writeu8(outBuf, i * 4 + 3, 255)
-			end
-			edit = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
-			edit:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), outBuf)
-		else
-			-- Transparent: two-pass.
-			backdrop = spawnBackdrop(model, state.keyA)
-			geomSnap = hideOtherGeometry(model, backdrop)
-			task.wait(0.1)
-			local idA = captureScreenshotSync()
-			if not idA then error("CaptureScreenshot A returned nil") end
-			backdrop.Color = state.keyB
-			task.wait(0.05)
-			local idB = captureScreenshotSync()
-			if not idB then error("CaptureScreenshot B returned nil") end
-
-			local editA = loadEditableFromContent(idA)
-			local editB = loadEditableFromContent(idB)
-			if not editA or not editB then error("Failed to load captures into EditableImages") end
-			if editA.Size ~= editB.Size then error("Captured images differ in size") end
-
-			local sz = editA.Size
-			local bufA = editA:ReadPixelsBuffer(Vector2.zero, sz)
-			local bufB = editB:ReadPixelsBuffer(Vector2.zero, sz)
-			editA:Destroy()
-			editB:Destroy()
-
-			-- Use the actually-rendered backdrop color (post-lighting) as the
-			-- chroma key, not the part's authored Color3.
-			local sampledA = sampleBackdropColor(bufA, sz.X, sz.Y)
-			local sampledB = sampleBackdropColor(bufB, sz.X, sz.Y)
-			local combined = extractAlpha(bufA, bufB, sz.X, sz.Y, sampledA, sampledB)
-			local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-			local outBuf = resizeAndCrop(combined, sz.X, sz.Y, cropX, cropY, cropW, cropH, state.iconWidth, state.iconHeight)
-
-			edit = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
-			edit:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), outBuf)
-		end
-	end)
-
-	-- Cleanup
-	if backdrop then backdrop:Destroy() end
-	if backdrop2 then backdrop2:Destroy() end
-	if geomSnap then restoreGeometry(geomSnap) end
-	restoreLighting(snap)
-	overlayGui.Enabled = hadOverlay
-	Selection:Set(prevSelection)
-	if prevDevGui ~= nil then
-		pcall(function() starterGui.ShowDevelopmentGui = prevDevGui end)
-	end
-
-	captureButton.AutoButtonColor = true
-	captureButton.Text = "Capture"
-
-	if not ok then
-		setStatus("Capture failed: " .. tostring(err), true)
-		return
-	end
-	if not edit then
-		setStatus("Capture failed: no EditableImage produced", true)
-		return
-	end
-
-	-- Cleanup previous
-	if state.lastEditableImage then
-		pcall(function() state.lastEditableImage:Destroy() end)
-	end
-	state.lastEditableImage = edit
-	previewImage.ImageContent = Content.fromObject(edit)
-
-	uploadButton.AutoButtonColor = true
-	uploadButton.TextTransparency = 0
-	setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
-end
-
--- One-time warning before the first capture: viewport overlays (other
--- plugin widgets, gizmos from non-PixelForge tools, Studio chrome) end up
--- in the screenshot, and PixelForge can't hide those automatically.
-local CAPTURE_WARNING_SETTING = SETTING_PREFIX .. "CaptureWarningShown"
-
-local function showCaptureWarning(onProceed: () -> ())
-	local W, H = 480, 290
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeCaptureWarning", info)
-	w.Title = "Before you capture"
-	w.Name = "PixelForgeCaptureWarning"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 12)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 18
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "Heads up: viewport overlays will appear in the icon"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
-	title.LayoutOrder = 1
-	title.Parent = bg
-
-	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	card.BorderSizePixel = 0
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = 2
-	corner(card, 6)
-	stroke(card, Color3.fromRGB(180, 140, 60), 1)
-	card.Parent = bg
-
-	local cardPad = Instance.new("UIPadding")
-	cardPad.PaddingTop = UDim.new(0, 12)
-	cardPad.PaddingBottom = UDim.new(0, 12)
-	cardPad.PaddingLeft = UDim.new(0, 14)
-	cardPad.PaddingRight = UDim.new(0, 14)
-	cardPad.Parent = card
-
-	local body = Instance.new("TextLabel")
-	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
-	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
-	body.TextXAlignment = Enum.TextXAlignment.Left
-	body.TextYAlignment = Enum.TextYAlignment.Top
-	body.TextWrapped = true
-	body.Text = "Anything visible in the viewport when you press Capture ends up in the icon: other plugin widgets, gizmos from non-PixelForge tools, Studio overlays, etc.\n\nPixelForge already hides your model's selection box and its own crop overlay during capture, but it can't touch other plugins or Studio chrome. Move or hide them first if needed.\n\nThis notice won't show again after you continue."
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Parent = card
-
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.LayoutOrder = 3
-	row.Parent = bg
-
-	local rowList = Instance.new("UIListLayout")
-	rowList.FillDirection = Enum.FillDirection.Horizontal
-	rowList.Padding = UDim.new(0, 10)
-	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	rowList.SortOrder = Enum.SortOrder.LayoutOrder
-	rowList.Parent = row
-
-	local cancelBtn = makeButton("Cancel", row)
-	cancelBtn.LayoutOrder = 1
-	cancelBtn.Size = UDim2.new(0, 110, 0, 36)
-	cancelBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
-	end)
-
-	local proceedBtn = makeButton("Capture now", row)
-	proceedBtn.LayoutOrder = 2
-	proceedBtn.Size = UDim2.new(0, 140, 0, 36)
-	proceedBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
-	proceedBtn.MouseButton1Click:Connect(function()
-		pcall(function() plugin:SetSetting(CAPTURE_WARNING_SETTING, true) end)
-		w:Destroy()
-		onProceed()
-	end)
-end
-
+-- One-time warning before the first capture: viewport overlays (other plugin
+-- widgets, gizmos from non-PixelForge tools, Studio chrome) end up in the
+-- screenshot, and PixelForge can't hide those automatically. Dialog UI lives
+-- in src/Dialogs.luau; we just gate on the persisted "already shown" flag.
 captureButton.MouseButton1Click:Connect(function()
-	local ok, shown = pcall(function() return plugin:GetSetting(CAPTURE_WARNING_SETTING) end)
+	local captureWarningKey = SETTING_PREFIX .. "CaptureWarningShown"
+	local ok, shown = pcall(function() return plugin:GetSetting(captureWarningKey) end)
 	if ok and shown then
-		task.spawn(runCapture)
+		task.spawn(captureCtl.run)
 	else
-		showCaptureWarning(function()
-			task.spawn(runCapture)
+		Dialogs.showCaptureWarning(plugin, UI, captureWarningKey, function()
+			task.spawn(captureCtl.run)
 		end)
 	end
 end)
@@ -1949,19 +1719,32 @@ end)
 -- =====================================================================
 
 uploadButton.MouseButton1Click:Connect(function()
-	if not state.lastEditableImage then
+	if not state.originalBuffer then
 		setStatus("Nothing to upload. Capture first.", true)
 		return
 	end
 	uploadButton.AutoButtonColor = false
 	uploadButton.Text = "Uploading..."
-	setStatus("Uploading to Roblox...")
+	setStatus("Rendering final…")
 
 	task.spawn(function()
+		-- Bake edits into a fresh full-resolution EditableImage. This is the
+		-- only place we pay the full-res HSV+outline cost; the live preview
+		-- worked on a downsampled buffer for speed.
+		local finalBuf, fullW, fullH = editor.buildFullResBuffer()
+		if not finalBuf then
+			uploadButton.AutoButtonColor = true
+			uploadButton.Text = "Upload to Roblox"
+			setStatus("Nothing to upload (no captured pixels).", true)
+			return
+		end
+		local img = AssetService:CreateEditableImage({ Size = Vector2.new(fullW, fullH) })
+		img:WritePixelsBuffer(Vector2.zero, Vector2.new(fullW, fullH), finalBuf)
+		setStatus("Uploading to Roblox...")
+
 		local model = getSelectedModel()
 		local assetName = if model then "Icon_" .. model.Name else "Icon"
 		local description = "Generated by PixelForge - Icon Tool"
-		local img = state.lastEditableImage :: any
 
 		-- API signature: (asset, Enum.AssetType, propertiesDict).
 		-- Roblox accepts only specific Instance classes per AssetType. For
@@ -2075,151 +1858,154 @@ uploadButton.MouseButton1Click:Connect(function()
 			setResult(nil)
 			setStatus(("Uploaded via %s but no ID found in return. Full return printed in Output."):format(lastLabel or "?"), true)
 		end
+		-- Free the temporary full-res EditableImage we built for the upload.
+		pcall(function() img:Destroy() end)
 	end)
 end)
+
+-- =====================================================================
+-- Session reset
+--
+-- Closing the widget is treated as "end of session": every piece of in-memory
+-- state, every cached EditableImage, and every persisted UI setting is
+-- thrown away so the next time the user opens the plugin it behaves like a
+-- fresh install. The single exception is user-authored data: saved presets
+-- and the first-run dialog flags are preserved.
+-- =====================================================================
+
+editor.resetSession = function()
+	-- Persisted-setting keys wiped here. Keep this list in sync with
+	-- saveSettings (we are intentionally not wiping `presets`,
+	-- `WelcomeShown`, or `CaptureWarningShown`). Defined inside the
+	-- function rather than at file scope to spare a main-chunk local slot.
+	local RESET_SETTING_KEYS = {
+		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch",
+		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
+		"backgroundMode", "keyA", "keyB", "solidBg",
+	}
+
+	-- 1. Drop the captured pixel buffers and the EditableImages backing the
+	-- preview so a stale image can't come back if the user reopens.
+	if state.previewEditableImage then
+		pcall(function() state.previewEditableImage:Destroy() end)
+		state.previewEditableImage = nil
+	end
+	if state.fullEditableImage then
+		pcall(function() state.fullEditableImage:Destroy() end)
+		state.fullEditableImage = nil
+	end
+	state.originalBuffer = nil
+	state.previewBuffer = nil
+	state.originalWidth = 0
+	state.originalHeight = 0
+	state.previewWidth = 0
+	state.previewHeight = 0
+
+	-- 2. Reset every user-tweakable value back to its compile-time default.
+	state.iconWidth = DEFAULT_ICON_SIZE
+	state.iconHeight = DEFAULT_ICON_SIZE
+	state.aspectRatio = "1:1"
+	state.fov = DEFAULT_FOV
+	state.orbitYaw = DEFAULT_ORBIT_YAW
+	state.orbitPitch = DEFAULT_ORBIT_PITCH
+	state.orbitDistance = DEFAULT_ORBIT_DISTANCE
+	state.panX = DEFAULT_PAN_X
+	state.panY = DEFAULT_PAN_Y
+	state.centerMode = "Model"
+	state.centerCustomPart = nil
+	state.backgroundMode = "Transparent"
+	state.keyA = DEFAULT_KEY_A
+	state.keyB = DEFAULT_KEY_B
+	state.solidBg = DEFAULT_SOLID_BG
+	state.hueShift = 0
+	state.saturation = 0
+	state.brightness = 0
+	state.contrast = 0
+	state.outlineThickness = 0
+	state.outlineColor = Color3.fromRGB(0, 0, 0)
+	state.outlineOpacity = 1.0
+
+	-- 3. Resync UI controls without firing onChange (state is already where
+	-- we want it). pcall around the slider table accesses so a half-built
+	-- UI (extremely rare, plugin script error mid-build) can't block reset.
+	pcall(function()
+		widthBox.Text = tostring(state.iconWidth)
+		heightBox.Text = tostring(state.iconHeight)
+		aspectCycle.setValue(state.aspectRatio, false)
+		fovSlider.setValue(state.fov, false)
+		yawSlider.setValue(state.orbitYaw, false)
+		pitchSlider.setValue(state.orbitPitch, false)
+		distanceSlider.setValue(state.orbitDistance, false)
+		panXSlider.setValue(state.panX, false)
+		panYSlider.setValue(state.panY, false)
+		targetCycle.setValue(state.centerMode, false)
+		if customRow then customRow.Visible = (state.centerMode == "Custom") end
+		updateCustomLabel()
+		setKeyA(state.keyA, true)
+		setKeyB(state.keyB, true)
+		setSolid(state.solidBg, true)
+		editor.hueSlider.setValue(0, false)
+		editor.satSlider.setValue(0, false)
+		editor.brSlider.setValue(0, false)
+		editor.ctSlider.setValue(0, false)
+		editor.outlineWidthSlider.setValue(0, false)
+		editor.outlineOpSlider.setValue(1, false)
+		editor.setOutlineColor(state.outlineColor, true)
+		refreshButtonStates()
+		overlay.refresh()
+	end)
+
+	-- 4. Clear the post-capture surface area: editor section collapses away,
+	-- the preview image goes blank, the upload button greys out, and any
+	-- previously-uploaded asset id is forgotten.
+	editor.section.Visible = false
+	previewImage.ImageContent = Content.none
+	uploadButton.AutoButtonColor = false
+	uploadButton.TextTransparency = 0.5
+	currentAssetId = ""
+	idBox.Text = ""
+	resultSection.Visible = false
+
+	-- 5. Wipe persisted plugin settings (presets and onboarding flags survive).
+	for _, k in RESET_SETTING_KEYS do
+		pcall(function() plugin:SetSetting(SETTING_PREFIX .. k, nil) end)
+	end
+
+	setStatus("Ready. Select a model and click 'Center camera on selection'.")
+end
 
 -- =====================================================================
 -- Cleanup
 -- =====================================================================
 
 plugin.Unloading:Connect(function()
-	saveSettings()
 	-- Final safety net: undo any live Studio modifications. Covers Studio
 	-- close, plugin uninstall/update, and any other reason we get unloaded.
-	pcall(restoreStudioSnapshot)
-	if overlayConn then overlayConn:Disconnect() end
-	if overlayGui then overlayGui:Destroy() end
-	if state.lastEditableImage then
-		pcall(function() state.lastEditableImage:Destroy() end)
+	pcall(studio.restore)
+	if overlay then overlay.destroy() end
+	-- Destroy the EditableImages but don't run a full resetSession here: it
+	-- would wipe settings on every Studio close, which would also throw away
+	-- any state from sessions where the user never explicitly closed the
+	-- widget. The user-driven close path already handles that case.
+	if state.previewEditableImage then
+		pcall(function() state.previewEditableImage:Destroy() end)
+	end
+	if state.fullEditableImage then
+		pcall(function() state.fullEditableImage:Destroy() end)
 	end
 end)
 
 -- =====================================================================
--- First-run welcome dialog
+-- First-run welcome dialog (UI in src/Dialogs.luau)
 -- =====================================================================
 
-local WELCOME_SETTING = SETTING_PREFIX .. "WelcomeShown"
-
-local function showWelcomeDialog()
-	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
-	-- resize, but min == initial prevents the user from shrinking it.
-	local W, H = 460, 260
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeWelcome", info)
-	w.Title = "Welcome to PixelForge"
-	w.Name = "PixelForgeWelcome"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 12)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "Thank you for purchasing PixelForge!"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
-	title.LayoutOrder = 1
-	title.Parent = bg
-
-	local subtitle = Instance.new("TextLabel")
-	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
-	subtitle.TextSize = 13
-	subtitle.TextColor3 = Color3.fromRGB(180, 180, 200)
-	subtitle.TextXAlignment = Enum.TextXAlignment.Center
-	subtitle.TextWrapped = true
-	subtitle.Text = "We hope you enjoy creating icons with it."
-	subtitle.Size = UDim2.new(1, 0, 0, 0)
-	subtitle.AutomaticSize = Enum.AutomaticSize.Y
-	subtitle.LayoutOrder = 2
-	subtitle.Parent = bg
-
-	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	card.BorderSizePixel = 0
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = 3
-	corner(card, 6)
-	stroke(card, Color3.fromRGB(180, 140, 60), 1)
-	card.Parent = bg
-
-	local cardPad = Instance.new("UIPadding")
-	cardPad.PaddingTop = UDim.new(0, 12)
-	cardPad.PaddingBottom = UDim.new(0, 12)
-	cardPad.PaddingLeft = UDim.new(0, 14)
-	cardPad.PaddingRight = UDim.new(0, 14)
-	cardPad.Parent = card
-
-	local cardList = Instance.new("UIListLayout")
-	cardList.Padding = UDim.new(0, 6)
-	cardList.SortOrder = Enum.SortOrder.LayoutOrder
-	cardList.Parent = card
-
-	local heading = Instance.new("TextLabel")
-	heading.BackgroundTransparency = 1
-	heading.Font = Enum.Font.GothamBold
-	heading.TextSize = 13
-	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
-	heading.TextXAlignment = Enum.TextXAlignment.Left
-	heading.TextWrapped = true
-	heading.Text = "Important: enable this Studio Beta"
-	heading.Size = UDim2.new(1, 0, 0, 0)
-	heading.AutomaticSize = Enum.AutomaticSize.Y
-	heading.Parent = card
-
-	local body = Instance.new("TextLabel")
-	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
-	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
-	body.TextXAlignment = Enum.TextXAlignment.Left
-	body.TextYAlignment = Enum.TextYAlignment.Top
-	body.TextWrapped = true
-	body.Text = "Open  File → Beta Features  and enable\n\"Allow CreateAssetAsync to be used in Studio\", then restart Studio.\n\nWithout this beta enabled, the Upload to Roblox button will not work."
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Parent = card
-
-	local btn = makeButton("Got it", bg)
-	btn.LayoutOrder = 4
-	btn.Size = UDim2.new(0, 140, 0, 36)
-	btn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
-	btn.MouseButton1Click:Connect(function()
-		w:Destroy()
-	end)
-end
-
 do
-	local ok, shown = pcall(function() return plugin:GetSetting(WELCOME_SETTING) end)
+	local welcomeKey = SETTING_PREFIX .. "WelcomeShown"
+	local ok, shown = pcall(function() return plugin:GetSetting(welcomeKey) end)
 	if not ok or not shown then
-		pcall(function() plugin:SetSetting(WELCOME_SETTING, true) end)
+		pcall(function() plugin:SetSetting(welcomeKey, true) end)
 		task.delay(0.5, function()
-			pcall(showWelcomeDialog)
+			pcall(function() Dialogs.showWelcome(plugin, UI) end)
 		end)
 	end
 end
