@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "To upload icons: paste a Roblox Open Cloud API key (asset:write) and your user/group id into Upload settings, and run the free PixelForge Uploader app on your computer (one click - the dialog has the download link). The plugin sends your icon to that app, which uploads it for you.\n\nCapturing and editing work without the app; you only need it to upload."
+	body.Text = "To upload icons: download and run the free PixelForge Uploader app (Upload settings has the link). On first launch it asks for your Open Cloud API key (asset:write) and user/group id, saved on your machine. The plugin then sends your icon to that app, which uploads it for you.\n\nCapturing and editing work without the app; you only need it to upload."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -528,7 +528,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
-	betaBody.Text = "Roblox doesn't let store plugins upload assets directly, so PixelForge hands the finished icon to a small free app you run on your computer (the PixelForge Uploader), which uploads it via Open Cloud. Paste your asset:write API key in Upload settings and grab the app there."
+	betaBody.Text = "Roblox doesn't let store plugins upload assets directly, so PixelForge hands the finished icon to a small free app you run on your computer (the PixelForge Uploader), which uploads it via Open Cloud. Grab the app from Upload settings; it asks for your asset:write API key on first run."
 	betaBody.Size = UDim2.new(1, 0, 0, 0)
 	betaBody.AutomaticSize = Enum.AutomaticSize.Y
 	betaBody.LayoutOrder = 2
@@ -690,13 +690,16 @@ end
 -- here. The app's source is in helper/ at the repo root.
 local HELPER_DOWNLOAD_URL = "https://github.com/juztripper/pixelforge-uploader/releases/latest"
 
--- Sub-dialog shown from Upload settings: links the user to the PixelForge
--- Uploader app download and explains how to run it.
-function Dialogs.showHelperApp(plugin, ui)
+-- The single upload-setup dialog: explains the local Uploader app, links to
+-- the download, and shows a live "is it running?" check. All upload config
+-- (API key, creator) lives in the app itself, so there's nothing to fill in
+-- here. `opts.isRunning` (optional) pings the app for the status indicator.
+function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }?)
 	local corner = ui.corner
 	local makeButton = ui.makeButton
+	opts = opts or {}
 
-	local W, H = 560, 360
+	local W, H = 560, 410
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
@@ -745,7 +748,7 @@ function Dialogs.showHelperApp(plugin, ui)
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading runs through a small free app on your own computer (like Rojo's local server). Capture and editing work without it; you only need it to upload.\n\n1. Open the download link below and grab the app for your OS.\n2. Run it - a window opens saying \"PixelForge Uploader is running\". Leave it open.\n3. Back in Studio, paste your API key + creator id here and hit Upload.\n\nThat's it. Your API key only ever goes from the app straight to Roblox."
+	intro.Text = "Uploading runs through a small free app on your own computer (like Rojo's local server). Capture and editing work without it; you only need it to upload.\n\n1. Open the download link below and grab the app for your OS.\n2. Run it. On first launch it asks for your Open Cloud API key + creator id, saved on your machine (never in the plugin).\n3. Leave its window open, then capture and hit Upload in Studio.\n\nYour API key only ever goes from the app straight to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -783,10 +786,39 @@ function Dialogs.showHelperApp(plugin, ui)
 	corner(urlBox, 4)
 	urlBox.Parent = bg
 
+	-- Live status: pings the app and reflects whether it's running.
+	local helperStatus = Instance.new("TextLabel")
+	helperStatus.BackgroundTransparency = 1
+	helperStatus.Font = Enum.Font.Gotham
+	helperStatus.TextSize = 12
+	helperStatus.TextColor3 = Color3.fromRGB(150, 152, 165)
+	helperStatus.TextXAlignment = Enum.TextXAlignment.Left
+	helperStatus.TextWrapped = true
+	helperStatus.Text = "Checking for the app…"
+	helperStatus.Size = UDim2.new(1, 0, 0, 0)
+	helperStatus.AutomaticSize = Enum.AutomaticSize.Y
+	helperStatus.LayoutOrder = 5
+	helperStatus.Parent = bg
+
+	local function refreshStatus()
+		local running = false
+		if opts.isRunning then
+			local ok, res = pcall(opts.isRunning)
+			running = ok and res == true
+		end
+		if running then
+			helperStatus.Text = "App detected and running. You're good to upload."
+			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
+		else
+			helperStatus.Text = "App not detected. Run it, then click Check connection."
+			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
+		end
+	end
+
 	local actionRow = Instance.new("Frame")
 	actionRow.BackgroundTransparency = 1
 	actionRow.Size = UDim2.new(1, 0, 0, 36)
-	actionRow.LayoutOrder = 5
+	actionRow.LayoutOrder = 6
 	actionRow.Parent = bg
 
 	local actionList = Instance.new("UIListLayout")
@@ -796,9 +828,19 @@ function Dialogs.showHelperApp(plugin, ui)
 	actionList.SortOrder = Enum.SortOrder.LayoutOrder
 	actionList.Parent = actionRow
 
+	local checkBtn = makeButton("Check connection", actionRow)
+	checkBtn.LayoutOrder = 1
+	checkBtn.Size = UDim2.new(0, 160, 0, 32)
+	checkBtn.TextSize = 12
+	checkBtn.BackgroundColor3 = Color3.fromRGB(80, 84, 100)
+	checkBtn.MouseButton1Click:Connect(function()
+		helperStatus.Text = "Checking…"
+		task.defer(refreshStatus)
+	end)
+
 	local copyBtn = makeButton("Copy link", actionRow)
-	copyBtn.LayoutOrder = 1
-	copyBtn.Size = UDim2.new(0, 130, 0, 32)
+	copyBtn.LayoutOrder = 2
+	copyBtn.Size = UDim2.new(0, 120, 0, 32)
 	copyBtn.TextSize = 12
 	copyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 	copyBtn.MouseButton1Click:Connect(function()
@@ -813,464 +855,17 @@ function Dialogs.showHelperApp(plugin, ui)
 	end)
 
 	local closeBtn = makeButton("Close", actionRow)
-	closeBtn.LayoutOrder = 2
-	closeBtn.Size = UDim2.new(0, 100, 0, 32)
+	closeBtn.LayoutOrder = 3
+	closeBtn.Size = UDim2.new(0, 90, 0, 32)
 	closeBtn.TextSize = 12
 	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
 		w:Destroy()
 	end)
+
+	-- Defer the first ping so the dialog appears instantly.
+	task.defer(refreshStatus)
 end
 
--- Upload settings dialog. Three cards (API key, Creator, Uploader app) inside
--- a scrolling body, with a live status banner up top and a fixed action row
--- at the bottom. The banner is the user's at-a-glance readiness check: it
--- shows missing-X amber while fields are empty/invalid and flips to a green
--- "Ready" once everything required is set. The Uploader-app card explains the
--- local helper, links to the download, has an optional port field, and a
--- "Check connection" button that pings the app.
---
--- `opts.initial` seeds the form (current config from OpenCloud.getConfig).
--- `opts.onSave` is called with the new config dict and is responsible for
--- persisting + acknowledging in the status bar (init.server.luau wires this).
--- `opts.getStudioUserId` returns the Studio user's UserId (via
--- StudioService:GetUserId() in init.server.luau) so "Use my Studio account"
--- can auto-fill the field for the common case.
--- `opts.pingHelper` returns true iff the local Uploader app is answering on
--- the saved port (OpenCloud.pingHelper); used for the live status indicator.
-function Dialogs.showUploadSettings(plugin, ui, opts: {
-	initial: { apiKey: string, creatorType: string, creatorId: string, port: string },
-	onSave: ({ apiKey: string, creatorType: string, creatorId: string, port: string }) -> (),
-	getStudioUserId: (() -> number?)?,
-	pingHelper: (() -> boolean)?,
-})
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
-	local makeTextBox = ui.makeTextBox
-	local makeCycle = ui.makeCycle
-
-	local W, H = 580, 660
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeUploadSettings", info)
-	w.Title = "PixelForge - Upload settings"
-	w.Name = "PixelForgeUploadSettings"
-
-	-- Palette pulled out as locals so banner/state transitions stay readable.
-	local CARD_BG = Color3.fromRGB(38, 40, 48)
-	local CARD_BORDER = Color3.fromRGB(60, 62, 75)
-	local LABEL_MUTED = Color3.fromRGB(170, 180, 200)
-	local LABEL_BRIGHT = Color3.fromRGB(220, 220, 230)
-	local LABEL_DIM = Color3.fromRGB(150, 152, 165)
-	local CODE_LINK = Color3.fromRGB(150, 200, 240)
-	local OK_BG = Color3.fromRGB(60, 110, 75)
-	local OK_BORDER = Color3.fromRGB(110, 180, 130)
-	local WARN_BG = Color3.fromRGB(120, 85, 40)
-	local WARN_BORDER = Color3.fromRGB(220, 170, 90)
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local outerPad = Instance.new("UIPadding")
-	outerPad.PaddingTop = UDim.new(0, 16)
-	outerPad.PaddingBottom = UDim.new(0, 16)
-	outerPad.PaddingLeft = UDim.new(0, 20)
-	outerPad.PaddingRight = UDim.new(0, 20)
-	outerPad.Parent = bg
-
-	-- ===== Top-level layout =====
-	-- The body is a ScrollingFrame sized to fill the space between the banner
-	-- (top, fixed) and the action row (bottom, fixed). Cards grow as needed
-	-- as content needs; if the dialog is squashed the user can still scroll to
-	-- reach Save.
-
-	local banner = Instance.new("Frame")
-	banner.BackgroundColor3 = WARN_BG
-	banner.BorderSizePixel = 0
-	banner.Size = UDim2.new(1, 0, 0, 42)
-	banner.AnchorPoint = Vector2.new(0, 0)
-	banner.Position = UDim2.new(0, 0, 0, 0)
-	corner(banner, 6)
-	local bannerStroke = stroke(banner, WARN_BORDER, 1)
-	banner.Parent = bg
-
-	local bannerIcon = Instance.new("TextLabel")
-	bannerIcon.BackgroundTransparency = 1
-	bannerIcon.Font = Enum.Font.GothamBold
-	bannerIcon.TextSize = 16
-	bannerIcon.TextColor3 = Color3.fromRGB(240, 240, 240)
-	bannerIcon.Text = "!"
-	bannerIcon.Size = UDim2.new(0, 28, 1, 0)
-	bannerIcon.Position = UDim2.new(0, 8, 0, 0)
-	bannerIcon.Parent = banner
-
-	local bannerLabel = Instance.new("TextLabel")
-	bannerLabel.BackgroundTransparency = 1
-	bannerLabel.Font = Enum.Font.GothamMedium
-	bannerLabel.TextSize = 13
-	bannerLabel.TextColor3 = Color3.fromRGB(240, 240, 240)
-	bannerLabel.TextXAlignment = Enum.TextXAlignment.Left
-	bannerLabel.TextYAlignment = Enum.TextYAlignment.Center
-	bannerLabel.Text = ""
-	bannerLabel.Size = UDim2.new(1, -44, 1, 0)
-	bannerLabel.Position = UDim2.new(0, 40, 0, 0)
-	bannerLabel.Parent = banner
-
-	local actionRow = Instance.new("Frame")
-	actionRow.BackgroundTransparency = 1
-	actionRow.AnchorPoint = Vector2.new(0, 1)
-	actionRow.Position = UDim2.new(0, 0, 1, 0)
-	actionRow.Size = UDim2.new(1, 0, 0, 40)
-	actionRow.Parent = bg
-
-	local actionList = Instance.new("UIListLayout")
-	actionList.FillDirection = Enum.FillDirection.Horizontal
-	actionList.Padding = UDim.new(0, 10)
-	actionList.HorizontalAlignment = Enum.HorizontalAlignment.Right
-	actionList.VerticalAlignment = Enum.VerticalAlignment.Center
-	actionList.SortOrder = Enum.SortOrder.LayoutOrder
-	actionList.Parent = actionRow
-
-	-- Scrolling body. Top inset = banner.Size.Y + gap; bottom inset = action.Size.Y + gap.
-	-- Keeping the gap explicit (vs UIListLayout) avoids ScrollingFrame's quirks
-	-- with sibling Frames inside a layout.
-	local BODY_TOP = 42 + 12
-	local BODY_BOTTOM = 40 + 12
-	local body = Instance.new("ScrollingFrame")
-	body.BackgroundTransparency = 1
-	body.BorderSizePixel = 0
-	body.Position = UDim2.new(0, 0, 0, BODY_TOP)
-	body.Size = UDim2.new(1, 0, 1, -BODY_TOP - BODY_BOTTOM)
-	body.CanvasSize = UDim2.new()
-	body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	body.ScrollBarThickness = 6
-	body.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
-	body.Parent = bg
-
-	local bodyList = Instance.new("UIListLayout")
-	bodyList.Padding = UDim.new(0, 12)
-	bodyList.SortOrder = Enum.SortOrder.LayoutOrder
-	bodyList.Parent = body
-
-	-- ===== Card helper: titled card with auto-sized content =====
-	-- All three sections share the same outer chrome; pulling it out keeps the
-	-- per-section code focused on its actual fields. Returns the inner content
-	-- container, which already has its own UIListLayout.
-	local function makeCardInline(headerText: string, order: number)
-		local card = Instance.new("Frame")
-		card.BackgroundColor3 = CARD_BG
-		card.BorderSizePixel = 0
-		card.Size = UDim2.new(1, 0, 0, 0)
-		card.AutomaticSize = Enum.AutomaticSize.Y
-		card.LayoutOrder = order
-		corner(card, 6)
-		stroke(card, CARD_BORDER, 1)
-		card.Parent = body
-		local p = Instance.new("UIPadding")
-		p.PaddingTop = UDim.new(0, 12)
-		p.PaddingBottom = UDim.new(0, 12)
-		p.PaddingLeft = UDim.new(0, 14)
-		p.PaddingRight = UDim.new(0, 14)
-		p.Parent = card
-		local l = Instance.new("UIListLayout")
-		l.Padding = UDim.new(0, 8)
-		l.SortOrder = Enum.SortOrder.LayoutOrder
-		l.Parent = card
-		local h = Instance.new("TextLabel")
-		h.BackgroundTransparency = 1
-		h.Font = Enum.Font.GothamBold
-		h.TextSize = 12
-		h.TextColor3 = LABEL_MUTED
-		h.TextXAlignment = Enum.TextXAlignment.Left
-		h.Text = headerText
-		h.Size = UDim2.new(1, 0, 0, 16)
-		h.LayoutOrder = -1
-		h.Parent = card
-		return card
-	end
-
-	local function makeWrappedText(parent: Instance, text: string, color: Color3, order: number, sizePt: number?)
-		local t = Instance.new("TextLabel")
-		t.BackgroundTransparency = 1
-		t.Font = Enum.Font.Gotham
-		t.TextSize = sizePt or 12
-		t.TextColor3 = color
-		t.TextXAlignment = Enum.TextXAlignment.Left
-		t.TextYAlignment = Enum.TextYAlignment.Top
-		t.TextWrapped = true
-		t.Text = text
-		t.Size = UDim2.new(1, 0, 0, 0)
-		t.AutomaticSize = Enum.AutomaticSize.Y
-		t.LayoutOrder = order
-		t.Parent = parent
-		return t
-	end
-
-	local function padTextBox(tb: TextBox)
-		tb.ClipsDescendants = true
-		tb.TextXAlignment = Enum.TextXAlignment.Left
-		local p = Instance.new("UIPadding")
-		p.PaddingLeft = UDim.new(0, 8)
-		p.PaddingRight = UDim.new(0, 8)
-		p.Parent = tb
-	end
-
-	-- ===== Card 1: API key =====
-	local apiCard = makeCardInline("API KEY", 1)
-
-	makeWrappedText(apiCard, "Your Roblox Open Cloud key, scoped to asset:write for your user or group.", LABEL_BRIGHT, 1)
-
-	local keyBox = makeTextBox(opts.initial.apiKey, apiCard, 100)
-	keyBox.Size = UDim2.new(1, 0, 0, 28)
-	keyBox.LayoutOrder = 2
-	keyBox.PlaceholderText = "Paste your API key here"
-	keyBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-	keyBox.TextSize = 12
-	padTextBox(keyBox)
-
-	makeWrappedText(apiCard, "Where to get one:", LABEL_MUTED, 3, 11)
-
-	local apiUrlBox = Instance.new("TextBox")
-	apiUrlBox.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	apiUrlBox.BorderSizePixel = 0
-	apiUrlBox.TextColor3 = CODE_LINK
-	apiUrlBox.Font = Enum.Font.Code
-	apiUrlBox.TextSize = 12
-	apiUrlBox.TextXAlignment = Enum.TextXAlignment.Left
-	apiUrlBox.Text = "https://create.roblox.com/dashboard/credentials"
-	apiUrlBox.ClearTextOnFocus = false
-	apiUrlBox.TextEditable = false
-	apiUrlBox.ClipsDescendants = true
-	apiUrlBox.Size = UDim2.new(1, 0, 0, 24)
-	apiUrlBox.LayoutOrder = 4
-	local apiUrlPad = Instance.new("UIPadding")
-	apiUrlPad.PaddingLeft = UDim.new(0, 8)
-	apiUrlPad.PaddingRight = UDim.new(0, 8)
-	apiUrlPad.Parent = apiUrlBox
-	corner(apiUrlBox, 4)
-	apiUrlBox.Parent = apiCard
-
-	makeWrappedText(apiCard, "Create a key, add the \"asset\" API and check \"asset:write\", pick your User or Group as the creator, set IP Address to 0.0.0.0/0, then Save & Generate and copy the key.", LABEL_DIM, 5, 11)
-
-	-- Forward declarations: cycles need onChange callbacks at construction
-	-- time, but those callbacks call the refresh helpers, which need the
-	-- card widgets to already exist. Declaring them up here keeps the
-	-- factories below in natural top-to-bottom order without a chicken-
-	-- and-egg between "widget references" and "behaviour over widgets".
-	local refreshIdLabel: () -> ()
-	local refreshHelper: () -> ()
-	local refreshBanner: () -> ()
-
-	-- ===== Card 2: Creator =====
-	local creatorCard = makeCardInline("CREATOR", 2)
-
-	makeWrappedText(creatorCard, "Whose account the uploaded icons belong to. Must match the user or group your API key is scoped for.", LABEL_BRIGHT, 1)
-
-	local cycle = makeCycle(creatorCard, {
-		label = "Upload as",
-		options = { "User", "Group" },
-		default = (opts.initial.creatorType == "group") and "Group" or "User",
-		onChange = function()
-			refreshIdLabel()
-			refreshBanner()
-		end,
-	})
-	cycle.frame.LayoutOrder = 2
-
-	local idLabel = Instance.new("TextLabel")
-	idLabel.BackgroundTransparency = 1
-	idLabel.Font = Enum.Font.Gotham
-	idLabel.TextSize = 12
-	idLabel.TextColor3 = LABEL_MUTED
-	idLabel.TextXAlignment = Enum.TextXAlignment.Left
-	idLabel.Text = "User ID"
-	idLabel.Size = UDim2.new(1, 0, 0, 16)
-	idLabel.LayoutOrder = 3
-	idLabel.Parent = creatorCard
-
-	local idRow = Instance.new("Frame")
-	idRow.BackgroundTransparency = 1
-	idRow.Size = UDim2.new(1, 0, 0, 30)
-	idRow.LayoutOrder = 4
-	idRow.Parent = creatorCard
-
-	local idBox = makeTextBox(opts.initial.creatorId, idRow, 0)
-	idBox.Size = UDim2.new(1, -170, 0, 28)
-	idBox.PlaceholderText = "Numeric id"
-	idBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-	padTextBox(idBox)
-
-	local useMineBtn = makeButton("Use my Studio account", idRow)
-	useMineBtn.AnchorPoint = Vector2.new(1, 0)
-	useMineBtn.Position = UDim2.new(1, 0, 0, 0)
-	useMineBtn.Size = UDim2.new(0, 160, 0, 28)
-	useMineBtn.TextSize = 12
-	useMineBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
-
-	-- ===== Card 3: Uploader app =====
-	local helperCard = makeCardInline("UPLOADER APP", 3)
-
-	makeWrappedText(helperCard, "Uploading runs through a small free app on your computer (like Rojo's local server). Capture & edit work without it; only Upload needs it running.", LABEL_BRIGHT, 1)
-
-	-- Live status line; updated by refreshHelper via opts.pingHelper.
-	local helperStatus = makeWrappedText(helperCard, "Checking for the app…", LABEL_DIM, 2, 12)
-
-	local helperRow = Instance.new("Frame")
-	helperRow.BackgroundTransparency = 1
-	helperRow.Size = UDim2.new(1, 0, 0, 30)
-	helperRow.LayoutOrder = 3
-	helperRow.Parent = helperCard
-
-	local helperList = Instance.new("UIListLayout")
-	helperList.FillDirection = Enum.FillDirection.Horizontal
-	helperList.Padding = UDim.new(0, 8)
-	helperList.SortOrder = Enum.SortOrder.LayoutOrder
-	helperList.Parent = helperRow
-
-	local getAppBtn = makeButton("Get the app", helperRow)
-	getAppBtn.Size = UDim2.new(0, 150, 0, 28)
-	getAppBtn.LayoutOrder = 1
-	getAppBtn.TextSize = 12
-	getAppBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
-	getAppBtn.MouseButton1Click:Connect(function()
-		Dialogs.showHelperApp(plugin, ui)
-	end)
-
-	local checkBtn = makeButton("Check connection", helperRow)
-	checkBtn.Size = UDim2.new(0, 170, 0, 28)
-	checkBtn.LayoutOrder = 2
-	checkBtn.TextSize = 12
-	checkBtn.BackgroundColor3 = Color3.fromRGB(80, 84, 100)
-	checkBtn.MouseButton1Click:Connect(function()
-		helperStatus.Text = "Checking…"
-		task.defer(function() refreshHelper() end)
-	end)
-
-	-- Advanced: only needed if the user changed the app's port.
-	local portLabel = makeWrappedText(helperCard, "Port (advanced) - leave blank unless you changed it in the app:", LABEL_MUTED, 4, 11)
-	portLabel.LayoutOrder = 4
-
-	local portBox = makeTextBox(opts.initial.port, helperCard, 100)
-	portBox.Size = UDim2.new(0, 140, 0, 28)
-	portBox.LayoutOrder = 5
-	portBox.PlaceholderText = "34890"
-	portBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-	portBox.TextSize = 12
-	padTextBox(portBox)
-
-	-- ===== Status banner logic =====
-	-- Re-evaluated whenever any input changes. Walks the fields in order so
-	-- the user gets one concrete next step rather than a soup of complaints.
-
-	local function setBanner(ok: boolean, text: string)
-		if ok then
-			banner.BackgroundColor3 = OK_BG
-			bannerStroke.Color = OK_BORDER
-			bannerIcon.Text = "✓"
-		else
-			banner.BackgroundColor3 = WARN_BG
-			bannerStroke.Color = WARN_BORDER
-			bannerIcon.Text = "!"
-		end
-		bannerLabel.Text = text
-	end
-
-	refreshBanner = function()
-		local key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		local id = idBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		if key == "" then
-			setBanner(false, "Paste your Roblox Open Cloud API key.")
-			return
-		end
-		if id == "" then
-			setBanner(false, "Enter your numeric " .. (cycle.getValue() == "Group" and "group" or "user") .. " ID.")
-			return
-		end
-		if not tonumber(id) then
-			setBanner(false, "Creator ID must be numeric.")
-			return
-		end
-		setBanner(true, "Ready. Start the PixelForge Uploader app, then capture and Upload.")
-	end
-
-	refreshIdLabel = function()
-		local userMode = cycle.getValue() ~= "Group"
-		idLabel.Text = if userMode then "User ID" else "Group ID"
-		-- "Use my account" only makes sense for User mode (Group ids aren't a
-		-- 1:1 with the Studio user). Hide and reclaim the space for the box.
-		useMineBtn.Visible = userMode
-		idBox.Size = if userMode then UDim2.new(1, -170, 0, 28) else UDim2.new(1, 0, 0, 28)
-	end
-
-	-- Pings the local Uploader app (on the saved port) and reflects it in the
-	-- status line. Not run on every keystroke - only on open and Check.
-	refreshHelper = function()
-		local running = false
-		local ping = opts.pingHelper
-		if ping then
-			local ok, res = pcall(ping)
-			running = ok and res == true
-		end
-		if running then
-			helperStatus.Text = "App detected and running. You're good to upload."
-			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
-		else
-			helperStatus.Text = "App not detected. Click \"Get the app\", run it, then \"Check connection\"."
-			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
-		end
-	end
-
-	keyBox.FocusLost:Connect(refreshBanner)
-	idBox.FocusLost:Connect(refreshBanner)
-
-	useMineBtn.MouseButton1Click:Connect(function()
-		local fn = opts.getStudioUserId
-		local uid: number? = if fn then fn() else nil
-		if uid and uid > 0 then
-			idBox.Text = tostring(uid)
-			-- fireChange=true so the cycle's onChange runs the refreshes for us.
-			cycle.setValue("User", true)
-		end
-	end)
-
-	-- Initial paint. Defer the helper ping so the dialog shows instantly and
-	-- the (possibly slow) localhost request doesn't block the first frame.
-	refreshIdLabel()
-	refreshBanner()
-	task.defer(function() refreshHelper() end)
-
-	-- ===== Action row =====
-
-	local cancelBtn = makeButton("Cancel", actionRow)
-	cancelBtn.LayoutOrder = 1
-	cancelBtn.Size = UDim2.new(0, 110, 0, 36)
-	cancelBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
-	end)
-
-	local saveBtn = makeButton("Save & close", actionRow)
-	saveBtn.LayoutOrder = 2
-	saveBtn.Size = UDim2.new(0, 160, 0, 36)
-	saveBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
-	saveBtn.MouseButton1Click:Connect(function()
-		-- Blank port persists as "" (OpenCloud.luau falls back to the default
-		-- port); a value lets a user who changed the app's port match it.
-		local cfg = {
-			apiKey = (keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
-			creatorType = if cycle.getValue() == "Group" then "group" else "user",
-			creatorId = (idBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
-			port = (portBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
-		}
-		opts.onSave(cfg)
-		w:Destroy()
-	end)
-end
 
 return Dialogs

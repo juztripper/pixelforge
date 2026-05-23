@@ -1,0 +1,99 @@
+--!nocheck
+-- Upload module: hands the captured image to the local PixelForge Uploader app
+-- over localhost and gets back the Image id.
+--
+-- The plugin holds NO API key and references NO Roblox API - it only POSTs raw
+-- pixels to localhost. The app holds the key, encodes the PNG, and does the
+-- Open Cloud upload from the user's own machine. A store plugin can't upload
+-- itself (no CreateAssetAsync, no apis.roblox.com over HttpService) and a
+-- REMOTE proxy gets it disabled for "Misusing Roblox Systems"; localhost is
+-- allowed - that's how the Rojo plugin reaches `rojo serve`.
+--
+--   POST http://localhost:34890/upload
+--     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
+--     body:    raw RGBA bytes (width*height*4)
+--   -> 200 { imageId } | { error }
+--   GET /ping detects whether the app is running.
+
+local HttpService = game:GetService("HttpService")
+
+local Uploader = {}
+
+-- Must match the default PORT in helper/src.js.
+local BASE_URL = "http://localhost:34890"
+
+-- HttpService rejects '%' and control/non-ASCII bytes in header values, so the
+-- icon name is sent as plain printable ASCII (minus '%').
+local function headerSafe(s: string?): string
+	s = s or ""
+	local out = {}
+	for i = 1, #s do
+		local b = string.byte(s, i)
+		if b >= 32 and b <= 126 and b ~= 37 then
+			out[#out + 1] = string.char(b)
+		end
+	end
+	return table.concat(out)
+end
+
+local function translateNetworkError(raw: any): string
+	local s = tostring(raw)
+	if string.find(s, "ConnectFail", 1, true) or string.find(s, "ConnectionRefused", 1, true)
+		or string.find(s, "DnsResolve", 1, true) or string.find(s, "InvalidUrl", 1, true)
+		or string.find(s, "imedout", 1, true) or string.find(s, "imeout", 1, true)
+	then
+		return "Can't reach the PixelForge Uploader app. Open it (it should say \"running\"), then try again."
+	end
+	if string.find(s, "HttpPermissionDenied", 1, true) or string.find(s, "not allowed to access", 1, true) then
+		return "Studio refused the request. Try Upload again and approve the HTTP permission prompt the first time."
+	end
+	if string.find(s, "Http requests", 1, true) or string.find(s, "HttpEnabled", 1, true) then
+		return "Enable HTTP requests in Game Settings (Security > Allow HTTP Requests), then try again."
+	end
+	return "Upload helper error: " .. s
+end
+
+-- True iff the local Uploader app answers on localhost. Used to pick the upload
+-- path and to show a live status in the helper dialog.
+function Uploader.isRunning(): boolean
+	local ok, resp = pcall(function()
+		return HttpService:RequestAsync({ Url = BASE_URL .. "/ping", Method = "GET" })
+	end)
+	if not ok or not resp.Success then return false end
+	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+	return okDec and type(dec) == "table" and dec.ok == true
+end
+
+-- Sends raw RGBA pixels to the app, which encodes the PNG and uploads it.
+-- Returns (true, imageId, nil) on success or (false, errorMessage). The nil
+-- third value keeps the (imageId, decalId) shape some callers destructure.
+function Uploader.upload(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string, string?)
+	local request = {
+		Url = BASE_URL .. "/upload",
+		Method = "POST",
+		Headers = {
+			["Content-Type"] = "application/octet-stream",
+			["x-pf-width"] = tostring(opts.width),
+			["x-pf-height"] = tostring(opts.height),
+			["x-pf-name"] = headerSafe(opts.name or "Icon"),
+		},
+		Body = rgba,
+	}
+	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	if not ok then
+		return false, translateNetworkError(resp)
+	end
+	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+	if not resp.Success then
+		if okDec and type(dec) == "table" and type(dec.error) == "string" then
+			return false, dec.error
+		end
+		return false, "Upload failed (HTTP " .. tostring(resp.StatusCode) .. ")."
+	end
+	if not okDec or type(dec) ~= "table" or dec.imageId == nil then
+		return false, "Unexpected response from the PixelForge Uploader app."
+	end
+	return true, tostring(dec.imageId), nil
+end
+
+return Uploader
