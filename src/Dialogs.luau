@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you also run a small free app on your computer. Open Upload settings for the one-line command (it needs Node.js). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
+	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you run a small free tool with one command (see Upload settings; it needs Node.js). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -528,7 +528,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
-	betaBody.Text = "Uploading is handled by a small free app you run on your computer. Upload settings has the one-line command (needs Node.js). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
+	betaBody.Text = "Uploading is done by a small free tool you run on your computer with one command (see Upload settings; needs Node.js). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
 	betaBody.Size = UDim2.new(1, 0, 0, 0)
 	betaBody.AutomaticSize = Enum.AutomaticSize.Y
 	betaBody.LayoutOrder = 2
@@ -684,15 +684,15 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	end)
 end
 
--- Terminal command that runs the PixelForge Uploader app (published to npm;
+-- Terminal command that runs the PixelForge Uploader (published to npm;
 -- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
 -- if you publish under a different npm name. The app's source is in helper/.
 local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
--- The single upload-setup dialog: explains the local Uploader app, links to
--- the download, and shows a live "is it running?" check. All upload config
--- (API key, creator) lives in the app itself, so there's nothing to fill in
--- here. `opts.isRunning` (optional) pings the app for the status indicator.
+-- The single upload-setup dialog: explains the local Uploader, shows the
+-- `npx` command to run, and a live "is it running?" check. All upload config
+-- (API key, creator) lives in the Uploader itself, so there's nothing to fill
+-- in here. `opts.isRunning` (optional) pings it for the status indicator.
 function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }?)
 	local corner = ui.corner
 	local makeButton = ui.makeButton
@@ -705,7 +705,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 		W, H, W, H
 	)
 	local w = plugin:CreateDockWidgetPluginGui("PixelForgeHelperApp", info)
-	w.Title = "PixelForge - Uploader app"
+	w.Title = "PixelForge - Uploader"
 	w.Name = "PixelForgeHelperApp"
 
 	local bg = Instance.new("Frame")
@@ -747,7 +747,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading needs a small free app running on your computer. (Capturing and editing work without it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open a terminal, paste the command below, and press Enter.\n3. The first time, it asks for your Roblox Open Cloud API key and your user or group id.\n4. Leave it running, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
+	intro.Text = "Uploading uses a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -793,7 +793,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	helperStatus.TextColor3 = Color3.fromRGB(150, 152, 165)
 	helperStatus.TextXAlignment = Enum.TextXAlignment.Left
 	helperStatus.TextWrapped = true
-	helperStatus.Text = "Checking for the app…"
+	helperStatus.Text = "Checking…"
 	helperStatus.Size = UDim2.new(1, 0, 0, 0)
 	helperStatus.AutomaticSize = Enum.AutomaticSize.Y
 	helperStatus.LayoutOrder = 5
@@ -806,10 +806,10 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 			running = ok and res == true
 		end
 		if running then
-			helperStatus.Text = "App detected and running. You're good to upload."
+			helperStatus.Text = "Uploader is running. You're good to upload."
 			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
 		else
-			helperStatus.Text = "App not detected. Run it, then click Check connection."
+			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
 			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
 		end
 	end
