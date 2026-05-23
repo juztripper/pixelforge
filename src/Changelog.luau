@@ -20,11 +20,11 @@ Changelog.ENTRIES = {
 		version = "1.2.0",
 		date = "2026-05-23",
 		changes = {
-			"Upload to Roblox: capture an icon and send it straight to your account or group via Open Cloud. Uploads run through the free PixelForge Uploader app you run on your own computer (download link in Upload settings).",
-			"Your Open Cloud API key now lives in the Uploader app (it asks once, on first launch) instead of in the plugin - so nothing sensitive is stored in Studio. Upload settings just links to the app and shows whether it's running.",
+			"Upload to Roblox: capture an icon and send it straight to your account or group via Open Cloud. Uploads run through the free PixelForge Uploader, a tiny tool you start with one command (needs Node.js; Upload settings has the command and a setup guide).",
+			"Your Open Cloud API key now lives in the Uploader (it asks once, the first time you run it) instead of in the plugin - so nothing sensitive is stored in Studio. Upload settings shows the command and whether it's running.",
 			"Uploaded icons go to the Library with the Image id you paste straight into ImageLabel.Image.",
-			"Smaller, leaner plugin: PNG encoding moved into the app, so captures upload faster with no in-Studio freeze.",
-			"Locally-installed copies with the CreateAssetAsync Studio Beta enabled can still upload without the app, as a fallback.",
+			"Smaller, leaner plugin: PNG encoding moved into the Uploader, so captures upload faster with no in-Studio freeze.",
+			"Locally-installed copies with the CreateAssetAsync Studio Beta enabled can still upload without the Uploader, as a fallback.",
 		},
 	},
 	{

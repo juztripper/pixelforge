@@ -1390,8 +1390,8 @@ local function setStatus(text: string, isError: boolean?)
 end
 
 -- Assignment for the forward-declared `openConfigureUpload`. Opens the
--- Uploader-app dialog (download link + live "is it running?" check). All
--- upload config - API key, creator - lives in the app itself now, so the
+-- Uploader dialog (the `npx` command + live "is it running?" check). All
+-- upload config - API key, creator - lives in the Uploader itself now, so the
 -- plugin has nothing to collect here.
 openConfigureUpload = function()
 	pcall(function()
@@ -1896,8 +1896,8 @@ end)
 --
 -- Two paths:
 --
---   1. Local Uploader app (preferred, required for Creator-Store installs):
---      POST the raw full-res RGBA buffer to the PixelForge Uploader app on
+--   1. Local Uploader (preferred, required for Creator-Store installs):
+--      POST the raw full-res RGBA buffer to the PixelForge Uploader on
 --      localhost; the app encodes the PNG and uploads via Open Cloud. Used
 --      whenever the app is running (uploader.isRunning()).
 --
@@ -1955,10 +1955,10 @@ uploadButton.MouseButton1Click:Connect(function()
 			pcall(function() library.addItem(assetId, assetName, nil, decalId) end)
 		end
 
-		-- Path 1: the local Uploader app. Send the raw pixels; the app encodes
-		-- the PNG and uploads. Used whenever the app is running.
+		-- Path 1: the local Uploader. Send the raw pixels; it encodes the PNG
+		-- and uploads. Used whenever the Uploader is running.
 		if uploader.isRunning() then
-			setStatus("Uploading via the PixelForge Uploader app…")
+			setStatus("Uploading via the PixelForge Uploader…")
 			local ok, imageIdOrErr, decalId = uploader.upload(buffer.tostring(finalBuf), {
 				width = fullW,
 				height = fullH,
@@ -1969,7 +1969,7 @@ uploadButton.MouseButton1Click:Connect(function()
 				setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
 				return
 			end
-			onSuccess(imageIdOrErr, "the Uploader app", decalId)
+			onSuccess(imageIdOrErr, "the PixelForge Uploader", decalId)
 			return
 		end
 
@@ -2052,12 +2052,12 @@ uploadButton.MouseButton1Click:Connect(function()
 			finishUI()
 			local errStr = table.concat(errors, " | ")
 			-- Specific guidance for the Creator-Store block: point at the
-			-- Uploader app so the user has a clear next step instead of a
+			-- Uploader so the user has a clear next step instead of a
 			-- copy-pasted Roblox error.
 			if string.find(errStr, "store plugins", 1, true)
 				or string.find(errStr, "not be used from store", 1, true)
 			then
-				setStatus("CreateAssetAsync is blocked for store plugins. Open \"Upload settings\" and run the PixelForge Uploader app.", true)
+				setStatus("CreateAssetAsync is blocked for store plugins. Open \"Upload settings\" and run the PixelForge Uploader (one command).", true)
 			else
 				setStatus("Upload failed: " .. errStr, true)
 			end
