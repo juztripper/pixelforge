@@ -33,7 +33,6 @@
 -- first upload either succeed or surface the API error message back.
 
 local HttpService = game:GetService("HttpService")
-local InsertService = game:GetService("InsertService")
 
 local OpenCloud = {}
 
@@ -141,7 +140,7 @@ local function extractErrorMessage(body: any, statusCode: number?, statusMessage
 	elseif statusCode == 404 then
 		hint = "Proxy returned 404. Make sure your worker.js matches the one in \"Show proxy script\"."
 	elseif statusCode == 413 then
-		hint = "Icon is too large for Roblox to accept (Decal limit is 8000x8000)."
+		hint = "Icon is too large for Roblox to accept (image limit is 8000x8000)."
 	elseif statusCode == 429 then
 		hint = "Rate-limited by Roblox. Wait a minute and try again."
 	elseif statusCode and statusCode >= 500 then
@@ -168,114 +167,6 @@ local function extractErrorMessage(body: any, statusCode: number?, statusMessage
 	if hint then return code .. ": " .. hint end
 	if detail then return code .. ": " .. detail end
 	return code .. " " .. tostring(statusMessage or "")
-end
-
--- Open Cloud's Asset upload returns the Decal's asset id. Buyers actually
--- want the underlying Image id so they can paste it into ImageLabel.Image
--- (ImageButton.Image, etc.) without relying on Roblox's flaky Decal-to-
--- Image auto-resolution in Studio. InsertService:LoadAsset(decalId) gives
--- us a Model containing a Decal whose Texture property is the Image
--- content-id, from which we parse the numeric Image asset id. Yields,
--- network-dependent, wrapped in pcall so a failure just falls through to
--- "user keeps the Decal id" rather than blocking the upload UX.
--- Walks an Instance + its descendants for any image-bearing class (Decal,
--- Texture, ImageLabel, ImageButton) and pulls the numeric asset id out of
--- whatever content property it carries. LoadAsset behaviour for non-Model
--- assets isn't perfectly documented; covering several classes here is the
--- defensive move.
--- Decal.Texture comes back from LoadAsset as the LEGACY
--- "http://www.roblox.com/asset/?id=<id>" URL, not "rbxassetid://<id>" as one
--- might assume. Match both so we work regardless of which form Roblox
--- decides to ship a given asset in.
-local function extractAssetIdFromContent(content: string?): string?
-	if not content or content == "" then return nil end
-	return content:match("rbxassetid://(%d+)") or content:match("[?&]id=(%d+)")
-end
-
-local function scanForImageId(root: Instance): string?
-	local function check(inst: Instance): string?
-		if inst:IsA("Decal") or inst:IsA("Texture") then
-			return extractAssetIdFromContent(inst.Texture)
-		elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
-			return extractAssetIdFromContent(inst.Image)
-		end
-		return nil
-	end
-	local found = check(root)
-	if found then return found end
-	for _, desc in root:GetDescendants() do
-		found = check(desc)
-		if found then return found end
-	end
-	return nil
-end
-
--- Retry schedule for LoadAsset. The asset is created on the Roblox side
--- the moment Open Cloud's operation completes, but indexing + permission
--- propagation can lag by a few seconds. Total worst-case wait is ~17 s
--- which is added to the upload's visible "Uploading..." window.
-local LOAD_ASSET_DELAYS = { 0, 2, 5, 10 }
-
-local function dumpContainerStructure(decalId: string, container: Instance)
-	warn(("[PixelForge] Dump of LoadAsset(%s) container '%s' (%s):"):format(decalId, container.Name, container.ClassName))
-	local function dumpProps(inst: Instance, indent: string)
-		local props: { string } = {}
-		for _, name in { "Texture", "Image", "ImageContent", "TextureContent", "TextureId" } do
-			local okp, v = pcall(function() return (inst :: any)[name] end)
-			if okp and v ~= nil and tostring(v) ~= "" then
-				table.insert(props, name .. "=" .. tostring(v))
-			end
-		end
-		if #props > 0 then
-			warn(indent .. "  props: " .. table.concat(props, ", "))
-		end
-	end
-	dumpProps(container, "")
-	for _, desc in container:GetDescendants() do
-		warn(("  %s '%s' at %s"):format(desc.ClassName, desc.Name, desc:GetFullName()))
-		dumpProps(desc, "  ")
-	end
-end
-
-local function resolveDecalToImage(decalId: string): string?
-	local idNum = tonumber(decalId)
-	if not idNum then
-		warn("[PixelForge] resolveDecalToImage: not numeric: " .. tostring(decalId))
-		return nil
-	end
-	local lastErr: any = nil
-	local lastContainer: Instance? = nil
-	for attempt, delay in LOAD_ASSET_DELAYS do
-		if delay > 0 then task.wait(delay) end
-		local ok, container = pcall(function()
-			return InsertService:LoadAsset(idNum)
-		end)
-		if not ok then
-			lastErr = container
-		elseif typeof(container) ~= "Instance" then
-			lastErr = "LoadAsset returned " .. typeof(container)
-		else
-			local imageId = scanForImageId(container)
-			if imageId then
-				pcall(function() container:Destroy() end)
-				if attempt > 1 then
-					print(("[PixelForge] LoadAsset(%s) resolved on attempt %d"):format(decalId, attempt))
-				end
-				return imageId
-			end
-			lastErr = "scan found no asset id"
-			-- Hold the last container so we can dump its shape after the loop,
-			-- since the dump tells us what class/property to look at next.
-			if lastContainer then pcall(function() lastContainer:Destroy() end) end
-			lastContainer = container
-		end
-		warn(("[PixelForge] LoadAsset(%s) attempt %d/%d failed: %s"):format(decalId, attempt, #LOAD_ASSET_DELAYS, tostring(lastErr)))
-	end
-	if lastContainer then
-		dumpContainerStructure(decalId, lastContainer)
-		pcall(function() lastContainer:Destroy() end)
-	end
-	return nil
 end
 
 -- Used by both POST and GET response parsing: an Operation object with
@@ -379,27 +270,13 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		return true
 	end
 
-	-- Resolve the Decal id returned by Open Cloud to the underlying Image id.
-	-- On success returns (true, imageId, decalId); on failure (true, decalId,
-	-- decalId) so the caller still has a usable handle. Wrapped here so both
-	-- the "operation already done" and the "poll until done" paths funnel
-	-- through one resolver.
-	local function successWithResolvedId(decalId: string): (boolean, string, string)
-		local imageId = resolveDecalToImage(decalId)
-		if imageId and imageId ~= "" then
-			return true, imageId, decalId
-		end
-		return true, decalId, decalId
-	end
-
 	-- The actual upload. `pngBytes` is a binary string (PNG file contents);
 	-- caller is responsible for encoding the EditableImage buffer. Returns
-	-- (true, imageAssetId, decalAssetId) on success or (false, errorMessage)
-	-- on failure. The two-id success shape exists because Open Cloud uploads
-	-- the PNG as a Decal asset, but buyers actually want the underlying
-	-- Image id to plug into ImageLabel.Image; the Decal id is exposed
-	-- separately so users can grab it from the Library kebab if they need
-	-- the wrapper for a Decal Instance.
+	-- (true, imageAssetId, nil) on success or (false, errorMessage) on failure.
+	-- We upload with assetType = "Image", so the assetId Open Cloud returns IS
+	-- the Image id the user pastes into ImageLabel.Image -- no Decal wrapper and
+	-- no id resolution needed. (The third return value is kept as nil for
+	-- backward compatibility with callers that still destructure a decalId.)
 	function api.upload(pngBytes: string, opts: { name: string?, description: string? }): (boolean, string, string?)
 		if not api.isConfigured() then
 			return false, "Open Cloud not configured. Open Upload settings and paste your API key and creator id."
@@ -419,7 +296,7 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		end
 
 		local meta = {
-			assetType = "Decal",
+			assetType = "Image",
 			displayName = opts.name or "Icon",
 			description = opts.description or "",
 			creationContext = creationContext,
@@ -460,7 +337,7 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		end
 
 		local assetId, opError = readAssetIdFromOperation(decoded)
-		if assetId then return successWithResolvedId(assetId) end
+		if assetId then return true, assetId, nil end
 		if opError then return false, "Asset rejected: " .. opError end
 
 		local opId = operationId(decoded)
@@ -495,7 +372,7 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 				return false, "Unexpected response shape from /operations GET."
 			end
 			local pollId, pollErr = readAssetIdFromOperation(dec)
-			if pollId then return successWithResolvedId(pollId) end
+			if pollId then return true, pollId, nil end
 			if pollErr then return false, "Asset rejected: " .. pollErr end
 		end
 
