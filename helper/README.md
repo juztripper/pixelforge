@@ -53,8 +53,12 @@ PIXELFORGE_PORT=40000 node src.js
 ```
 cd helper
 npm install      # installs pkg (dev dependency only)
-npm run build    # outputs dist/ binaries for Windows + macOS
+npm run build    # outputs dist/ binaries: Windows x64 + macOS arm64
 ```
+
+For an Intel-Mac (x64) binary you need Rosetta (`softwareupdate --install-rosetta`),
+then `npm run build-mac-x64`. Intel-Mac users without a binary can just run
+`node src.js`.
 
 The app has **no runtime dependencies** - it's plain Node `http`/`https`. Your
 API key is only ever sent from this app directly to `apis.roblox.com`.
