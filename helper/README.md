@@ -1,39 +1,30 @@
-# PixelForge Uploader (local helper)
+# PixelForge Uploader
 
-A tiny local program that uploads PixelForge icons to Roblox through Open Cloud.
+A tiny local program that uploads [PixelForge](https://create.roblox.com) icons
+to Roblox through Open Cloud.
 
 ## Why a separate program?
 
 Roblox Studio plugins can't upload assets on their own: `CreateAssetAsync` is
 blocked for Creator-Store installs, and `HttpService` can't reach
-`apis.roblox.com`. A plugin that uploads through a *remote* proxy gets removed
+`apis.roblox.com`. A plugin that uploads through a *remote* server gets removed
 for "Misusing Roblox Systems".
 
-So instead, the plugin talks to this small app running on **your own machine**
-(`localhost`), and the app does the upload from your own connection. Your API
-key lives only here, never in the plugin.
+So the plugin talks to this small program running on **your own machine**
+(`localhost`), and it does the upload from your own connection. Your API key
+lives only here, never in the plugin.
 
 ## Run it
 
-**Option A - prebuilt app (recommended):**
-
-- **Windows:** download `PixelForgeUploader-win-x64.exe` and double-click it. If
-  Windows shows a blue "protected your PC" box, click "More info" -> "Run anyway".
-- **macOS:** download the `.zip` for your chip (Apple Silicon = arm64, Intel =
-  x64), unzip it, and double-click **Start PixelForge Uploader**. The first time,
-  macOS asks if you're sure you want to open it - click Open.
-
-A window opens saying "PixelForge Uploader is running". On first launch it asks
-for your Open Cloud API key and creator id. Leave the window open while you
-upload; close it when you're done.
-
-**Option B - from source (needs Node.js 18+):**
+Needs [Node.js](https://nodejs.org) 18+ (one-time install). Then, in a terminal:
 
 ```
-cd helper
-node src.js              # first run prompts for API key + creator id
-node src.js reconfigure  # change them later
+npx pixelforge-uploader
 ```
+
+The first time, it asks for your Open Cloud API key and creator id, then prints
+"PixelForge Uploader is running". Leave it open while you upload; close the
+window when you're done. Same command on Windows and macOS.
 
 ## First-run setup
 
@@ -44,38 +35,18 @@ It asks for:
   `asset:write`, set IP Address to `0.0.0.0/0`).
 - **Creator** - upload to your account (user) or a group, and the numeric id.
 
-These are saved to `~/.pixelforge-uploader/config.json` (file permissions 600).
-Delete that file, or run with `reconfigure`, to change them. You can also set
-`PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE`, `PIXELFORGE_CREATOR_ID` as
-environment variables to skip the prompt.
+These are saved to `~/.pixelforge-uploader/config.json` (permissions 600). To
+change them later run `npx pixelforge-uploader reconfigure`, or set the env vars
+`PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE`, `PIXELFORGE_CREATOR_ID`.
 
 ## Use it
 
-1. Start this app.
+1. Start it (`npx pixelforge-uploader`).
 2. In Studio, capture an icon in PixelForge and hit Upload.
 
 The plugin sends the raw pixels here; this app encodes the PNG, uploads it via
-Open Cloud, and hands the Image id back to the plugin. The default port is
-`34890` (override with `PIXELFORGE_PORT`).
+Open Cloud, and hands the Image id back to the plugin. Default port `34890`
+(override with `PIXELFORGE_PORT`).
 
-## Build the release files
-
-```
-cd helper
-npm install     # installs pkg (dev dependency only)
-npm run dist    # builds the binaries AND zips the macOS launchers
-```
-
-`npm run dist` produces in `dist/`:
-
-- `PixelForgeUploader-win-x64.exe` - ship as-is.
-- `PixelForgeUploader-macOS-arm64.zip` / `-x64.zip` - each holds the binary plus
-  a double-clickable "Start PixelForge Uploader.command" launcher (the launcher
-  clears macOS's quarantine and runs the binary, so a bare download "just works").
-
-The macOS x64 build needs Rosetta (`softwareupdate --install-rosetta`). Ship the
-`.zip`s for macOS, not the bare binaries - macOS won't run an unsigned bare
-executable on double-click.
-
-No runtime dependencies - plain Node `http`/`https`/`zlib`. Your API key only
-ever goes from this app directly to `apis.roblox.com`.
+No dependencies - plain Node `http`/`https`/`zlib`. Your API key only ever goes
+from this app directly to `apis.roblox.com`.

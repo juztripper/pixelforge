@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you also run a small free app on your computer (download it from Upload settings). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
+	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you also run a small free app on your computer. Open Upload settings for the one-line command (it needs Node.js). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -528,7 +528,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
-	betaBody.Text = "Uploading is handled by a small free app you run on your computer (download it from Upload settings). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
+	betaBody.Text = "Uploading is handled by a small free app you run on your computer. Upload settings has the one-line command (needs Node.js). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
 	betaBody.Size = UDim2.new(1, 0, 0, 0)
 	betaBody.AutomaticSize = Enum.AutomaticSize.Y
 	betaBody.LayoutOrder = 2
@@ -684,11 +684,10 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	end)
 end
 
--- Public download page for the PixelForge Uploader app (the small local
--- helper that performs the actual Open Cloud upload). EDIT THIS to your live
--- release URL before shipping; the helper-setup dialog just points the user
--- here. The app's source is in helper/ at the repo root.
-local HELPER_DOWNLOAD_URL = "https://github.com/juztripper/pixelforge-uploader/releases/latest"
+-- Terminal command that runs the PixelForge Uploader app (published to npm;
+-- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
+-- if you publish under a different npm name. The app's source is in helper/.
+local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
 -- The single upload-setup dialog: explains the local Uploader app, links to
 -- the download, and shows a live "is it running?" check. All upload config
@@ -699,7 +698,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	local makeButton = ui.makeButton
 	opts = opts or {}
 
-	local W, H = 560, 410
+	local W, H = 560, 300
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
@@ -734,7 +733,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	title.TextColor3 = Color3.fromRGB(240, 240, 240)
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.TextWrapped = true
-	title.Text = "Get the PixelForge Uploader app"
+	title.Text = "Run the PixelForge Uploader"
 	title.Size = UDim2.new(1, 0, 0, 0)
 	title.AutomaticSize = Enum.AutomaticSize.Y
 	title.LayoutOrder = 1
@@ -748,7 +747,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading needs a small free app running on your computer. (Capturing and editing work without it.)\n\n1. Download the app below and open it.\n2. The first time, it asks for your Roblox Open Cloud API key and your user or group id.\n3. Leave it open, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
+	intro.Text = "Uploading needs a small free app running on your computer. (Capturing and editing work without it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open a terminal, paste the command below, and press Enter.\n3. The first time, it asks for your Roblox Open Cloud API key and your user or group id.\n4. Leave it running, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -760,7 +759,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	linkLabel.TextSize = 12
 	linkLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
 	linkLabel.TextXAlignment = Enum.TextXAlignment.Left
-	linkLabel.Text = "Download:"
+	linkLabel.Text = "Run this in a terminal:"
 	linkLabel.Size = UDim2.new(1, 0, 0, 16)
 	linkLabel.LayoutOrder = 3
 	linkLabel.Parent = bg
@@ -773,7 +772,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	urlBox.Font = Enum.Font.Code
 	urlBox.TextSize = 12
 	urlBox.TextXAlignment = Enum.TextXAlignment.Left
-	urlBox.Text = HELPER_DOWNLOAD_URL
+	urlBox.Text = HELPER_RUN_COMMAND
 	urlBox.ClearTextOnFocus = false
 	urlBox.TextEditable = false
 	urlBox.ClipsDescendants = true
@@ -838,19 +837,19 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 		task.defer(refreshStatus)
 	end)
 
-	local copyBtn = makeButton("Copy link", actionRow)
+	local copyBtn = makeButton("Copy command", actionRow)
 	copyBtn.LayoutOrder = 2
-	copyBtn.Size = UDim2.new(0, 120, 0, 32)
+	copyBtn.Size = UDim2.new(0, 150, 0, 32)
 	copyBtn.TextSize = 12
 	copyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 	copyBtn.MouseButton1Click:Connect(function()
 		-- setclipboard is unreliable in plugin context; fall back to focusing
-		-- the box with the URL selected so the user can Ctrl+C it.
+		-- the box with the command selected so the user can Ctrl+C it.
 		urlBox:CaptureFocus()
 		urlBox.CursorPosition = #urlBox.Text + 1
 		urlBox.SelectionStart = 1
 		if setclipboard then
-			pcall(setclipboard, HELPER_DOWNLOAD_URL)
+			pcall(setclipboard, HELPER_RUN_COMMAND)
 		end
 	end)
 

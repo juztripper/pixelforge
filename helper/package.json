@@ -2,21 +2,13 @@
   "name": "pixelforge-uploader",
   "version": "2.0.0",
   "description": "Local helper that uploads PixelForge icons to Roblox via Open Cloud. The Studio plugin sends raw pixels over localhost; this app holds the API key, encodes the PNG, and uploads.",
+  "license": "MIT",
+  "engines": { "node": ">=18" },
   "main": "src.js",
-  "bin": "src.js",
+  "bin": { "pixelforge-uploader": "src.js" },
+  "files": ["src.js"],
   "scripts": {
-    "start": "node src.js",
-    "build": "npm run build-win && npm run build-mac",
-    "build-win": "pkg src.js --targets node18-win-x64 --output dist/PixelForgeUploader-win-x64.exe",
-    "build-mac": "pkg src.js --targets node18-macos-arm64 --output dist/PixelForgeUploader-macos-arm64",
-    "build-mac-x64": "pkg src.js --targets node18-macos-x64 --output dist/PixelForgeUploader-macos-x64",
-    "dist": "npm run build && npm run build-mac-x64 && bash package-macos.sh"
+    "start": "node src.js"
   },
-  "pkg": {
-    "outputPath": "dist"
-  },
-  "dependencies": {},
-  "devDependencies": {
-    "pkg": "^5.8.1"
-  }
+  "dependencies": {}
 }
