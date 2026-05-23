@@ -19,10 +19,20 @@ local Library = {}
 
 export type Item = {
 	id: number,
+	-- The asset id the user should use in their game. For uploads via
+	-- CreateAssetAsync this is the Image asset id. For uploads via Open
+	-- Cloud (which creates Decals), this is the underlying Image asset id
+	-- resolved from the Decal via InsertService:LoadAsset; if the resolve
+	-- fails we fall back to the Decal id so the user has _something_.
 	assetId: string,
 	name: string,
 	folderId: number?,
 	createdAt: number,
+	-- Present only for Open Cloud uploads where the Decal id and the
+	-- underlying Image id are distinct. Surfaced in the row's kebab menu so
+	-- users who want the Decal wrapper (e.g. for Decal Instance.Texture)
+	-- can copy it.
+	decalId: string?,
 }
 
 export type Folder = {
@@ -56,6 +66,7 @@ function Library.create(plugin: Plugin, settingKey: string)
 						name = it.name,
 						folderId = if type(it.folderId) == "number" then it.folderId else nil,
 						createdAt = if type(it.createdAt) == "number" then it.createdAt else 0,
+						decalId = if type(it.decalId) == "string" and it.decalId ~= "" then it.decalId else nil,
 					})
 				end
 			end
@@ -136,13 +147,14 @@ function Library.create(plugin: Plugin, settingKey: string)
 		return api.getFolder(folderId) ~= nil
 	end
 
-	function api.addItem(assetId: string, name: string, folderId: number?): Item
+	function api.addItem(assetId: string, name: string, folderId: number?, decalId: string?): Item
 		local item: Item = {
 			id = newId(),
 			assetId = assetId,
 			name = name,
 			folderId = folderId,
 			createdAt = os.time(),
+			decalId = if decalId and decalId ~= "" and decalId ~= assetId then decalId else nil,
 		}
 		table.insert(store.items, item)
 		save()

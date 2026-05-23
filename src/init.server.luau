@@ -39,11 +39,22 @@ local OverlayModule = require(script:WaitForChild("Overlay"))
 local Dialogs = require(script:WaitForChild("Dialogs"))
 local StudioSnapshot = require(script:WaitForChild("StudioSnapshot"))
 local Changelog = require(script:WaitForChild("Changelog"))
+local PNG = require(script:WaitForChild("png"))
+local OpenCloud = require(script:WaitForChild("OpenCloud"))
 -- Library lives in its own widget with its own toolbar button. We only need
 -- the storage handle at module scope (so the upload success path can record
 -- entries); everything else is built inside a do/end block below to keep main-
 -- chunk locals under Luau's 200-register limit.
 local library = (require(script:WaitForChild("Library"))).create(plugin, "PixelForge_library")
+
+-- Open Cloud uploader. Configured once via Dialogs.showUploadSettings; primary
+-- upload path on Creator-Store installs (where CreateAssetAsync is blocked).
+local openCloud = OpenCloud.create(plugin, "PixelForge_openCloud")
+
+-- Forward declaration: defined right after setStatus is in scope (so the
+-- onSave handler can post a confirmation in the status bar). The Upload tab
+-- button, the welcome dialog, and the About dialog all dispatch to this.
+local openConfigureUpload: () -> ()
 
 -- =====================================================================
 -- Config
@@ -1165,8 +1176,30 @@ uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
+-- "Upload settings" link sits right beneath the Upload button, secondary
+-- styling. Opens the Open Cloud settings dialog (api key + creator config).
+local uploadSettingsBtn = Instance.new("TextButton")
+uploadSettingsBtn.BackgroundTransparency = 1
+uploadSettingsBtn.AutoButtonColor = false
+uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
+uploadSettingsBtn.Font = Enum.Font.Gotham
+uploadSettingsBtn.TextSize = 12
+uploadSettingsBtn.Text = "Upload settings"
+uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
+uploadSettingsBtn.LayoutOrder = 6
+uploadSettingsBtn.Parent = tabCapture
+uploadSettingsBtn.MouseEnter:Connect(function()
+	uploadSettingsBtn.TextColor3 = Color3.fromRGB(200, 200, 220)
+end)
+uploadSettingsBtn.MouseLeave:Connect(function()
+	uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
+end)
+uploadSettingsBtn.MouseButton1Click:Connect(function()
+	if openConfigureUpload then openConfigureUpload() end
+end)
+
 -- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", tabCapture, 6)
+local resultSection = makeSection("Last upload", tabCapture, 7)
 resultSection.Visible = false
 
 -- Helper text above the box
@@ -1334,6 +1367,7 @@ infoButton.MouseButton1Click:Connect(function()
 					Dialogs.showChangelog(plugin, UI, Changelog.ENTRIES, Changelog.VERSION)
 				end)
 			end,
+			onConfigureUpload = openConfigureUpload,
 		})
 	end)
 end)
@@ -1354,6 +1388,34 @@ versionLabel.Parent = statusBar
 local function setStatus(text: string, isError: boolean?)
 	status.Text = text
 	status.TextColor3 = if isError then Color3.fromRGB(255, 130, 130) else Color3.fromRGB(180, 180, 200)
+end
+
+-- Assignment for the forward-declared `openConfigureUpload`. Defined here
+-- (rather than at the top of the file) because the onSave handler needs to
+-- write to setStatus, which only becomes a real local at this point.
+openConfigureUpload = function()
+	pcall(function()
+		Dialogs.showUploadSettings(plugin, UI, {
+			initial = openCloud.getConfig(),
+			onSave = function(cfg)
+				openCloud.setConfig(cfg)
+				if openCloud.isConfigured() then
+					setStatus("Open Cloud upload configured. You can upload icons now.")
+				else
+					setStatus("Open Cloud settings cleared.")
+				end
+			end,
+			getStudioUserId = function()
+				-- StudioService:GetUserId() is the canonical Studio-user lookup.
+				-- Players.LocalPlayer ONLY exists in Team Create, not solo Studio,
+				-- so falling back to it isn't worth doing (it's nil precisely in
+				-- the cases where GetUserId would also fail).
+				local ok, uid = pcall(function() return StudioService:GetUserId() end)
+				if ok and type(uid) == "number" and uid > 0 then return uid end
+				return nil
+			end,
+		})
+	end)
 end
 
 -- =====================================================================
@@ -1850,6 +1912,21 @@ end)
 
 -- =====================================================================
 -- Upload to Roblox
+--
+-- Two paths:
+--
+--   1. Open Cloud (preferred, required for Creator-Store installs):
+--      encode the full-res RGBA buffer to PNG (png-luau, pure Luau) and
+--      POST to apis.roblox.com/assets/v1/assets via HttpService. Selected
+--      whenever the user has configured an API key + creator id.
+--
+--   2. CreateAssetAsync (legacy, local-installed dev only): the original
+--      EditableImage wrapper-juggling path. Still around because users on
+--      a locally installed plugin with the Studio Beta enabled can keep
+--      uploading without an Open Cloud key.
+--
+-- If CreateAssetAsync fails with the store-plugin block, the status bar
+-- nudges the user toward Upload settings.
 -- =====================================================================
 
 uploadButton.MouseButton1Click:Connect(function()
@@ -1862,9 +1939,9 @@ uploadButton.MouseButton1Click:Connect(function()
 	setStatus("Rendering final…")
 
 	task.spawn(function()
-		-- Bake edits into a fresh full-resolution EditableImage. This is the
-		-- only place we pay the full-res HSV+outline cost; the live preview
-		-- worked on a downsampled buffer for speed.
+		-- Bake edits into a fresh full-resolution buffer. This is the only
+		-- place we pay the full-res HSV+outline cost; the live preview worked
+		-- on a downsampled buffer for speed.
 		local finalBuf, fullW, fullH = editor.buildFullResBuffer()
 		if not finalBuf then
 			uploadButton.AutoButtonColor = true
@@ -1872,30 +1949,64 @@ uploadButton.MouseButton1Click:Connect(function()
 			setStatus("Nothing to upload (no captured pixels).", true)
 			return
 		end
-		local img = AssetService:CreateEditableImage({ Size = Vector2.new(fullW, fullH) })
-		img:WritePixelsBuffer(Vector2.zero, Vector2.new(fullW, fullH), finalBuf)
-		setStatus("Uploading to Roblox...")
 
 		local model = getSelectedModel()
 		local assetName = if model then "Icon_" .. model.Name else "Icon"
 		local description = "Generated by PixelForge - Icon Tool"
 
-		-- API signature: (asset, Enum.AssetType, propertiesDict).
-		-- Roblox accepts only specific Instance classes per AssetType. For
-		-- Image, Decal was rejected ("cannot be used to create image asset").
-		-- Try the other plausible image-bearing classes in order until one
-		-- works. Each attempt uses a fresh wrapper to avoid stale references.
-		local function attemptWith(makeWrapper, label)
-			local wrapper = makeWrapper()
-			local ok, result = pcall(function()
-				return AssetService:CreateAssetAsync(wrapper, Enum.AssetType.Image, {
-					Name = assetName,
-					Description = description,
-				})
-			end)
-			wrapper:Destroy()
-			return ok, result, label
+		local function finishUI()
+			uploadButton.AutoButtonColor = true
+			uploadButton.Text = "Upload to Roblox"
 		end
+
+		-- assetId is what the user copies into ImageLabel.Image (the Image
+		-- asset id). decalId is the Open Cloud Decal wrapper id, only set
+		-- when the two are distinct (i.e. Open Cloud path with successful
+		-- LoadAsset resolution); CreateAssetAsync path passes nil.
+		local function onSuccess(assetId: string, viaLabel: string, decalId: string?)
+			finishUI()
+			setResult(assetId)
+			setStatus(("Uploaded via %s (moderation may take a few minutes)."):format(viaLabel))
+			tryClipboard(assetId) -- best-effort; fallback is the Select buttons
+			-- Record the upload in the Library so the user can browse / rename
+			-- / organize it without going back through the upload flow. Fire-
+			-- and-forget: a failure here must not break the upload UX.
+			pcall(function() library.addItem(assetId, assetName, nil, decalId) end)
+		end
+
+		-- Path 1: Open Cloud.
+		if openCloud.isConfigured() then
+			setStatus("Encoding PNG…")
+			task.wait() -- let the status text repaint before we go single-threaded
+			local okEnc, encoded = pcall(function()
+				return PNG.encode(finalBuf, { width = fullW, height = fullH })
+			end)
+			if not okEnc then
+				finishUI()
+				setStatus("Upload failed: PNG encode error (" .. tostring(encoded) .. ").", true)
+				return
+			end
+			setStatus("Uploading via Open Cloud…")
+			local ok, imageIdOrErr, decalId = openCloud.upload(buffer.tostring(encoded), {
+				name = assetName,
+				description = description,
+			})
+			if not ok then
+				finishUI()
+				setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
+				return
+			end
+			onSuccess(imageIdOrErr, "Open Cloud", decalId)
+			return
+		end
+
+		-- Path 2: CreateAssetAsync (local-installed plugin with the Studio
+		-- Beta enabled). Wrapped in an EditableImage with several candidate
+		-- container classes because Roblox accepts only specific Instance
+		-- types per asset type and rejects Decal for Image uploads.
+		local img = AssetService:CreateEditableImage({ Size = Vector2.new(fullW, fullH) })
+		img:WritePixelsBuffer(Vector2.zero, Vector2.new(fullW, fullH), finalBuf)
+		setStatus("Uploading via CreateAssetAsync…")
 
 		local attempts = {
 			{ label = "EditableImage", make = function() return img end },
@@ -1927,8 +2038,8 @@ uploadButton.MouseButton1Click:Connect(function()
 			end
 			if t == "Instance" or t == "table" then
 				for _, key in { "AssetId", "Id", "assetId", "id", "ContentId", "ContentID" } do
-					local ok, v = pcall(function() return (value :: any)[key] end)
-					if ok then
+					local okp, v = pcall(function() return (value :: any)[key] end)
+					if okp then
 						local id = findAssetId(v)
 						if id then return id end
 					end
@@ -1960,22 +2071,29 @@ uploadButton.MouseButton1Click:Connect(function()
 			end
 			table.insert(errors, ("%s: %s"):format(a.label, tostring(r[2])))
 		end
-		local result = if ok then (assetId or "(no id found in return)") else table.concat(errors, " | ")
 
-		uploadButton.AutoButtonColor = true
-		uploadButton.Text = "Upload to Roblox"
+		-- Free the temporary EditableImage regardless of outcome.
+		pcall(function() img:Destroy() end)
+
 		if not ok then
-			setStatus("Upload failed: " .. tostring(result), true)
+			finishUI()
+			local errStr = table.concat(errors, " | ")
+			-- Specific guidance for the Creator-Store block: point at the
+			-- Open Cloud setup so the user has a clear next step instead of a
+			-- copy-pasted Roblox error.
+			if string.find(errStr, "store plugins", 1, true)
+				or string.find(errStr, "not be used from store", 1, true)
+			then
+				setStatus("CreateAssetAsync is blocked for store plugins. Click Upload settings to connect Open Cloud.", true)
+			else
+				setStatus("Upload failed: " .. errStr, true)
+			end
 			return
 		end
+
+		finishUI()
 		if assetId then
-			setResult(assetId)
-			setStatus(("Uploaded via %s (moderation may take a few minutes)."):format(lastLabel or "?"))
-			tryClipboard(assetId) -- best-effort; fallback is the buttons
-			-- Record the upload in the Library so the user can browse / rename
-			-- / organize it without going back through the upload flow. Fire-
-			-- and-forget: a failure here must not break the upload UX.
-			pcall(function() library.addItem(assetId, assetName) end)
+			onSuccess(assetId, lastLabel or "CreateAssetAsync")
 		else
 			-- Diagnostic: only print the raw return shape when extraction
 			-- failed, so we can refine the AssetId lookup in a future build.
@@ -1997,8 +2115,6 @@ uploadButton.MouseButton1Click:Connect(function()
 			setResult(nil)
 			setStatus(("Uploaded via %s but no ID found in return. Full return printed in Output."):format(lastLabel or "?"), true)
 		end
-		-- Free the temporary full-res EditableImage we built for the upload.
-		pcall(function() img:Destroy() end)
 	end)
 end)
 
@@ -2161,7 +2277,11 @@ do
 		pcall(function() plugin:SetSetting(welcomeKey, true) end)
 		pcall(function() plugin:SetSetting(versionKey, Changelog.VERSION) end)
 		task.delay(0.5, function()
-			pcall(function() Dialogs.showWelcome(plugin, UI) end)
+			pcall(function()
+				Dialogs.showWelcome(plugin, UI, {
+					onConfigureUpload = openConfigureUpload,
+				})
+			end)
 		end)
 	elseif (not okVer) or type(lastSeen) ~= "string" or lastSeen ~= Changelog.VERSION then
 		local previous: string? = if type(lastSeen) == "string" then lastSeen else nil
