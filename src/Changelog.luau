@@ -20,7 +20,7 @@ Changelog.ENTRIES = {
 		version = "1.2.0",
 		date = "2026-05-23",
 		changes = {
-			"Upload to Roblox: capture an icon and send it straight to your account or group via Open Cloud. Uploads run through the free PixelForge Uploader app you run on your own computer (download link in Upload settings) - the same local-helper approach tools like Rojo use.",
+			"Upload to Roblox: capture an icon and send it straight to your account or group via Open Cloud. Uploads run through the free PixelForge Uploader app you run on your own computer (download link in Upload settings).",
 			"Your Open Cloud API key now lives in the Uploader app (it asks once, on first launch) instead of in the plugin - so nothing sensitive is stored in Studio. Upload settings just links to the app and shows whether it's running.",
 			"Uploaded icons go to the Library with the Image id you paste straight into ImageLabel.Image.",
 			"Smaller, leaner plugin: PNG encoding moved into the app, so captures upload faster with no in-Studio freeze.",
