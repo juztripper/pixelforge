@@ -134,7 +134,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
 	-- resize, but min == initial prevents the user from shrinking it.
-	local W, H = 480, 330
+	local W, H = 480, 300
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
@@ -698,7 +698,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	local makeButton = ui.makeButton
 	opts = opts or {}
 
-	local W, H = 560, 300
+	local W, H = 560, 400
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
