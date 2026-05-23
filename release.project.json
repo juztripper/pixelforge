@@ -1,0 +1,6 @@
+{
+  "name": "PixelForge",
+  "tree": {
+    "$path": ".build/src"
+  }
+}

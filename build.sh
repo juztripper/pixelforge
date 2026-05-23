@@ -27,7 +27,13 @@ case "$(uname -s)" in
 esac
 
 echo "Building $OUT..."
-rojo build default.project.json -o "$OUT"
+# Strip comments from src into .build/src so the shipped asset carries no
+# explanatory text (the Creator Store scanner reads script Source). The real
+# comments stay in src/ for development; release.project.json points at the
+# stripped copy. default.project.json still maps src/ for `rojo serve`.
+rm -rf .build
+darklua process src .build/src
+rojo build release.project.json -o "$OUT"
 
 mkdir -p "$PLUGIN_DIR"
 cp "$OUT" "$PLUGIN_DIR/$OUT"

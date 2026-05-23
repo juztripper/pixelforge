@@ -22,22 +22,36 @@ Needs [Node.js](https://nodejs.org) 18+ (one-time install). Then, in a terminal:
 npx pixelforge-uploader
 ```
 
-The first time, it asks for your Open Cloud API key and creator id, then prints
-"PixelForge Uploader is running". Leave it open while you upload; close the
-window when you're done. Same command on Windows and macOS.
+The first time, it walks you through a short setup (your API key and where to
+upload), then shows a small status screen. Leave it open while you upload; close
+the window when you're done. Same command on Windows and macOS.
 
 ## First-run setup
 
-It asks for:
+A guided wizard asks for:
 
 - **API key** - an Open Cloud key with the `asset:write` scope. Create one at
   https://create.roblox.com/dashboard/credentials (add the "asset" API, check
   `asset:write`, set IP Address to `0.0.0.0/0`).
 - **Creator** - upload to your account (user) or a group, and the numeric id.
 
-These are saved to `~/.pixelforge-uploader/config.json` (permissions 600). To
-change them later run `npx pixelforge-uploader reconfigure`, or set the env vars
-`PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE`, `PIXELFORGE_CREATOR_ID`.
+These are saved to `~/.pixelforge-uploader/config.json` (permissions 600).
+
+## The status screen
+
+While it's running it shows whether it's connected, where icons upload, and your
+recent uploads. Press a key any time to change things, no restart needed:
+
+- `k` - change your API key
+- `c` - switch between your account and a group
+- `t` - test your API key (a quick check that doesn't upload anything)
+- `o` - open the settings folder
+- `r` - redo the whole setup
+- `q` - quit
+
+You can also re-run setup with `npx pixelforge-uploader reconfigure`, or set the
+env vars `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE`, `PIXELFORGE_CREATOR_ID`
+(handy for scripts; this skips the status screen).
 
 ## Use it
 
