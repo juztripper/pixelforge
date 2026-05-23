@@ -9,9 +9,9 @@ blocked for Creator-Store installs, and `HttpService` can't reach
 `apis.roblox.com`. A plugin that uploads through a *remote* proxy gets removed
 for "Misusing Roblox Systems".
 
-So PixelForge does what tools like Rojo do: the plugin talks to a small server
-running on **your own machine** (`localhost`), and that server does the upload
-from your own connection. Your API key lives only here, never in the plugin.
+So instead, the plugin talks to this small app running on **your own machine**
+(`localhost`), and the app does the upload from your own connection. Your API
+key lives only here, never in the plugin.
 
 ## Run it
 

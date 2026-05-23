@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "To upload icons: download and run the free PixelForge Uploader app (Upload settings has the link). On first launch it asks for your Open Cloud API key (asset:write) and user/group id, saved on your machine. The plugin then sends your icon to that app, which uploads it for you.\n\nCapturing and editing work without the app; you only need it to upload."
+	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you also run a small free app on your computer (download it from Upload settings). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -528,7 +528,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
-	betaBody.Text = "Roblox doesn't let store plugins upload assets directly, so PixelForge hands the finished icon to a small free app you run on your computer (the PixelForge Uploader), which uploads it via Open Cloud. Grab the app from Upload settings; it asks for your asset:write API key on first run."
+	betaBody.Text = "Uploading is handled by a small free app you run on your computer (download it from Upload settings). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
 	betaBody.Size = UDim2.new(1, 0, 0, 0)
 	betaBody.AutomaticSize = Enum.AutomaticSize.Y
 	betaBody.LayoutOrder = 2
@@ -748,7 +748,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading runs through a small free app on your own computer (like Rojo's local server). Capture and editing work without it; you only need it to upload.\n\n1. Open the download link below and grab the app for your OS.\n2. Run it. On first launch it asks for your Open Cloud API key + creator id, saved on your machine (never in the plugin).\n3. Leave its window open, then capture and hit Upload in Studio.\n\nYour API key only ever goes from the app straight to Roblox."
+	intro.Text = "Uploading needs a small free app running on your computer. (Capturing and editing work without it.)\n\n1. Download the app below and open it.\n2. The first time, it asks for your Roblox Open Cloud API key and your user or group id.\n3. Leave it open, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2

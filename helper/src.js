@@ -3,8 +3,8 @@
 // A Creator-Store plugin can't upload an asset itself (no CreateAssetAsync, and
 // HttpService can't reach apis.roblox.com), and routing through a REMOTE proxy
 // gets it disabled for "Misusing Roblox Systems". But a plugin CAN talk to
-// localhost (that's how the Rojo plugin reaches `rojo serve`). So the plugin
-// sends the captured image here and this app does everything Roblox-related:
+// localhost. So the plugin sends the captured image here and this app does
+// everything Roblox-related:
 // it holds the API key, encodes the PNG, and uploads via Open Cloud from the
 // user's own machine. The plugin itself stores no key and references no Roblox
 // API - it only POSTs raw pixels to localhost.

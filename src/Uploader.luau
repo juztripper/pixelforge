@@ -7,7 +7,7 @@
 -- Open Cloud upload from the user's own machine. A store plugin can't upload
 -- itself (no CreateAssetAsync, no apis.roblox.com over HttpService) and a
 -- REMOTE proxy gets it disabled for "Misusing Roblox Systems"; localhost is
--- allowed - that's how the Rojo plugin reaches `rojo serve`.
+-- allowed, so the plugin offloads the upload to a local app.
 --
 --   POST http://localhost:34890/upload
 --     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
