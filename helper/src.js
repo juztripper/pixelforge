@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // PixelForge Uploader - local helper.
 //
 // A Creator-Store plugin can't upload an asset itself (no CreateAssetAsync, and
