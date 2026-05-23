@@ -1,15 +1,12 @@
 --!nocheck
--- Open Cloud uploader. Used by the Upload to Roblox button on Creator-Store
--- distributions of the plugin, where AssetService:CreateAssetAsync is blocked
--- ("CreateAssetAsync and CreateAssetVersionAsync can not be used from store
--- plugins yet").
+-- Open Cloud uploader. Used by the Upload to Roblox button when
+-- AssetService:CreateAssetAsync isn't available (store-distributed installs
+-- can't call it: "CreateAssetAsync and CreateAssetVersionAsync can not be
+-- used from store plugins yet").
 --
--- Plugins can NOT call apis.roblox.com directly via HttpService; Roblox
--- returns "HttpService is not allowed to access that Roblox resource" no
--- matter what permissions the user grants. The "Open Cloud via HttpService
--- Without Proxies" beta only applies to game-script (DataModel runtime)
--- traffic. So PixelForge forwards uploads through a Cloudflare Worker (the
--- script in proxy/worker.js at the repo root).
+-- Uploads are sent to the Open Cloud Assets API through a small HTTP proxy
+-- (a Cloudflare Worker; reference source in proxy/worker.js at the repo root)
+-- using the creator's own Open Cloud API key. The proxy URL is configurable.
 --
 -- Hybrid proxy setup:
 --   - DEFAULT_PROXY_URL points at the worker the plugin author hosts. This

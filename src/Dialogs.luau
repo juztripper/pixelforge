@@ -684,84 +684,30 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	end)
 end
 
--- The Cloudflare Worker script that PixelForge upload settings tells the user
--- to deploy. KEEP IN SYNC WITH `proxy/worker.js` at the repo root: the file
--- there is what's checked in for reference; this string is what the user
--- actually sees and copies inside Studio. They should be identical.
-local PROXY_WORKER_JS = [[// PixelForge upload proxy. Forwards apis.roblox.com traffic so the Studio
-// plugin can reach the Open Cloud Assets API (plugins can't call Roblox
-// domains directly via HttpService; the proxy is the only path).
-//
-// Deploy on Cloudflare Workers (free tier covers this comfortably):
-//
-//   1. Sign in / sign up at https://dash.cloudflare.com (free).
-//   2. Workers & Pages -> Create Application -> Create Worker.
-//   3. Give it a name (e.g. "pixelforge-proxy") and Deploy.
-//   4. Click "Edit code", replace the placeholder with the contents of THIS
-//      file, then Save and Deploy.
-//   5. Copy the worker URL shown at the top of the editor
-//      (e.g. https://pixelforge-proxy.<your-subdomain>.workers.dev) into
-//      PixelForge's Upload settings dialog ("Proxy URL" field).
-
-const TARGET_ORIGIN = "https://apis.roblox.com";
-
-const STRIP_HEADERS = new Set([
-	"host",
-	"cf-connecting-ip",
-	"cf-ipcountry",
-	"cf-ray",
-	"cf-visitor",
-	"cf-worker",
-	"cf-warp-tag-id",
-	"x-forwarded-for",
-	"x-forwarded-proto",
-	"x-real-ip",
-	"x-roblox-edge",
-	"x-roblox-region",
-	"report-to",
-]);
-
-export default {
-	async fetch(request) {
-		const inUrl = new URL(request.url);
-		const targetUrl = TARGET_ORIGIN + inUrl.pathname + inUrl.search;
-
-		const fwdHeaders = new Headers();
-		for (const [name, value] of request.headers) {
-			if (STRIP_HEADERS.has(name.toLowerCase())) continue;
-			fwdHeaders.set(name, value);
-		}
-
-		const init = {
-			method: request.method,
-			headers: fwdHeaders,
-			redirect: "follow",
-		};
-		if (request.method !== "GET" && request.method !== "HEAD") {
-			init.body = request.body;
-		}
-
-		return fetch(targetUrl, init);
-	},
-};
-]]
+-- Public URL where the optional self-host proxy script lives. We do NOT embed
+-- the worker source in the plugin itself: only the rare buyer who self-hosts
+-- needs it, and the script is published separately (e.g. a GitHub gist) so the
+-- shipped asset stays a small, ordinary Studio plugin. EDIT THIS to your live
+-- published-script URL before release; the proxy-script dialog just points the
+-- user here. The reference copy is `proxy/worker.js` at the repo root.
+local PROXY_SCRIPT_URL = "https://gist.github.com/juztripper/6bc8deb1bdd8b60cd875ae3db2e76c31"
 
 -- Sub-dialog shown from Upload settings: walks the user through deploying
--- the Cloudflare Worker and gives them a read-only TextBox they can select
--- and Ctrl+C the script from.
+-- their own proxy. The worker source is NOT embedded in the plugin; this
+-- dialog links out to the published script (PROXY_SCRIPT_URL), which the user
+-- opens and copies in a browser.
 function Dialogs.showProxyScript(plugin, ui)
 	local corner = ui.corner
-	local stroke = ui.stroke
 	local makeButton = ui.makeButton
 
-	local W, H = 620, 600
+	local W, H = 560, 340
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
 		W, H, W, H
 	)
 	local w = plugin:CreateDockWidgetPluginGui("PixelForgeProxyScript", info)
-	w.Title = "PixelForge - Proxy script (Cloudflare Worker)"
+	w.Title = "PixelForge - Self-host the upload proxy"
 	w.Name = "PixelForgeProxyScript"
 
 	local bg = Instance.new("Frame")
@@ -789,7 +735,7 @@ function Dialogs.showProxyScript(plugin, ui)
 	title.TextColor3 = Color3.fromRGB(240, 240, 240)
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.TextWrapped = true
-	title.Text = "Deploy a Cloudflare Worker to forward uploads"
+	title.Text = "Host your own upload proxy (optional)"
 	title.Size = UDim2.new(1, 0, 0, 0)
 	title.AutomaticSize = Enum.AutomaticSize.Y
 	title.LayoutOrder = 1
@@ -803,56 +749,50 @@ function Dialogs.showProxyScript(plugin, ui)
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Roblox blocks Studio plugins from calling apis.roblox.com directly. The fix is a small worker on Cloudflare's free tier that just forwards your traffic. Steps:\n\n1. Sign in / sign up at https://dash.cloudflare.com (free).\n2. Workers & Pages -> Create Application -> Create Worker.\n3. Name it (e.g. pixelforge-proxy) and Deploy.\n4. Click \"Edit code\", select all in the editor, paste the script below, then Save and Deploy.\n5. Copy the worker URL (top of the editor) and paste it into the \"Proxy URL\" field on the previous screen."
+	intro.Text = "Uploads are forwarded by a tiny Cloudflare Worker (free tier). Most buyers leave the proxy on \"PixelForge default\" and skip this. To run your own:\n\n1. Open the script link below and copy the worker source.\n2. Sign in at https://dash.cloudflare.com (free) -> Workers & Pages -> Create Worker.\n3. Edit code, paste the script, then Save and Deploy.\n4. Copy your worker URL and paste it into the \"Worker URL\" field on the previous screen."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
 	intro.Parent = bg
 
-	-- Read-only multi-line script box. Multi-line TextBox in plugin context
-	-- still supports Ctrl+A / Ctrl+C even with TextEditable = false, which
-	-- is what we want: user copies, doesn't modify.
-	local scriptScroll = Instance.new("ScrollingFrame")
-	scriptScroll.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-	scriptScroll.BorderSizePixel = 0
-	scriptScroll.Size = UDim2.new(1, 0, 1, -200)
-	scriptScroll.CanvasSize = UDim2.new()
-	scriptScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	scriptScroll.ScrollBarThickness = 6
-	scriptScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
-	scriptScroll.LayoutOrder = 3
-	corner(scriptScroll, 4)
-	stroke(scriptScroll, Color3.fromRGB(60, 62, 75), 1)
-	scriptScroll.Parent = bg
+	local linkLabel = Instance.new("TextLabel")
+	linkLabel.BackgroundTransparency = 1
+	linkLabel.Font = Enum.Font.Gotham
+	linkLabel.TextSize = 12
+	linkLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
+	linkLabel.TextXAlignment = Enum.TextXAlignment.Left
+	linkLabel.Text = "Worker script:"
+	linkLabel.Size = UDim2.new(1, 0, 0, 16)
+	linkLabel.LayoutOrder = 3
+	linkLabel.Parent = bg
 
-	local scriptPad = Instance.new("UIPadding")
-	scriptPad.PaddingTop = UDim.new(0, 10)
-	scriptPad.PaddingBottom = UDim.new(0, 10)
-	scriptPad.PaddingLeft = UDim.new(0, 12)
-	scriptPad.PaddingRight = UDim.new(0, 12)
-	scriptPad.Parent = scriptScroll
-
-	local scriptBox = Instance.new("TextBox")
-	scriptBox.BackgroundTransparency = 1
-	scriptBox.BorderSizePixel = 0
-	scriptBox.TextColor3 = Color3.fromRGB(220, 220, 230)
-	scriptBox.Font = Enum.Font.Code
-	scriptBox.TextSize = 11
-	scriptBox.TextXAlignment = Enum.TextXAlignment.Left
-	scriptBox.TextYAlignment = Enum.TextYAlignment.Top
-	scriptBox.TextWrapped = false
-	scriptBox.MultiLine = true
-	scriptBox.ClearTextOnFocus = false
-	scriptBox.TextEditable = false
-	scriptBox.Text = PROXY_WORKER_JS
-	scriptBox.Size = UDim2.new(1, 0, 0, 0)
-	scriptBox.AutomaticSize = Enum.AutomaticSize.Y
-	scriptBox.Parent = scriptScroll
+	-- Selectable, read-only URL the user copies and opens in a browser. The
+	-- script lives outside the plugin so the shipped asset carries no embedded
+	-- worker source.
+	local urlBox = Instance.new("TextBox")
+	urlBox.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+	urlBox.BorderSizePixel = 0
+	urlBox.TextColor3 = Color3.fromRGB(120, 170, 240)
+	urlBox.Font = Enum.Font.Code
+	urlBox.TextSize = 12
+	urlBox.TextXAlignment = Enum.TextXAlignment.Left
+	urlBox.Text = PROXY_SCRIPT_URL
+	urlBox.ClearTextOnFocus = false
+	urlBox.TextEditable = false
+	urlBox.ClipsDescendants = true
+	urlBox.Size = UDim2.new(1, 0, 0, 28)
+	urlBox.LayoutOrder = 4
+	local urlPad = Instance.new("UIPadding")
+	urlPad.PaddingLeft = UDim.new(0, 8)
+	urlPad.PaddingRight = UDim.new(0, 8)
+	urlPad.Parent = urlBox
+	corner(urlBox, 4)
+	urlBox.Parent = bg
 
 	local actionRow = Instance.new("Frame")
 	actionRow.BackgroundTransparency = 1
 	actionRow.Size = UDim2.new(1, 0, 0, 36)
-	actionRow.LayoutOrder = 4
+	actionRow.LayoutOrder = 5
 	actionRow.Parent = bg
 
 	local actionList = Instance.new("UIListLayout")
@@ -862,20 +802,19 @@ function Dialogs.showProxyScript(plugin, ui)
 	actionList.SortOrder = Enum.SortOrder.LayoutOrder
 	actionList.Parent = actionRow
 
-	local copyBtn = makeButton("Select all", actionRow)
+	local copyBtn = makeButton("Copy link", actionRow)
 	copyBtn.LayoutOrder = 1
 	copyBtn.Size = UDim2.new(0, 130, 0, 32)
 	copyBtn.TextSize = 12
 	copyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 	copyBtn.MouseButton1Click:Connect(function()
-		-- setclipboard is unreliable in plugin context; the reliable path is
-		-- to focus the box with the full text selected so the user can hit
-		-- Ctrl+C themselves. Same pattern as the Library copy buttons.
-		scriptBox:CaptureFocus()
-		scriptBox.CursorPosition = #scriptBox.Text + 1
-		scriptBox.SelectionStart = 1
+		-- setclipboard is unreliable in plugin context; fall back to focusing
+		-- the box with the URL selected so the user can Ctrl+C it.
+		urlBox:CaptureFocus()
+		urlBox.CursorPosition = #urlBox.Text + 1
+		urlBox.SelectionStart = 1
 		if setclipboard then
-			pcall(setclipboard, PROXY_WORKER_JS)
+			pcall(setclipboard, PROXY_SCRIPT_URL)
 		end
 	end)
 
@@ -1182,7 +1121,7 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	-- ===== Card 3: Proxy mode (advanced) =====
 	local proxyCard = makeCardInline("UPLOAD PROXY  (advanced)", 3)
 
-	makeWrappedText(proxyCard, "Roblox blocks plugins from calling apis.roblox.com directly, so PixelForge routes uploads through a small Cloudflare Worker. Most buyers can leave this on \"PixelForge default\" and ignore it.", LABEL_BRIGHT, 1)
+	makeWrappedText(proxyCard, "Uploads are forwarded through a small Cloudflare Worker (free tier). Most buyers can leave this on \"PixelForge default\" and ignore it.", LABEL_BRIGHT, 1)
 
 	local initialProxyIsCustom = (opts.initial.proxyUrl ~= "")
 	local proxyCycle = makeCycle(proxyCard, {

@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.1.1"
+Changelog.VERSION = "1.1.2"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,13 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.1.2",
+		date = "2026-05-23",
+		changes = {
+			"Upload integration cleanup. The optional self-host proxy script now lives at a link (opened from Upload settings) instead of being bundled inside the plugin. Nothing changes for default-proxy users; how you capture, edit, and upload is identical.",
+		},
+	},
 	{
 		version = "1.1.1",
 		date = "2026-05-23",
@@ -28,10 +35,10 @@ Changelog.ENTRIES = {
 		version = "1.1.0",
 		date = "2026-05-23",
 		changes = {
-			"Upload to Roblox now works on Creator-Store installs. PixelForge encodes your icon as PNG and sends it to the Open Cloud Assets API through a Cloudflare Worker proxy (Roblox blocks plugins from hitting apis.roblox.com directly, so a proxy is mandatory).",
+			"Upload to Roblox now works on Creator-Store installs. PixelForge encodes your icon as PNG and sends it to the Open Cloud Assets API through a small Cloudflare Worker proxy.",
 			"Default upload uses the PixelForge-hosted proxy: you only need to paste an asset:write API key and confirm your user or group id. The new Upload settings dialog walks you through getting the key and shows a live readiness banner.",
 			"Library now shows the underlying Image asset id (what you actually paste into ImageLabel.Image) instead of the Decal wrapper id. The Decal id is still accessible via Copy Decal ID in the row's ⋯ menu for the rare case you need the wrapper. Thumbnails render via rbxthumb:// so they work consistently across both old and new uploads.",
-			"Security-conscious users can switch the proxy to a self-hosted Cloudflare Worker from the same dialog. A Show proxy script button reveals the worker.js source for copy-paste into Cloudflare.",
+			"Security-conscious users can switch the proxy to a self-hosted Cloudflare Worker from the same dialog, with a link to the worker script.",
 			"Welcome dialog points new installs at the one-step setup instead of the old Studio Beta toggle.",
 			"Local-installed plugins with the CreateAssetAsync Studio Beta enabled still work without any Open Cloud configuration as a dev-only fallback.",
 		},
