@@ -15,6 +15,7 @@
 
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local AssetService = game:GetService("AssetService")
 
 local LibraryUI = {}
 
@@ -36,6 +37,45 @@ end
 local function shortDate(t: number): string
 	if t <= 0 then return "" end
 	return os.date("%Y-%m-%d", t) :: string
+end
+
+-- `rbxthumb://type=Asset&id=<id>&w=N&h=N` is the universal Roblox thumbnail
+-- content URL. It works for any asset type (Decal, Image, Model, etc.) and
+-- bypasses the historical quirk where ImageButton.Image with a raw
+-- "rbxassetid://<decalId>" sometimes fails to resolve the underlying image
+-- in Studio. The width/height must be one of Roblox's supported thumb
+-- sizes (150, 420, 720 for Asset); 150 is the smallest and gets scaled
+-- down to THUMB_SIZE by ScaleType.Fit.
+local function thumbUrl(assetId: string): string
+	return "rbxthumb://type=Asset&id=" .. assetId .. "&w=150&h=150"
+end
+
+-- Captured icons usually have a transparent background (the whole point of
+-- the chroma-key pipeline). When the thumbnail is rendered straight onto the
+-- dark Library row, transparent areas blend in and the icon looks like a
+-- black box. Putting a checker pattern behind every thumbnail (matching the
+-- Capture preview's checker) keeps the transparency legible. Built once
+-- lazily and shared across all rows; AssetService:CreateEditableImage is
+-- cheap but no point doing it per-card.
+local sharedCheckerContent: Content? = nil
+local function getCheckerContent(): Content
+	if sharedCheckerContent then return sharedCheckerContent end
+	local img = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
+	local buf = buffer.create(16 * 16 * 4)
+	for y = 0, 15 do
+		for x = 0, 15 do
+			local on = (math.floor(x / 8) + math.floor(y / 8)) % 2 == 0
+			local c = if on then 180 else 130
+			local i = (y * 16 + x) * 4
+			buffer.writeu8(buf, i + 0, c)
+			buffer.writeu8(buf, i + 1, c)
+			buffer.writeu8(buf, i + 2, c)
+			buffer.writeu8(buf, i + 3, 255)
+		end
+	end
+	img:WritePixelsBuffer(Vector2.zero, Vector2.new(16, 16), buf)
+	sharedCheckerContent = Content.fromObject(img)
+	return sharedCheckerContent
 end
 
 -- Read-only name (TextLabel) that swaps to an editable TextBox on double-click
@@ -644,17 +684,27 @@ function LibraryUI.create(deps: {
 				ghost.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 				ghost.BackgroundTransparency = 0.15
 				ghost.BorderSizePixel = 0
+				ghost.ClipsDescendants = true
 				ghost.AnchorPoint = Vector2.new(0.5, 0.5)
 				ghost.Size = UDim2.fromOffset(THUMB_SIZE, THUMB_SIZE)
 				ghost.ZIndex = 200
 				corner(ghost, 4)
 				stroke(ghost, Color3.fromRGB(120, 180, 220), 2)
+				local ghostChecker = Instance.new("ImageLabel")
+				ghostChecker.BackgroundTransparency = 1
+				ghostChecker.BorderSizePixel = 0
+				ghostChecker.ScaleType = Enum.ScaleType.Tile
+				ghostChecker.TileSize = UDim2.fromOffset(16, 16)
+				ghostChecker.ImageContent = getCheckerContent()
+				ghostChecker.Size = UDim2.new(1, 0, 1, 0)
+				ghostChecker.ZIndex = 200
+				ghostChecker.Parent = ghost
 				local ghostImg = Instance.new("ImageLabel")
 				ghostImg.BackgroundTransparency = 1
 				ghostImg.ScaleType = Enum.ScaleType.Fit
 				ghostImg.Size = UDim2.new(1, -4, 1, -4)
 				ghostImg.Position = UDim2.new(0, 2, 0, 2)
-				ghostImg.Image = "rbxassetid://" .. item.assetId
+				ghostImg.Image = thumbUrl(item.assetId)
 				ghostImg.ZIndex = 201
 				ghostImg.Parent = ghost
 				ghost.Parent = root
@@ -865,17 +915,29 @@ function LibraryUI.create(deps: {
 		pad.PaddingRight = UDim.new(0, 8)
 		pad.Parent = card
 
-		-- Thumbnail — also the drag handle. ImageButton instead of ImageLabel
-		-- so it can receive MouseButton1 input directly; AutoButtonColor off
-		-- so we don't get the default tint on press.
+		-- Thumbnail wrap. Hosts (a) a tiled checker background so transparent
+		-- icons stay legible and (b) the actual icon ImageButton on top.
+		-- ImageButton instead of ImageLabel so it can receive MouseButton1
+		-- input directly; AutoButtonColor off so we don't get the default
+		-- tint on press.
 		local thumbWrap = Instance.new("Frame")
 		thumbWrap.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 		thumbWrap.BorderSizePixel = 0
+		thumbWrap.ClipsDescendants = true
 		thumbWrap.Size = UDim2.fromOffset(THUMB_SIZE, THUMB_SIZE)
 		thumbWrap.Position = UDim2.new(0, 0, 0, 1)
 		corner(thumbWrap, 4)
 		stroke(thumbWrap, Color3.fromRGB(55, 57, 68), 1)
 		thumbWrap.Parent = card
+
+		local checkerBg = Instance.new("ImageLabel")
+		checkerBg.BackgroundTransparency = 1
+		checkerBg.BorderSizePixel = 0
+		checkerBg.ScaleType = Enum.ScaleType.Tile
+		checkerBg.TileSize = UDim2.fromOffset(16, 16)
+		checkerBg.ImageContent = getCheckerContent()
+		checkerBg.Size = UDim2.new(1, 0, 1, 0)
+		checkerBg.Parent = thumbWrap
 
 		local thumb = Instance.new("ImageButton")
 		thumb.AutoButtonColor = false
@@ -884,9 +946,10 @@ function LibraryUI.create(deps: {
 		thumb.ScaleType = Enum.ScaleType.Fit
 		thumb.Size = UDim2.new(1, -4, 1, -4)
 		thumb.Position = UDim2.new(0, 2, 0, 2)
-		-- ImageButton.Image accepts rbxassetid:// ContentIds. For images, Roblox
-		-- will fetch the asset and display it once moderation is done.
-		thumb.Image = "rbxassetid://" .. item.assetId
+		-- Use the rbxthumb:// content URL (see thumbUrl): renders any asset id
+		-- (Decal, Image, etc.) consistently, sidestepping the "Decal id won't
+		-- resolve in ImageButton.Image" quirk that bit pre-rbxthumb code paths.
+		thumb.Image = thumbUrl(item.assetId)
 		thumb.Parent = thumbWrap
 		-- MouseButton1Down (rather than InputBegan) is the explicit press
 		-- event on a GuiButton; mirrors the slider's startDrag pattern.
@@ -1024,14 +1087,42 @@ function LibraryUI.create(deps: {
 		kebab.MouseEnter:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(72, 75, 88) end)
 		kebab.MouseLeave:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(55, 57, 68) end)
 		kebab.MouseButton1Click:Connect(function()
-			openMenu(kebab, {
+			local entries = {
 				{ label = "Rename", onClick = function() nameHandle.enterEditMode() end },
-				{
-					label = "Remove",
-					danger = true,
-					onClick = function() library.deleteItem(item.id) end,
-				},
+			}
+			-- "Copy Decal ID" only when the upload path produced a Decal wrapper
+			-- distinct from the Image id (i.e. Open Cloud uploads). Old
+			-- CreateAssetAsync uploads have no Decal id and never see this row.
+			if item.decalId then
+				table.insert(entries, {
+					label = "Copy Decal ID",
+					onClick = function()
+						-- Same dual-path as the Image ID copy button: best-effort
+						-- setclipboard, then swap the visible idBox to the Decal
+						-- id with selection so Ctrl+C also works. Restore after
+						-- a beat so the row keeps showing the Image id (the
+						-- more commonly-used one) by default.
+						tryClipboard(item.decalId)
+						idBox.Text = item.decalId
+						idBox:CaptureFocus()
+						task.defer(function()
+							idBox.CursorPosition = #idBox.Text + 1
+							idBox.SelectionStart = 1
+						end)
+						task.delay(5, function()
+							if idBox and idBox.Parent then
+								idBox.Text = item.assetId
+							end
+						end)
+					end,
+				})
+			end
+			table.insert(entries, {
+				label = "Remove",
+				danger = true,
+				onClick = function() library.deleteItem(item.id) end,
 			})
+			openMenu(kebab, entries)
 		end)
 	end
 

@@ -10,7 +10,9 @@ If you previously installed `IconForge.rbxmx` (the old name), delete it first �
 
 ## Architecture
 
-Runs entirely in Studio edit mode. No companion app, no HttpService, no Open Cloud — Studio APIs only.
+Runs in Studio edit mode. Capture/edit are Studio-only; **upload talks to the Open Cloud Assets API via a Cloudflare Worker proxy** because store-installed plugins can't call `CreateAssetAsync` AND can't reach `apis.roblox.com` directly over `HttpService` (Roblox blocks both, see Roblox API gotchas). The proxy script lives in `proxy/worker.js` at the repo root; the same script is embedded as a string in `Dialogs.luau` so the in-Studio Upload settings dialog can show it to the user for copy-paste.
+
+PixelForge ships with a **default proxy URL** baked into `OpenCloud.luau` (`DEFAULT_PROXY_URL`). That URL points at the worker the plugin author runs on their own Cloudflare account; buyers route through it transparently and only have to paste an API key. The Upload settings dialog also exposes a "Custom" proxy mode where security-conscious buyers paste their own worker URL, which then shadows the default. `DEFAULT_PROXY_URL` must be edited to the live worker URL before each release; if it isn't, default-mode uploads fail with a DNS error.
 
 Rojo maps `src/` as the plugin root (`default.project.json` → `"$path": "src"`). The folder becomes a Script "PixelForge" via `init.server.luau`; sibling `.luau` files are ModuleScript children. **State, plugin lifecycle, and orchestration stay in `init.server.luau`; all other modules are pure leaves wired in via factory functions** so the entry point has no hidden coupling. The split exists because the main chunk was bumping against Luau's 200-local register limit.
 
@@ -19,12 +21,14 @@ Rojo maps `src/` as the plugin root (`default.project.json` → `"$path": "src"`
 - **`CaptureMath.luau`** — pure pixel ops: `resizeAndCrop`, `sampleBackdropColor`, `extractAlpha`, `computeCrop`, `applyHSV`, `applyOutline`.
 - **`Capture.luau`** — full capture pipeline. `Capture.create(deps)` → `{ run }`.
 - **`Overlay.luau`** — CoreGui crop-rectangle overlay. `Overlay.create({ state, stroke })` → `{ gui, setActive, refresh, destroy }`.
-- **`Dialogs.luau`** — `showWelcome`, `showCaptureWarning`, `showChangelog`, `showAbout`. Each builds its own floating DockWidgetPluginGui. About is triggered by the ⓘ button next to the version label.
+- **`Dialogs.luau`** — `showWelcome`, `showCaptureWarning`, `showChangelog`, `showAbout`, `showUploadSettings`, `showProxyScript`. Each builds its own floating DockWidgetPluginGui. About is triggered by the ⓘ button next to the version label; Upload settings by the link under the Upload button (and the About panel); Proxy script by a button inside Upload settings. The proxy script's text mirrors `proxy/worker.js` and must stay in sync with it.
 - **`StudioSnapshot.luau`** — snapshot/restore for Camera + StarterGui state. `StudioSnapshot.create()` → `{ take, restore }`. Idempotent.
 - **`Colors.luau`** — hex helpers + 8-color preset palette for swatches.
 - **`Presets.luau`** — encode/decode for user-saved presets. Color3 serialized as `{R, G, B}` triples (plugin settings JSON-round-trip).
-- **`Library.luau`** — uploaded-icon store. `Library.create(plugin, settingKey)` → CRUD + `subscribe`. All mutations auto-save and notify.
+- **`Library.luau`** — uploaded-icon store. `Library.create(plugin, settingKey)` → CRUD + `subscribe`. Items: `{ id, assetId, name, folderId?, createdAt, decalId? }`. `assetId` is the user-facing Image id; `decalId` is set only for Open Cloud uploads where the Decal wrapper id differs from the Image id. All mutations auto-save and notify.
 - **`LibraryUI.luau`** — Library dock widget. `LibraryUI.create({ widget, plugin, ui, library })`. Re-renders on store changes.
+- **`OpenCloud.luau`**: Open Cloud uploader. `OpenCloud.create(plugin, settingKey)` → `{ getConfig, setConfig, isConfigured, isUsingCustomProxy, getEffectiveProxyUrl, upload }`. Builds multipart/form-data, POSTs to `<proxy>/assets/v1/assets`, polls `<proxy>/assets/v1/operations/<id>` until done. `<proxy>` is `getEffectiveProxyUrl()`: the user's custom worker if they configured one, otherwise `DEFAULT_PROXY_URL` baked into the module. `isConfigured()` only checks apiKey + creatorId (the proxy always has a fallback). `upload()` returns `(true, imageId, decalId)` on success: Open Cloud creates a Decal wrapper, and we resolve the underlying Image id via `InsertService:LoadAsset(decalId)` so the user gets the id they actually paste into `ImageLabel.Image`.
+- **`png.luau`**: vendored `sircfenner/png-luau` v0.2.1 (MIT). Only `PNG.encode(rgbaBuffer, {width, height})` is used; converts the full-res EditableImage buffer into PNG bytes for Open Cloud upload.
 - **`Changelog.luau`** — source of truth for `VERSION` + `ENTRIES` (newest-first) + `entriesSince(lastSeen)`. **To ship a new version: bump `VERSION` AND add a matching top entry to `ENTRIES`.** The status-bar version label and post-update dialog pick it up automatically.
 
 ### Capture pipeline (Transparent mode)
@@ -42,7 +46,7 @@ Two passes against differently-colored backdrops, solve for alpha via least-squa
 9. Center-crop + bilinear resize to target size/aspect.
 10. Restore everything.
 11. Display preview via `ImageLabel.ImageContent = Content.fromObject(editableImage)` atop a checker pattern.
-12. Upload via `AssetService:CreateAssetAsync(wrapper, Enum.AssetType.Image, { Name, Description })`.
+12. Upload via the path described in "Upload pipeline" below: Open Cloud by default, falling back to `CreateAssetAsync` for local-dev installs.
 
 **Solid mode** is one capture, one crop, force alpha=255.
 
@@ -71,18 +75,57 @@ Edit params (`hueShift`, `saturation`, `brightness`, `contrast`, `outlineThickne
 
 The Adjust section is collapsible (`▸/▾`) and defaults collapsed when a fresh capture lands so Upload stays close to the Preview card.
 
+## Upload pipeline
+
+Two paths, decided at click-time by `openCloud.isConfigured()` (apiKey + creatorId + proxyUrl all set):
+
+### Path 1: Open Cloud through a Cloudflare Worker (required for store installs)
+
+1. `editor.buildFullResBuffer()` → full-res RGBA buffer + dims.
+2. `PNG.encode(buffer, {width, height})` (vendored `png-luau`) → PNG buffer. ~1 s on 1024². Status flips to "Encoding PNG…" first so the user knows why the dock is single-threaded.
+3. `buffer.tostring(pngBuf)` to get a binary string (Lua strings handle arbitrary bytes including nulls).
+4. `OpenCloud.upload(pngBytes, { name, description })` builds `multipart/form-data` by hand with two parts: `request` (JSON: `assetType="Decal"`, `displayName`, `description`, `creationContext.creator.{userId|groupId}`) and `fileContent` (PNG bytes with `Content-Type: image/png`). Boundary is `----PixelForgeBoundary<hex>` so it can't collide with PNG bytes.
+5. `HttpService:RequestAsync` POST to `<proxy>/assets/v1/assets` with `x-api-key` header. `<proxy>` is the user's custom worker URL if they configured one in Upload settings, otherwise the hardcoded `DEFAULT_PROXY_URL`. Either way the worker (`proxy/worker.js`) forwards to `https://apis.roblox.com` and strips Cloudflare/Roblox proxy-detection headers. First call triggers Studio's per-domain HTTP permission prompt for the worker's host; user approves once.
+6. Response is an Operation: `{ path = "operations/<id>", done }`. Usually `done = false` initially.
+7. Poll `GET <proxy>/assets/v1/operations/<id>` every 1 s (cap 60 s). On `done = true`, success path returns `response.assetId`; failure path has `error.message`.
+8. `library.addItem(assetId, name)` records the upload (same as before).
+
+### Path 2: `CreateAssetAsync` (fallback for local-installed plugins with the Studio Beta enabled)
+
+Original wrapper-juggling code path (EditableImage / ImageLabel / ImageButton / Texture in sequence). Only runs when `openCloud.isConfigured()` is false. If the call fails with the store-plugin block (`"can not be used from store plugins yet"`), the status bar nudges the user toward Upload settings instead of just echoing the Roblox error.
+
+### Upload settings dialog
+
+`Dialogs.showUploadSettings` is the single source of truth for upload configuration. It collects `{ apiKey, creatorType ("user"|"group"), creatorId, proxyUrl }` and writes them via `openCloud.setConfig`. Layout: live readiness banner at the top (green when all required fields are set, amber with the next concrete step otherwise), scrollable body with three cards (API key / Creator / Proxy mode), fixed Save & close + Cancel at the bottom.
+
+The proxy card is a hybrid: a "PixelForge default / Custom" cycle. Default mode hides the URL field and the upload uses `DEFAULT_PROXY_URL` from `OpenCloud.luau`. Custom mode reveals the URL field plus a "Show proxy script" button that opens `Dialogs.showProxyScript` (sub-dialog with the worker.js source as read-only text the user can Ctrl+C). Saving with `proxyUrl = ""` persists the default-mode choice; non-empty persists the user's custom URL.
+
+The "Use my Studio account" button auto-fills `creatorId` from `StudioService:GetUserId()` (not `Players.LocalPlayer.UserId`, which is nil in solo Studio). It's hidden in Group mode since Group ids don't map to the Studio user. The Upload settings dialog is triggered from the link under the Upload button, the About panel, and the first-run welcome dialog.
+
+### Cloudflare Worker (`proxy/worker.js`)
+
+Single-file Worker that:
+- Reads incoming request, builds `https://apis.roblox.com<path><query>`.
+- Strips Cloudflare-added headers (`cf-connecting-ip`, `cf-ray`, etc.) and any `x-roblox-edge` / `x-roblox-region` so Roblox's proxy-detection doesn't 403 us (per the devforum "HttpService blocking my proxy" thread).
+- Forwards method, body, and remaining headers.
+
+No shared secret on the worker: the worker only does what apis.roblox.com would do, and Roblox requires a valid `x-api-key` to do anything destructive. Worst case for an abused worker is wasted free-tier requests.
+
 ## Roblox API gotchas
 
 Hard-won, irreplaceable knowledge:
 
-- **`CreateAssetAsync` is gated behind a Studio Beta** (as of 2026-05). User must enable *File → Beta Features → "Allow CreateAssetAsync to be used in Studio"* and restart. Without it: `"CreateAssetAsync and CreateAssetVersionAsync are not available yet"`.
+- **`CreateAssetAsync` is blocked for Creator-Store plugins.** Error: `"CreateAssetAsync and CreateAssetVersionAsync can not be used from store plugins yet"`. Locally installed plugins still need the *File → Beta Features → "Allow CreateAssetAsync to be used in Studio"* beta enabled. Because the store block has no announced ETA from Roblox, PixelForge defaults to Open Cloud and keeps `CreateAssetAsync` only as a dev-local fallback.
 - **Signature**: `CreateAssetAsync(asset, Enum.AssetType, { Name=..., Description=... })`. The third arg is a Dictionary, NOT positional strings.
 - **The `asset` arg must be a wrapping Instance**: `ImageLabel` / `ImageButton` / `Texture` / direct `EditableImage` work. **Decal is rejected** (`"Class 'Decal' cannot be used to create image asset"`). Upload code tries multiple wrappers in sequence.
+- **`AssetService:PromptCreateAssetAsync`** is disabled (Roblox flipped it off in Jan 2024 for moderation/termination reasons, still off in mid-2026). Not a viable path.
+- **Open Cloud Assets API** accepts `assetType = "Decal"` for PNG icons (not `Image`). Required scope on the API key: `asset:write`, bound to the user or group set as creator. POST → 200 returns an Operation; poll `/v1/operations/<id>` for the asset id.
+- **`HttpService` blocks Roblox domains from plugins.** Calls to `apis.roblox.com` (and other `*.roblox.com`) return `"HttpService is not allowed to access that Roblox resource"` regardless of plugin HTTP permissions. The "Open Cloud via HttpService Without Proxies" beta announced in 2024 applies ONLY to game-script (DataModel) traffic, not plugins. `OpenCloudService:InvokeAsync` exists and works from plugin context, but it's deprecated and undocumented. **The only practical path is a user-hosted proxy** (PixelForge ships `proxy/worker.js`, a ~50-line Cloudflare Worker). Non-Roblox domains work fine from plugins after the per-domain permission prompt.
 - **`CaptureService:CaptureScreenshot` works in plugin context.** Returns `rbxtempfile://`; load via `AssetService:CreateEditableImageAsync(Content.fromUri(contentId))`.
 - **`ImageLabel.Image` vs `.ImageContent`**: legacy `ContentId` (string) vs new `Content` type. Assigning `Content.fromObject(editableImage)` to `.Image` errors. Use `.ImageContent`.
 - **`setclipboard` is unreliable in plugin context** — sometimes nil. Best-effort + fall back to focusing a TextBox with all text selected (Ctrl+C still works). Copy buttons flash "Selected — Ctrl+C" on fallback, "Copied ✓" on success.
 - **`plugin:GetSetting`/`SetSetting` don't support Color3** (JSON internally). Store as `{R,G,B}` floats 0–1.
-- **`Players.LocalPlayer` is NON-NIL in plugin edit mode** — represents the Studio user.
+- **`Players.LocalPlayer` is nil in solo Studio**; it only exists in Team Create sessions. To get the logged-in Studio user from any plugin context, use `StudioService:GetUserId()` (returns a numeric user id). The Upload settings "Use my Studio account" button relies on this.
 - **`UserInputService.InputChanged` does NOT fire over plugin GUIs** in a DockWidgetPluginGui (only over the 3D viewport). For mouse drags inside the dock, poll via `RunService.Heartbeat` + `widget:GetRelativeMousePosition()`. `InputEnded` does fire; we listen in multiple places (UIS + hit area + thumb) to cover edge cases. The slider AND the Library drag-and-drop both depend on this trick.
 
 ## UI structure
@@ -91,7 +134,7 @@ DockWidgetPluginGui with tab bar on top, two scrollable tab pages, persistent st
 
 **Setup tab**: Presets (Apply/×, Save current state) | Selection (current Model name) | Icon size (preset buttons 64/128/256/512/1024, W×H, aspect cycle) | Camera (Target cycle Model/PrimaryPart/Custom, FOV, Yaw/Pitch/Distance orbit, Pan X/Y, ± nudge buttons with FOV-aware step, Center camera button that preserves angle via `atan2`).
 
-**Capture tab**: Background (Transparent/Solid toggle, Key A/Key B/Solid color rows with hex+swatch cycling 8 presets) | Capture button | Preview (atop checker) | Adjust (collapsible, hidden until first capture: Hue ±180°, Sat/Bri/Contrast each -1..1, Outline width 0..16, opacity 0..1, color, Reset) | Upload to Roblox | Last upload (ID box + Select buttons w/ clipboard fallback).
+**Capture tab**: Background (Transparent/Solid toggle, Key A/Key B/Solid color rows with hex+swatch cycling 8 presets) | Capture button | Preview (atop checker) | Adjust (collapsible, hidden until first capture: Hue ±180°, Sat/Bri/Contrast each -1..1, Outline width 0..16, opacity 0..1, color, Reset) | Upload to Roblox | Upload settings (link, opens `showUploadSettings` dialog) | Last upload (ID box + Select buttons w/ clipboard fallback).
 
 **Status bar**: `TextLabel` + small grey `v{Changelog.VERSION}` on the right (~62px). Status text is sized `(1, -VERSION_LABEL_W, 1, 0)` so it never overlaps. `setStatus(text, isError?)` updates.
 
@@ -101,7 +144,7 @@ DockWidgetPluginGui with tab bar on top, two scrollable tab pages, persistent st
 
 Independent dock — strictly browse/organize uploaded icons; capture/upload stays on the main dock. Header (title, breadcrumb, ← Back, + New folder) + scrolling list. Root shows folders first (newest), then root items.
 
-**Item cards**: 64×64 `ImageButton` thumbnail (drag handle), name (renames on **double-click**), selectable read-only id `TextBox`, upload date, Copy ID button, ⋯ kebab menu (Rename/Remove). Fresh upload thumbnails may show blank until moderation completes — Roblox-side delay.
+**Item cards**: 64×64 `ImageButton` thumbnail (drag handle, rendered via `rbxthumb://type=Asset&id=<assetId>&w=150&h=150` so any asset type displays consistently) atop a tiled checker pattern (same look as the Capture preview, so transparent icons don't disappear into the dark row), name (renames on **double-click**), selectable read-only id `TextBox` showing the Image id, upload date, Copy ID button, ⋯ kebab menu (Rename / Copy Decal ID for Open Cloud uploads / Remove). Fresh upload thumbnails may show blank until moderation completes — Roblox-side delay.
 
 **Folder rows**: clickable `TextButton`. **Single-click anywhere — including the name** — opens. Rename + Delete folder live on the ⋯ kebab (since single-click would steal the first click of a double-click). Empty folders skip the confirm dialog; non-empty deletes re-home items to root after confirm. A per-row `refreshBg` resolves hovered + drag-hover into one colour; drag-hover wins. `setDragHover(true)` also hides the item count + ⋯ kebab (clashed with the blue highlight). Rows stored in `folderRowsByFolderId` as `{ row, refresh, setDragHover }`.
 
@@ -122,6 +165,8 @@ Library widget UI builds **lazily on first widget enable** (`InitialEnabledShoul
 **User-saved presets** (`PixelForge_presets`): array of `{ name, values }`. Includes camera/background AND Adjust params (`hueShift`, `saturation`, `brightness`, `contrast`, `outlineThickness`, `outlineColor`, `outlineOpacity`). Written immediately on save/delete (not batched — user-authored). `Presets.sanitize` fills new fields with defaults so older saved files still load.
 
 **Library** (`PixelForge_library`): `{ items, folders, nextId }`. Items: `{ id, assetId, name, folderId?, createdAt }`. Saved on every mutation, survives session reset.
+
+**Open Cloud config** (`PixelForge_openCloud`): `{ apiKey, creatorType, creatorId, proxyUrl }`. User-authored via Upload settings dialog; survives session reset. Stored as a normal Studio setting (plain text on disk); the key is scoped to `asset:write` for a single user or group, so blast radius if leaked is limited to that creator. `proxyUrl` is normalised on save (trailing slash stripped).
 
 `state.centerCustomPart` (BasePart picked in Custom target mode) is NOT persisted (Instance refs don't survive). Reopen in Custom mode with no part picked → `getFramingTarget` falls back to Model framing. Same caveat for applying a Custom-mode preset to a different model.
 
@@ -154,10 +199,17 @@ Plugin treats Studio state as borrowed. Widget enable captures `Camera.CFrame`, 
 
 ## Known issues / future work
 
-- **Caveats**: terrain mesh ground has no Transparency property — visible during capture; workaround is shoot above/away from terrain. `CreateAssetAsync` requires the Studio Beta enabled.
-- **Cosmetic**: button icons (Center camera, Capture, Copy ID); proper popup HSV color picker to replace swatch-cycle; About panel with version/author/store link.
-- **Possible later**: batch capture (queue of Models); custom background image; Open Cloud upload fallback (needs API key + HttpService); marketplace metadata.
+- **Caveats**: terrain mesh ground has no Transparency property (visible during capture; workaround is shoot above/away from terrain). Open Cloud upload requires the user to create an API key once (`asset:write` scope) and approve the `apis.roblox.com` HTTP permission prompt on the first upload.
+- **Cosmetic**: button icons (Center camera, Capture, Copy ID); proper popup HSV color picker to replace swatch-cycle; better progress indication during the 1-2 s PNG encode on 1024² captures.
+- **Possible later**: batch capture (queue of Models); custom background image; opt-in to `Image` asset type instead of `Decal` once Roblox documents it for Open Cloud; marketplace metadata.
 
 ## Testing
 
-No automated tests. Manual flow: build → restart Studio → select a Model → open PixelForge → Center camera → drag sliders → Capture → drag Adjust sliders + outline → Upload (if Beta enabled) → close widget (Camera + `ShowDevelopmentGui` should restore) → Preset save/apply on a different Model roundtrips framing+adjustments → Library: + New folder, single-click row opens, ⋯ kebab Rename/Delete, drag thumbnail onto folder moves item, ← Back drop returns to root, double-click item name renames inline; close/reopen Studio → Library preserved. Transparency math is verified visually via the checker pattern showing through.
+No automated tests. Manual flow: build → restart Studio → select a Model → open PixelForge → Center camera → drag sliders → Capture → drag Adjust sliders + outline → Upload (Open Cloud key + worker URL configured under Upload settings; first call prompts the HTTP permission dialog for your worker's domain) → close widget (Camera + `ShowDevelopmentGui` should restore) → Preset save/apply on a different Model roundtrips framing+adjustments → Library: + New folder, single-click row opens, ⋯ kebab Rename/Delete, drag thumbnail onto folder moves item, ← Back drop returns to root, double-click item name renames inline; close/reopen Studio → Library preserved. Transparency math is verified visually via the checker pattern showing through. Local-dev shortcut: leave Upload settings empty and rely on `CreateAssetAsync` (still needs the Studio Beta enabled).
+
+### Setting up the proxy (one-time, for end-to-end upload testing)
+
+1. Sign in at https://dash.cloudflare.com (free).
+2. Workers & Pages → Create Application → Create Worker. Name it something like `pixelforge-proxy` and Deploy.
+3. Edit code → replace the placeholder with the contents of `proxy/worker.js` → Save and Deploy.
+4. Copy the worker URL (e.g. `https://pixelforge-proxy.<sub>.workers.dev`) into the Upload settings "Proxy URL" field in PixelForge.
