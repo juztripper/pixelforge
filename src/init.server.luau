@@ -47,8 +47,10 @@ local OpenCloud = require(script:WaitForChild("OpenCloud"))
 -- chunk locals under Luau's 200-register limit.
 local library = (require(script:WaitForChild("Library"))).create(plugin, "PixelForge_library")
 
--- Open Cloud uploader. Configured once via Dialogs.showUploadSettings; primary
+-- Upload module. Configured once via Dialogs.showUploadSettings; primary
 -- upload path on Creator-Store installs (where CreateAssetAsync is blocked).
+-- It sends the PNG to the local PixelForge Uploader app over localhost, which
+-- performs the actual Open Cloud upload.
 local openCloud = OpenCloud.create(plugin, "PixelForge_openCloud")
 
 -- Forward declaration: defined right after setStatus is in scope (so the
@@ -1400,9 +1402,9 @@ openConfigureUpload = function()
 			onSave = function(cfg)
 				openCloud.setConfig(cfg)
 				if openCloud.isConfigured() then
-					setStatus("Open Cloud upload configured. You can upload icons now.")
+					setStatus("Upload configured. Start the PixelForge Uploader app, then upload.")
 				else
-					setStatus("Open Cloud settings cleared.")
+					setStatus("Upload settings cleared.")
 				end
 			end,
 			getStudioUserId = function()
@@ -1413,6 +1415,9 @@ openConfigureUpload = function()
 				local ok, uid = pcall(function() return StudioService:GetUserId() end)
 				if ok and type(uid) == "number" and uid > 0 then return uid end
 				return nil
+			end,
+			pingHelper = function()
+				return openCloud.pingHelper()
 			end,
 		})
 	end)
@@ -1915,10 +1920,10 @@ end)
 --
 -- Two paths:
 --
---   1. Open Cloud (preferred, required for Creator-Store installs):
---      encode the full-res RGBA buffer to PNG (png-luau, pure Luau) and
---      POST it to the Open Cloud Assets API through the configured proxy.
---      Selected whenever the user has configured an API key + creator id.
+--   1. Local Uploader app (preferred, required for Creator-Store installs):
+--      encode the full-res RGBA buffer to PNG (png-luau, pure Luau) and POST
+--      it to the PixelForge Uploader app on localhost, which uploads to Open
+--      Cloud. Selected whenever the user has configured an API key + creator id.
 --
 --   2. CreateAssetAsync (legacy, local-installed dev only): the original
 --      EditableImage wrapper-juggling path. Still around because users on
@@ -1987,7 +1992,7 @@ uploadButton.MouseButton1Click:Connect(function()
 				setStatus("Upload failed: PNG encode error (" .. tostring(encoded) .. ").", true)
 				return
 			end
-			setStatus("Uploading via Open Cloud…")
+			setStatus("Uploading via the PixelForge Uploader app…")
 			local ok, imageIdOrErr, decalId = openCloud.upload(buffer.tostring(encoded), {
 				name = assetName,
 				description = description,
@@ -1997,7 +2002,7 @@ uploadButton.MouseButton1Click:Connect(function()
 				setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
 				return
 			end
-			onSuccess(imageIdOrErr, "Open Cloud", decalId)
+			onSuccess(imageIdOrErr, "the Uploader app", decalId)
 			return
 		end
 

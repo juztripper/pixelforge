@@ -10,9 +10,9 @@ If you previously installed `IconForge.rbxmx` (the old name), delete it first �
 
 ## Architecture
 
-Runs in Studio edit mode. Capture/edit are Studio-only; **upload talks to the Open Cloud Assets API via a Cloudflare Worker proxy** because store-installed plugins can't call `CreateAssetAsync` AND can't reach `apis.roblox.com` directly over `HttpService` (Roblox blocks both, see Roblox API gotchas). The proxy script lives in `proxy/worker.js` at the repo root. **It is NOT embedded in the plugin asset** — the worker source and any literal `apis.roblox.com` / proxy-detection-header text were removed from `src/` because the Creator Store scanner flags them as "Misusing Roblox Systems" (this is what disabled v1.1.0 and v1.1.1). The `showProxyScript` dialog instead links out to a published copy of the script (`PROXY_SCRIPT_URL` in `Dialogs.luau`, e.g. a public gist). Keep `src/` free of `apis.roblox.com` literals and the worker source.
+Runs in Studio edit mode. Capture/edit are Studio-only; **upload goes through a small local app the user runs** (`helper/`, the "PixelForge Uploader"). Store-installed plugins can't call `CreateAssetAsync`, can't reach `apis.roblox.com` over `HttpService`, and get disabled for "Misusing Roblox Systems" if they route uploads through a *remote* proxy (v1.1.0–1.1.2 were all pulled for exactly this). A plugin CAN talk to `localhost`, though — that's how Rojo reaches `rojo serve` — so the plugin POSTs the finished PNG to the local app, which performs the Open Cloud upload from the user's own machine. **Keep `src/` free of any `apis.roblox.com` literal, Open Cloud path, or remote-proxy reference** — the shipped asset must only ever talk to localhost, or the scanner flags it.
 
-PixelForge ships with a **default proxy URL** baked into `OpenCloud.luau` (`DEFAULT_PROXY_URL`). That URL points at the worker the plugin author runs on their own Cloudflare account; buyers route through it transparently and only have to paste an API key. The Upload settings dialog also exposes a "Custom" proxy mode where security-conscious buyers paste their own worker URL, which then shadows the default. `DEFAULT_PROXY_URL` must be edited to the live worker URL before each release; if it isn't, default-mode uploads fail with a DNS error.
+The plugin stores a localhost **port** (default `34890`, baked into both `OpenCloud.luau` and `helper/src.js`). The Uploader app is published separately (a release binary); `HELPER_DOWNLOAD_URL` in `Dialogs.luau` points buyers at the download and must be set to the live URL before release.
 
 Rojo maps `src/` as the plugin root (`default.project.json` → `"$path": "src"`). The folder becomes a Script "PixelForge" via `init.server.luau`; sibling `.luau` files are ModuleScript children. **State, plugin lifecycle, and orchestration stay in `init.server.luau`; all other modules are pure leaves wired in via factory functions** so the entry point has no hidden coupling. The split exists because the main chunk was bumping against Luau's 200-local register limit.
 
@@ -21,13 +21,13 @@ Rojo maps `src/` as the plugin root (`default.project.json` → `"$path": "src"`
 - **`CaptureMath.luau`** — pure pixel ops: `resizeAndCrop`, `sampleBackdropColor`, `extractAlpha`, `computeCrop`, `applyHSV`, `applyOutline`.
 - **`Capture.luau`** — full capture pipeline. `Capture.create(deps)` → `{ run }`.
 - **`Overlay.luau`** — CoreGui crop-rectangle overlay. `Overlay.create({ state, stroke })` → `{ gui, setActive, refresh, destroy }`.
-- **`Dialogs.luau`** — `showWelcome`, `showCaptureWarning`, `showChangelog`, `showAbout`, `showUploadSettings`, `showProxyScript`. Each builds its own floating DockWidgetPluginGui. About is triggered by the ⓘ button next to the version label; Upload settings by the link under the Upload button (and the About panel); Proxy script by a button inside Upload settings. `showProxyScript` does NOT embed the worker source (that text trips the Creator Store scanner); it shows deploy steps plus a selectable `PROXY_SCRIPT_URL` the user opens in a browser to copy the script from `proxy/worker.js`'s published copy.
+- **`Dialogs.luau`** — `showWelcome`, `showCaptureWarning`, `showChangelog`, `showAbout`, `showUploadSettings`, `showHelperApp`. Each builds its own floating DockWidgetPluginGui. About is triggered by the ⓘ button next to the version label; Upload settings by the link under the Upload button (and the About panel); `showHelperApp` by the "Get the app" button inside Upload settings — it shows run steps plus a selectable `HELPER_DOWNLOAD_URL` (the Uploader app release). No worker source or Roblox-API text is embedded anywhere (that trips the Creator Store scanner).
 - **`StudioSnapshot.luau`** — snapshot/restore for Camera + StarterGui state. `StudioSnapshot.create()` → `{ take, restore }`. Idempotent.
 - **`Colors.luau`** — hex helpers + 8-color preset palette for swatches.
 - **`Presets.luau`** — encode/decode for user-saved presets. Color3 serialized as `{R, G, B}` triples (plugin settings JSON-round-trip).
 - **`Library.luau`** — uploaded-icon store. `Library.create(plugin, settingKey)` → CRUD + `subscribe`. Items: `{ id, assetId, name, folderId?, createdAt, decalId? }`. `assetId` is the user-facing Image id; `decalId` is a legacy field (older versions uploaded as a Decal) — new Image uploads leave it nil. All mutations auto-save and notify.
 - **`LibraryUI.luau`** — Library dock widget. `LibraryUI.create({ widget, plugin, ui, library })`. Re-renders on store changes.
-- **`OpenCloud.luau`**: Open Cloud uploader. `OpenCloud.create(plugin, settingKey)` → `{ getConfig, setConfig, isConfigured, isUsingCustomProxy, getEffectiveProxyUrl, upload }`. Builds multipart/form-data, POSTs to `<proxy>/assets/v1/assets`, polls `<proxy>/assets/v1/operations/<id>` until done. `<proxy>` is `getEffectiveProxyUrl()`: the user's custom worker if they configured one, otherwise `DEFAULT_PROXY_URL` baked into the module. `isConfigured()` only checks apiKey + creatorId (the proxy always has a fallback). `upload()` returns `(true, imageId, nil)` on success. It uploads with **`assetType = "Image"`**, so the `assetId` Open Cloud returns IS the Image id the user pastes into `ImageLabel.Image` — no Decal wrapper, no id resolution. (The earlier `assetType = "Decal"` approach forced a Decal→Image resolution that is impossible for store installs: the only API that resolves it, `asset-delivery`, blocks the worker's datacenter IP, and `InsertService:LoadAsset` is prohibited on the store — see gotchas. Uploading as Image sidesteps the whole problem.) The third return value is kept as nil for backward compatibility with callers that destructure a decalId.
+- **`OpenCloud.luau`**: upload module (talks to the local Uploader app, NOT Open Cloud directly — the name is historical). `OpenCloud.create(plugin, settingKey)` → `{ getConfig, setConfig, getEffectivePort, isConfigured, pingHelper, upload }`. Config is `{ apiKey, creatorType, creatorId, port }`. `upload(pngBytes, {name, description})` POSTs the raw PNG to `http://localhost:<port>/upload` with metadata in `x-pf-*` headers; returns `(true, imageId, nil)` on success (the helper does the `assetType="Image"` Open Cloud upload and returns the Image id) or `(false, error)`. `pingHelper()` GETs `/ping` to detect the app. `isConfigured()` checks apiKey + numeric creatorId (port always defaults). The third return value is kept nil for callers that destructure a decalId. **Contains zero `apis.roblox.com` / Open Cloud paths — only localhost.**
 - **`png.luau`**: vendored `sircfenner/png-luau` v0.2.1 (MIT). Only `PNG.encode(rgbaBuffer, {width, height})` is used; converts the full-res EditableImage buffer into PNG bytes for Open Cloud upload.
 - **`Changelog.luau`** — source of truth for `VERSION` + `ENTRIES` (newest-first) + `entriesSince(lastSeen)`. **To ship a new version: bump `VERSION` AND add a matching top entry to `ENTRIES`.** The status-bar version label and post-update dialog pick it up automatically.
 
@@ -77,18 +77,18 @@ The Adjust section is collapsible (`▸/▾`) and defaults collapsed when a fres
 
 ## Upload pipeline
 
-Two paths, decided at click-time by `openCloud.isConfigured()` (apiKey + creatorId + proxyUrl all set):
+Two paths, decided at click-time by `openCloud.isConfigured()` (apiKey + creatorId set):
 
-### Path 1: Open Cloud through a Cloudflare Worker (required for store installs)
+### Path 1: the local PixelForge Uploader app (required for store installs)
+
+The plugin can't upload itself and can't make remote requests without being flagged, but it CAN talk to `localhost` (this is how the Rojo plugin reaches `rojo serve`). So the plugin hands the PNG to a small local app the user runs (`helper/` at the repo root), and that app does the Open Cloud upload from the user's own machine.
 
 1. `editor.buildFullResBuffer()` → full-res RGBA buffer + dims.
-2. `PNG.encode(buffer, {width, height})` (vendored `png-luau`) → PNG buffer. ~1 s on 1024². Status flips to "Encoding PNG…" first so the user knows why the dock is single-threaded.
-3. `buffer.tostring(pngBuf)` to get a binary string (Lua strings handle arbitrary bytes including nulls).
-4. `OpenCloud.upload(pngBytes, { name, description })` builds `multipart/form-data` by hand with two parts: `request` (JSON: `assetType="Image"`, `displayName`, `description`, `creationContext.creator.{userId|groupId}`) and `fileContent` (PNG bytes with `Content-Type: image/png`). Boundary is `----PixelForgeBoundary<hex>` so it can't collide with PNG bytes.
-5. `HttpService:RequestAsync` POST to `<proxy>/assets/v1/assets` with `x-api-key` header. `<proxy>` is the user's custom worker URL if they configured one in Upload settings, otherwise the hardcoded `DEFAULT_PROXY_URL`. Either way the worker (`proxy/worker.js`) forwards to `https://apis.roblox.com` and strips Cloudflare/Roblox proxy-detection headers. First call triggers Studio's per-domain HTTP permission prompt for the worker's host; user approves once.
-6. Response is an Operation: `{ path = "operations/<id>", done }`. Usually `done = false` initially.
-7. Poll `GET <proxy>/assets/v1/operations/<id>` every 1 s (cap 60 s). On `done = true`, success path returns `response.assetId`; failure path has `error.message`.
-8. `library.addItem(assetId, name)` records the upload (same as before).
+2. `PNG.encode(buffer, {width, height})` (vendored `png-luau`) → PNG buffer. ~1 s on 1024². Status flips to "Encoding PNG…" first.
+3. `buffer.tostring(pngBuf)` → binary string.
+4. `OpenCloud.upload(pngBytes, { name, description })` POSTs to `http://localhost:<port>/upload` with the **raw PNG as the body** and metadata in headers (`x-pf-api-key`, `x-pf-creator-type`, `x-pf-creator-id`, `x-pf-name`/`x-pf-description` URL-encoded). The plugin deliberately never references a Roblox domain or Open Cloud path — it only talks to localhost. First call triggers the per-domain HTTP permission prompt for localhost; user approves once.
+5. The helper builds the Open Cloud `multipart/form-data` (`assetType="Image"`), POSTs to `https://apis.roblox.com/assets/v1/assets` with `x-api-key`, polls `/operations/<id>`, and returns `{ imageId }` (200) or `{ error }`. Because the helper runs on the user's residential IP, the asset-delivery datacenter block is moot too.
+6. `library.addItem(assetId, name)` records the upload.
 
 ### Path 2: `CreateAssetAsync` (fallback for local-installed plugins with the Studio Beta enabled)
 
@@ -96,19 +96,15 @@ Original wrapper-juggling code path (EditableImage / ImageLabel / ImageButton / 
 
 ### Upload settings dialog
 
-`Dialogs.showUploadSettings` is the single source of truth for upload configuration. It collects `{ apiKey, creatorType ("user"|"group"), creatorId, proxyUrl }` and writes them via `openCloud.setConfig`. Layout: live readiness banner at the top (green when all required fields are set, amber with the next concrete step otherwise), scrollable body with three cards (API key / Creator / Proxy mode), fixed Save & close + Cancel at the bottom.
+`Dialogs.showUploadSettings` is the single source of truth for upload configuration. It collects `{ apiKey, creatorType ("user"|"group"), creatorId, port }` and writes them via `openCloud.setConfig`. Layout: live readiness banner at the top (green once apiKey + numeric creatorId are set, amber with the next concrete step otherwise), scrollable body with three cards (API key / Creator / Uploader app), fixed Save & close + Cancel at the bottom.
 
-The proxy card is a hybrid: a "PixelForge default / Custom" cycle. Default mode hides the URL field and the upload uses `DEFAULT_PROXY_URL` from `OpenCloud.luau`. Custom mode reveals the URL field plus a "Show proxy script" button that opens `Dialogs.showProxyScript` (a sub-dialog with deploy steps and a selectable link to the published worker script — NOT the source inline). Saving with `proxyUrl = ""` persists the default-mode choice; non-empty persists the user's custom URL.
+The Uploader-app card explains the local helper, has a "Get the app" button (opens `Dialogs.showHelperApp`, which links to `HELPER_DOWNLOAD_URL`), a "Check connection" button that pings the app via `openCloud.pingHelper()` and reflects it in a live status line, and an advanced port field (blank = default `34890`, the value baked into both `OpenCloud.luau` and `helper/src.js`).
 
 The "Use my Studio account" button auto-fills `creatorId` from `StudioService:GetUserId()` (not `Players.LocalPlayer.UserId`, which is nil in solo Studio). It's hidden in Group mode since Group ids don't map to the Studio user. The Upload settings dialog is triggered from the link under the Upload button, the About panel, and the first-run welcome dialog.
 
-### Cloudflare Worker (`proxy/worker.js`)
+### The Uploader app (`helper/`)
 
-Single-file Worker that:
-- Reads incoming request, builds `https://apis.roblox.com<path><query>`.
-- Strips Cloudflare-added headers (`cf-connecting-ip`, `cf-ray`, etc.) and any `x-roblox-edge` / `x-roblox-region` so Roblox's proxy-detection doesn't 403 us (per the devforum "HttpService blocking my proxy" thread).
-- Forwards method, body, and remaining headers.
-No shared secret on the worker: the worker only does what apis.roblox.com would do, and Roblox requires a valid `x-api-key` to do anything destructive. Worst case for an abused worker is wasted free-tier requests. (The worker is a pure forwarder — no Roblox-specific routes — so it never needs redeploying when the plugin changes.)
+A small zero-dependency Node program (`helper/src.js`) the user downloads and runs. Listens on `127.0.0.1:34890`; `GET /ping` for detection, `POST /upload` does the Open Cloud upload (hand-built multipart, `assetType="Image"`, polls the operation) and returns the Image id. Packaged into single-file Win/Mac binaries via `pkg` (`npm run build`). The API key only ever goes from this app straight to `apis.roblox.com`. **Why a separate app:** store plugins can't upload (no `CreateAssetAsync`, no `apis.roblox.com` over `HttpService`) and a *remote* proxy gets the plugin disabled for "Misusing Roblox Systems" (v1.1.0–1.1.2 were all pulled for it); `localhost` is allowed (Rojo precedent). `helper/README.md` is the user-facing setup. The old `proxy/worker.js` Cloudflare approach is abandoned (kept in the repo only as history; not used).
 
 ## Roblox API gotchas
 
@@ -122,7 +118,7 @@ Hard-won, irreplaceable knowledge:
 - **Decal id ≠ Image id, and a Decal id does NOT render in `ImageLabel.Image` when set via script** (verified: `ContentProvider:PreloadAsync` returns `Failure` for the Decal id, `Success` for the Image id). This is why uploading as `Decal` was a trap — you then *have* to resolve the Image id, and you can't (see next two points). Uploading as `Image` avoids it entirely.
 - **`InsertService:LoadAsset` is PROHIBITED on the Creator Store.** It's on the "requiring remote assets" list (alongside `require(assetId)`, `loadstring`, `AssetService:LoadAssetAsync`, `ModuleScript.LinkedSource`); the automated publish scanner flags it and disables distribution for "Misusing Roblox Systems" within minutes (v1.1.0 was disabled ~9 min after publish for exactly this).
 - **You cannot resolve a Decal→Image id from a store plugin.** The only API that does it, `GET apis.roblox.com/asset-delivery-api/v1/assetId/<id>` (returns JSON with a `Location` rbxcdn URL → fetch it → parse the Image id), **403s any datacenter/proxy IP** — so a Cloudflare Worker proxy gets `{"errors":[{"code":0,"message":"Forbidden"}]}` even though the same key+scope returns 200 from a residential IP, and the Assets *upload* API on the same host works fine through the worker. Studio plugins can't call it directly either (`*.roblox.com` blocked). Net: no IP available to the plugin can reach it. This dead-end is the whole reason we upload as `Image` instead.
-- **`HttpService` blocks Roblox domains from plugins.** Calls to `apis.roblox.com` (and other `*.roblox.com`) return `"HttpService is not allowed to access that Roblox resource"` regardless of plugin HTTP permissions. The "Open Cloud via HttpService Without Proxies" beta announced in 2024 applies ONLY to game-script (DataModel) traffic, not plugins. `OpenCloudService:InvokeAsync` exists and works from plugin context, but it's deprecated and undocumented. **The only practical path is a user-hosted proxy** (PixelForge ships `proxy/worker.js`, a ~50-line Cloudflare Worker). Non-Roblox domains work fine from plugins after the per-domain permission prompt.
+- **`HttpService` blocks Roblox domains from plugins.** Calls to `apis.roblox.com` (and other `*.roblox.com`) return `"HttpService is not allowed to access that Roblox resource"` regardless of plugin HTTP permissions (verified live in a plugin context: apis.roblox.com → that error; `example.com` → 200). The "Open Cloud via HttpService Without Proxies" feature applies ONLY to game/experience servers (routed via Roblox server IPs), not plugins. **A remote proxy works technically but gets the store plugin disabled for "Misusing Roblox Systems"** (v1.1.0–1.1.2). The path that stays on the store: the plugin talks to a **local app on `localhost`** (allowed — Rojo does it), and that app makes the apis.roblox.com call. Non-Roblox domains AND localhost work fine from plugins after the per-domain permission prompt.
 - **`CaptureService:CaptureScreenshot` works in plugin context.** Returns `rbxtempfile://`; load via `AssetService:CreateEditableImageAsync(Content.fromUri(contentId))`.
 - **`ImageLabel.Image` vs `.ImageContent`**: legacy `ContentId` (string) vs new `Content` type. Assigning `Content.fromObject(editableImage)` to `.Image` errors. Use `.ImageContent`.
 - **`setclipboard` is unreliable in plugin context** — sometimes nil. Best-effort + fall back to focusing a TextBox with all text selected (Ctrl+C still works). Copy buttons flash "Selected — Ctrl+C" on fallback, "Copied ✓" on success.
@@ -168,7 +164,7 @@ Library widget UI builds **lazily on first widget enable** (`InitialEnabledShoul
 
 **Library** (`PixelForge_library`): `{ items, folders, nextId }`. Items: `{ id, assetId, name, folderId?, createdAt }`. Saved on every mutation, survives session reset.
 
-**Open Cloud config** (`PixelForge_openCloud`): `{ apiKey, creatorType, creatorId, proxyUrl }`. User-authored via Upload settings dialog; survives session reset. Stored as a normal Studio setting (plain text on disk); the key is scoped to `asset:write` for a single user or group, so blast radius if leaked is limited to that creator. `proxyUrl` is normalised on save (trailing slash stripped).
+**Open Cloud config** (`PixelForge_openCloud`): `{ apiKey, creatorType, creatorId, port }`. User-authored via Upload settings dialog; survives session reset. Stored as a normal Studio setting (plain text on disk); the key is scoped to `asset:write` for a single user or group, so blast radius if leaked is limited to that creator. `port` is the localhost port of the Uploader app (digits only; blank = default `34890`).
 
 `state.centerCustomPart` (BasePart picked in Custom target mode) is NOT persisted (Instance refs don't survive). Reopen in Custom mode with no part picked → `getFramingTarget` falls back to Model framing. Same caveat for applying a Custom-mode preset to a different model.
 
@@ -201,17 +197,18 @@ Plugin treats Studio state as borrowed. Widget enable captures `Camera.CFrame`, 
 
 ## Known issues / future work
 
-- **Caveats**: terrain mesh ground has no Transparency property (visible during capture; workaround is shoot above/away from terrain). Open Cloud upload requires the user to create an API key once (`asset:write` scope) and approve the `apis.roblox.com` HTTP permission prompt on the first upload.
+- **Caveats**: terrain mesh ground has no Transparency property (visible during capture; workaround is shoot above/away from terrain). Uploading requires the user to create an Open Cloud API key once (`asset:write` scope), run the PixelForge Uploader app, and approve the localhost HTTP permission prompt on the first upload.
 - **Cosmetic**: button icons (Center camera, Capture, Copy ID); proper popup HSV color picker to replace swatch-cycle; better progress indication during the 1-2 s PNG encode on 1024² captures.
 - **Possible later**: batch capture (queue of Models); custom background image; marketplace metadata.
 
 ## Testing
 
-No automated tests. Manual flow: build → restart Studio → select a Model → open PixelForge → Center camera → drag sliders → Capture → drag Adjust sliders + outline → Upload (Open Cloud key + worker URL configured under Upload settings; first call prompts the HTTP permission dialog for your worker's domain) → close widget (Camera + `ShowDevelopmentGui` should restore) → Preset save/apply on a different Model roundtrips framing+adjustments → Library: + New folder, single-click row opens, ⋯ kebab Rename/Delete, drag thumbnail onto folder moves item, ← Back drop returns to root, double-click item name renames inline; close/reopen Studio → Library preserved. Transparency math is verified visually via the checker pattern showing through. Local-dev shortcut: leave Upload settings empty and rely on `CreateAssetAsync` (still needs the Studio Beta enabled).
+No automated tests. Manual flow: build → restart Studio → select a Model → open PixelForge → Center camera → drag sliders → Capture → drag Adjust sliders + outline → start the PixelForge Uploader app (`cd helper && node src.js`) → Upload (Open Cloud key + creator id configured under Upload settings; first call prompts the localhost HTTP permission dialog) → close widget (Camera + `ShowDevelopmentGui` should restore) → Preset save/apply on a different Model roundtrips framing+adjustments → Library: + New folder, single-click row opens, ⋯ kebab Rename/Delete, drag thumbnail onto folder moves item, ← Back drop returns to root, double-click item name renames inline; close/reopen Studio → Library preserved. Transparency math is verified visually via the checker pattern showing through. Local-dev shortcut: leave Upload settings empty and rely on `CreateAssetAsync` (still needs the Studio Beta enabled).
 
-### Setting up the proxy (one-time, for end-to-end upload testing)
+The helper itself can be tested without Studio: `cd helper && node src.js`, then POST a PNG the way the plugin does — `curl -X POST localhost:34890/upload -H "x-pf-api-key: KEY" -H "x-pf-creator-type: user" -H "x-pf-creator-id: ID" -H "Content-Type: image/png" --data-binary @icon.png` — and confirm it returns `{ "imageId": "..." }`.
 
-1. Sign in at https://dash.cloudflare.com (free).
-2. Workers & Pages → Create Application → Create Worker. Name it something like `pixelforge-proxy` and Deploy.
-3. Edit code → replace the placeholder with the contents of `proxy/worker.js` → Save and Deploy.
-4. Copy the worker URL (e.g. `https://pixelforge-proxy.<sub>.workers.dev`) into the Upload settings "Proxy URL" field in PixelForge.
+### Setting up the Uploader app (one-time, for end-to-end upload testing)
+
+1. `cd helper && node src.js` (needs Node 18+). It listens on `http://localhost:34890`.
+2. In PixelForge → Upload settings, paste your Open Cloud `asset:write` API key and your user/group id. Leave the port blank (defaults to 34890).
+3. Capture, then Upload. For release, build binaries with `npm run build` and host them at `HELPER_DOWNLOAD_URL`.

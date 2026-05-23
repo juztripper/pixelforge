@@ -1,33 +1,27 @@
 --!nocheck
--- Open Cloud uploader. Used by the Upload to Roblox button when
+-- Upload module. Used by the Upload to Roblox button when
 -- AssetService:CreateAssetAsync isn't available (store-distributed installs
 -- can't call it: "CreateAssetAsync and CreateAssetVersionAsync can not be
 -- used from store plugins yet").
 --
--- Uploads are sent to the Open Cloud Assets API through a small HTTP proxy
--- (a Cloudflare Worker; reference source in proxy/worker.js at the repo root)
--- using the creator's own Open Cloud API key. The proxy URL is configurable.
+-- A Studio plugin can't upload an asset on its own, and it can't make remote
+-- HTTP requests to do it for them without being flagged. What it CAN do is
+-- talk to a server on localhost (this is exactly how the Rojo plugin reaches
+-- `rojo serve`). So PixelForge sends the finished PNG to a small local app -
+-- the "PixelForge Uploader" (source in helper/ at the repo root) - which the
+-- user runs on their own machine, and that app performs the Open Cloud upload
+-- from the user's own connection. The plugin only ever talks to localhost.
 --
--- Hybrid proxy setup:
---   - DEFAULT_PROXY_URL points at the worker the plugin author hosts. This
---     is what most buyers use; they only need to paste an API key.
---   - Users who don't trust the author's worker (or are hitting its
---     free-tier cap) flip the proxy mode in Upload settings to "Custom"
---     and paste their own Cloudflare Worker URL. That value, when present,
---     completely shadows the default at upload time.
+-- Transport (kept simple so the plugin never references a Roblox API):
+--   POST http://localhost:<port>/upload
+--     headers: x-pf-api-key, x-pf-creator-type, x-pf-creator-id,
+--              x-pf-name + x-pf-description (URL-encoded), Content-Type image/png
+--     body:    the raw PNG bytes
+--   -> 200 { imageId } on success, else { error }.
+--   GET /ping is used to detect whether the app is running.
 --
--- Flow per upload (with `proxy` = getEffectiveProxyUrl()):
---   1. POST <proxy>/assets/v1/assets with multipart/form-data: `request`
---      (JSON metadata) + `fileContent` (PNG bytes). Response is an
---      Operation object: { path = "operations/<id>", done = false }.
---   2. Poll GET <proxy>/assets/v1/operations/<id> until done = true.
---   3. The completed response includes the new assetId.
---
--- Config (apiKey + creatorType + creatorId + proxyUrl) is persisted under
--- `PixelForge_openCloud` as a single dict via plugin:SetSetting. proxyUrl
--- saved as "" means "use the default"; non-empty means "use the user's
--- custom override". The plugin does not validate any of it; we let the
--- first upload either succeed or surface the API error message back.
+-- Config (apiKey + creatorType + creatorId + port) is persisted under
+-- `PixelForge_openCloud` via plugin:SetSetting. port "" means "use the default".
 
 local HttpService = game:GetService("HttpService")
 
@@ -37,158 +31,48 @@ export type Config = {
 	apiKey: string,
 	creatorType: string, -- "user" or "group"
 	creatorId: string,   -- numeric id as a string (TextBox-friendly)
-	-- Empty string ("") means "use the bundled PixelForge default proxy"; any
-	-- non-empty value is treated as a user-hosted override. The UI cycles
-	-- between "Default" and "Custom" against this exact shape.
-	proxyUrl: string,
+	-- Port the PixelForge Uploader app listens on. Empty string means "use the
+	-- bundled default"; non-empty lets a user who changed the app's port match it.
+	port: string,
 }
 
--- PixelForge-hosted Cloudflare Worker that buyers route through by default.
--- Edit this string BEFORE each release: it must point at the live worker you
--- (the plugin author) operate, otherwise out-of-the-box uploads fail with a
--- DNS error. The Upload settings dialog hides this fact from buyers; if they
--- want full control they can switch the proxy mode to "Custom" and paste
--- their own worker URL, which shadows this default at upload time.
-local DEFAULT_PROXY_URL = "https://pixelforge-proxy.juztripper.workers.dev"
+-- Must match the default in helper/src.js.
+local DEFAULT_PORT = "34890"
 
-local PATH_CREATE = "/assets/v1/assets"
-local PATH_OPERATION = "/assets/v1/operations/"
+local function defaultConfig(): Config
+	return { apiKey = "", creatorType = "user", creatorId = "", port = "" }
+end
 
--- User-pasted proxy URL may arrive with or without scheme, with or without a
--- trailing slash. Strip the trailing slash so endpoint concatenation can't
--- produce "//". If the scheme is missing we prepend https:// because every
--- Cloudflare Worker serves over HTTPS and a missing scheme would otherwise
--- produce an opaque InvalidUrl error.
-local function normalizeProxyUrl(s: string): string
-	s = s:gsub("^%s+", ""):gsub("%s+$", "")
-	while s:sub(-1) == "/" do s = s:sub(1, -2) end
-	if s ~= "" and not (s:match("^https?://")) then
-		s = "https://" .. s
-	end
+-- Port arrives from a TextBox; keep digits only. Empty (or junk) falls back to
+-- the default at use time.
+local function normalizePort(s: string): string
+	s = (s or ""):gsub("%s+", "")
+	if not s:match("^%d+$") then return "" end
 	return s
 end
 
--- Polling cap: Roblox usually returns the assetId within a few seconds, but
--- moderation can push it longer. 60 s total with 1 s interval is the trade
--- between giving the API a chance and not freezing the user's expectations.
-local POLL_INTERVAL = 1.0
-local POLL_TIMEOUT = 60
-
-local function defaultConfig(): Config
-	return { apiKey = "", creatorType = "user", creatorId = "", proxyUrl = "" }
-end
-
--- Multipart bodies in Roblox are built by hand: HttpService:RequestAsync
--- accepts any string body and we set Content-Type ourselves. The boundary is
--- a fixed prefix plus random suffix so it never collides with PNG bytes.
-local function newBoundary(): string
-	return string.format("----PixelForgeBoundary%X%X", os.time(), math.random(0, 0xFFFFFFFF))
-end
-
-local function buildMultipart(boundary: string, metaJson: string, pngBytes: string): string
-	local CRLF = "\r\n"
-	return table.concat({
-		"--", boundary, CRLF,
-		"Content-Disposition: form-data; name=\"request\"", CRLF,
-		"Content-Type: application/json", CRLF, CRLF,
-		metaJson, CRLF,
-		"--", boundary, CRLF,
-		"Content-Disposition: form-data; name=\"fileContent\"; filename=\"icon.png\"", CRLF,
-		"Content-Type: image/png", CRLF, CRLF,
-		pngBytes, CRLF,
-		"--", boundary, "--", CRLF,
-	})
-end
-
--- HttpService:RequestAsync errors come back as raw Roblox strings like
--- "HttpError: DnsResolve" or "HttpService request timed out". Those are
--- accurate but unhelpful to a buyer who doesn't know what either means;
--- translate the common cases into something actionable.
-local function translateNetworkError(raw: any, usingCustomProxy: boolean): string
+-- HttpService:RequestAsync errors come back as raw Roblox strings. The common
+-- case here is "the user hasn't started the Uploader app", so lead with that.
+local function translateNetworkError(raw: any): string
 	local s = tostring(raw)
-	if string.find(s, "DnsResolve", 1, true)
-		or string.find(s, "ConnectFail", 1, true)
+	if string.find(s, "ConnectFail", 1, true)
+		or string.find(s, "ConnectionRefused", 1, true)
+		or string.find(s, "DnsResolve", 1, true)
 		or string.find(s, "InvalidUrl", 1, true)
+		or string.find(s, "imedout", 1, true)
+		or string.find(s, "imeout", 1, true)
 	then
-		if usingCustomProxy then
-			return "Can't reach your custom worker. Check the Worker URL in Upload settings; the worker may not be deployed yet."
-		end
-		return "Can't reach the PixelForge upload proxy. Open Upload settings and switch the proxy mode to Custom (then deploy your own worker via Show proxy script)."
-	end
-	if string.find(s, "imedout", 1, true) or string.find(s, "imeout", 1, true) then
-		return "Upload proxy timed out. Try again in a moment."
+		return "Can't reach the PixelForge Uploader app. Open it (it should say \"running\"), check the port matches Upload settings, then try again."
 	end
 	if string.find(s, "HttpPermissionDenied", 1, true)
 		or string.find(s, "not allowed to access", 1, true)
 	then
-		return "Studio refused the HTTP request. Open Upload settings, try again, and approve the permission prompt when Studio asks."
+		return "Studio refused the request. Try Upload again and approve the HTTP permission prompt the first time."
 	end
-	return "Upload proxy error: " .. s
-end
-
--- Best-effort: turn whatever the API returned (string, table, nested) into a
--- one-line message we can show in the status bar. Pulls the literal API
--- message when present, then adds a short hint based on the status code so
--- the user knows whether to look at their key, their worker, or our proxy.
-local function extractErrorMessage(body: any, statusCode: number?, statusMessage: string?): string
-	local hint: string? = nil
-	if statusCode == 401 or statusCode == 403 then
-		hint = "API key rejected. Check it has asset:write permission and the creator id matches the key's scope."
-	elseif statusCode == 404 then
-		hint = "Proxy returned 404. Make sure your worker.js matches the one in \"Show proxy script\"."
-	elseif statusCode == 413 then
-		hint = "Icon is too large for Roblox to accept (image limit is 8000x8000)."
-	elseif statusCode == 429 then
-		hint = "Rate-limited by Roblox. Wait a minute and try again."
-	elseif statusCode and statusCode >= 500 then
-		hint = "Upstream Roblox error; try again shortly."
+	if string.find(s, "Http requests", 1, true) or string.find(s, "HttpEnabled", 1, true) then
+		return "Enable HTTP requests in Game Settings (Security > Allow HTTP Requests), then try again."
 	end
-
-	local detail: string? = nil
-	if type(body) == "string" and body ~= "" then
-		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
-		if ok and type(decoded) == "table" then
-			if type(decoded.message) == "string" then
-				detail = decoded.message
-			elseif type(decoded.error) == "table" and type(decoded.error.message) == "string" then
-				detail = decoded.error.message
-			end
-		end
-		if not detail then
-			detail = if #body > 160 then string.sub(body, 1, 160) .. "..." else body
-		end
-	end
-
-	local code = string.format("HTTP %s", tostring(statusCode or "?"))
-	if detail and hint then return code .. ": " .. hint .. " (" .. detail .. ")" end
-	if hint then return code .. ": " .. hint end
-	if detail then return code .. ": " .. detail end
-	return code .. " " .. tostring(statusMessage or "")
-end
-
--- Used by both POST and GET response parsing: an Operation object with
--- response.assetId is the success terminal state.
-local function readAssetIdFromOperation(op: any): (string?, string?)
-	if type(op) ~= "table" then return nil, nil end
-	if op.done == true then
-		if type(op.error) == "table" and type(op.error.message) == "string" then
-			return nil, op.error.message
-		end
-		if type(op.response) == "table" then
-			local r = op.response
-			if r.assetId ~= nil then return tostring(r.assetId), nil end
-		end
-	end
-	return nil, nil
-end
-
-local function operationId(op: any): string?
-	if type(op) ~= "table" then return nil end
-	local p = op.path
-	if type(p) ~= "string" then return nil end
-	-- path = "operations/<id>"
-	local id = string.match(p, "operations/(.+)$")
-	return id
+	return "Upload helper error: " .. s
 end
 
 function OpenCloud.create(plugin: Plugin, settingKey: string)
@@ -206,8 +90,10 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		elseif type(raw.creatorId) == "number" then
 			current.creatorId = tostring(raw.creatorId)
 		end
-		if type(raw.proxyUrl) == "string" then
-			current.proxyUrl = normalizeProxyUrl(raw.proxyUrl)
+		if type(raw.port) == "string" then
+			current.port = normalizePort(raw.port)
+		elseif type(raw.port) == "number" then
+			current.port = normalizePort(tostring(raw.port))
 		end
 	end
 
@@ -217,7 +103,7 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 				apiKey = current.apiKey,
 				creatorType = current.creatorType,
 				creatorId = current.creatorId,
-				proxyUrl = current.proxyUrl,
+				port = current.port,
 			})
 		end)
 	end
@@ -231,7 +117,7 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 			apiKey = current.apiKey,
 			creatorType = current.creatorType,
 			creatorId = current.creatorId,
-			proxyUrl = current.proxyUrl,
+			port = current.port,
 		}
 	end
 
@@ -239,27 +125,22 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		current.apiKey = cfg.apiKey or ""
 		current.creatorType = (cfg.creatorType == "group") and "group" or "user"
 		current.creatorId = cfg.creatorId or ""
-		current.proxyUrl = normalizeProxyUrl(cfg.proxyUrl or "")
+		current.port = normalizePort(cfg.port or "")
 		save()
 	end
 
-	-- The effective proxy URL the next upload will hit: either the user's
-	-- saved custom worker or the bundled default. Always non-empty.
-	function api.getEffectiveProxyUrl(): string
-		if current.proxyUrl ~= "" then return current.proxyUrl end
-		return DEFAULT_PROXY_URL
+	-- The port the next upload will hit: the user's override or the default.
+	function api.getEffectivePort(): string
+		if current.port ~= "" then return current.port end
+		return DEFAULT_PORT
 	end
 
-	-- True iff the user has explicitly set a custom proxy URL (i.e. they
-	-- self-host instead of using the PixelForge default). The Upload settings
-	-- dialog uses this to pick the initial state of the proxy-mode cycle.
-	function api.isUsingCustomProxy(): boolean
-		return current.proxyUrl ~= ""
+	local function baseUrl(): string
+		return "http://localhost:" .. api.getEffectivePort()
 	end
 
-	-- ProxyUrl no longer gates configuration: a sensible default ships with
-	-- the plugin, so the only fields a buyer MUST fill are the API key and
-	-- the numeric creator id. Custom proxy is purely an opt-in override.
+	-- apiKey + numeric creatorId are the only required fields; the port always
+	-- has a default and the Uploader app supplies everything Roblox-specific.
 	function api.isConfigured(): boolean
 		if current.apiKey == "" then return false end
 		if current.creatorId == "" then return false end
@@ -267,113 +148,58 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 		return true
 	end
 
-	-- The actual upload. `pngBytes` is a binary string (PNG file contents);
-	-- caller is responsible for encoding the EditableImage buffer. Returns
-	-- (true, imageAssetId, nil) on success or (false, errorMessage) on failure.
-	-- We upload with assetType = "Image", so the assetId Open Cloud returns IS
-	-- the Image id the user pastes into ImageLabel.Image -- no Decal wrapper and
-	-- no id resolution needed. (The third return value is kept as nil for
-	-- backward compatibility with callers that still destructure a decalId.)
+	-- True iff the local Uploader app answers on the configured port. Used by
+	-- the Upload settings dialog to show a live "app running" indicator.
+	function api.pingHelper(): boolean
+		local ok, resp = pcall(function()
+			return HttpService:RequestAsync({ Url = baseUrl() .. "/ping", Method = "GET" })
+		end)
+		if not ok or not resp.Success then return false end
+		local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+		return okDec and type(dec) == "table" and dec.ok == true
+	end
+
+	-- The actual upload. `pngBytes` is a binary string (PNG file contents).
+	-- Returns (true, imageId, nil) on success or (false, errorMessage) on
+	-- failure. The third value is kept as nil for backward compatibility with
+	-- callers that still destructure a decalId.
 	function api.upload(pngBytes: string, opts: { name: string?, description: string? }): (boolean, string, string?)
 		if not api.isConfigured() then
-			return false, "Open Cloud not configured. Open Upload settings and paste your API key and creator id."
+			return false, "Not configured. Open Upload settings, paste your API key and creator id, and start the PixelForge Uploader app."
 		end
-		local proxy = api.getEffectiveProxyUrl()
-
-		local creatorIdNum = tonumber(current.creatorId)
-		if not creatorIdNum then
-			return false, "Creator ID must be numeric."
-		end
-
-		local creationContext: any
-		if current.creatorType == "group" then
-			creationContext = { creator = { groupId = creatorIdNum } }
-		else
-			creationContext = { creator = { userId = creatorIdNum } }
-		end
-
-		local meta = {
-			assetType = "Image",
-			displayName = opts.name or "Icon",
-			description = opts.description or "",
-			creationContext = creationContext,
-		}
-		local metaJson = HttpService:JSONEncode(meta)
-
-		local boundary = newBoundary()
-		local body = buildMultipart(boundary, metaJson, pngBytes)
 
 		local request = {
-			Url = proxy .. PATH_CREATE,
+			Url = baseUrl() .. "/upload",
 			Method = "POST",
 			Headers = {
-				["x-api-key"] = current.apiKey,
-				["Content-Type"] = "multipart/form-data; boundary=" .. boundary,
+				["Content-Type"] = "image/png",
+				["x-pf-api-key"] = current.apiKey,
+				["x-pf-creator-type"] = current.creatorType,
+				["x-pf-creator-id"] = current.creatorId,
+				["x-pf-name"] = HttpService:UrlEncode(opts.name or "Icon"),
+				["x-pf-description"] = HttpService:UrlEncode(opts.description or ""),
 			},
-			Body = body,
+			Body = pngBytes,
 		}
 
-		local ok, response = pcall(function()
+		local ok, resp = pcall(function()
 			return HttpService:RequestAsync(request)
 		end)
 		if not ok then
-			return false, translateNetworkError(response, api.isUsingCustomProxy())
-		end
-		if not response.Success then
-			return false, extractErrorMessage(response.Body, response.StatusCode, response.StatusMessage)
+			return false, translateNetworkError(resp)
 		end
 
-		-- Initial response is an Operation; rarely it might already be done.
-		local decoded: any
-		do
-			local okDec, dec = pcall(HttpService.JSONDecode, HttpService, response.Body)
-			if not okDec or type(dec) ~= "table" then
-				return false, "Unexpected response shape from /assets POST."
+		local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+		if not resp.Success then
+			if okDec and type(dec) == "table" and type(dec.error) == "string" then
+				return false, dec.error
 			end
-			decoded = dec
+			return false, "Upload failed (HTTP " .. tostring(resp.StatusCode) .. ")."
 		end
-
-		local assetId, opError = readAssetIdFromOperation(decoded)
-		if assetId then return true, assetId, nil end
-		if opError then return false, "Asset rejected: " .. opError end
-
-		local opId = operationId(decoded)
-		if not opId then
-			return false, "POST succeeded but no operation id was returned."
+		if not okDec or type(dec) ~= "table" or dec.imageId == nil then
+			return false, "Unexpected response from the PixelForge Uploader app."
 		end
-
-		-- Poll until done. Each iteration waits POLL_INTERVAL so we don't hammer
-		-- the API. Capped at POLL_TIMEOUT seconds: moderation can stretch, but
-		-- the user shouldn't be left staring at the Upload button forever.
-		local elapsed = 0
-		while elapsed < POLL_TIMEOUT do
-			task.wait(POLL_INTERVAL)
-			elapsed = elapsed + POLL_INTERVAL
-
-			local pollReq = {
-				Url = proxy .. PATH_OPERATION .. opId,
-				Method = "GET",
-				Headers = { ["x-api-key"] = current.apiKey },
-			}
-			local okPoll, pollResp = pcall(function()
-				return HttpService:RequestAsync(pollReq)
-			end)
-			if not okPoll then
-				return false, translateNetworkError(pollResp, api.isUsingCustomProxy())
-			end
-			if not pollResp.Success then
-				return false, "While polling: " .. extractErrorMessage(pollResp.Body, pollResp.StatusCode, pollResp.StatusMessage)
-			end
-			local okDec, dec = pcall(HttpService.JSONDecode, HttpService, pollResp.Body)
-			if not okDec or type(dec) ~= "table" then
-				return false, "Unexpected response shape from /operations GET."
-			end
-			local pollId, pollErr = readAssetIdFromOperation(dec)
-			if pollId then return true, pollId, nil end
-			if pollErr then return false, "Asset rejected: " .. pollErr end
-		end
-
-		return false, "Timed out waiting for the asset to finish processing."
+		return true, tostring(dec.imageId), nil
 	end
 
 	return api

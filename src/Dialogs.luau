@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "To upload icons, paste a Roblox Open Cloud API key (asset:write permission for your user or group) into Upload settings. That's the only required step: PixelForge routes the upload through our free hosted proxy.\n\nSecurity-conscious users can switch the proxy to a self-hosted Cloudflare Worker from the same dialog (the script is provided)."
+	body.Text = "To upload icons: paste a Roblox Open Cloud API key (asset:write) and your user/group id into Upload settings, and run the free PixelForge Uploader app on your computer (one click - the dialog has the download link). The plugin sends your icon to that app, which uploads it for you.\n\nCapturing and editing work without the app; you only need it to upload."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -528,7 +528,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
-	betaBody.Text = "Roblox blocks direct asset uploads from store plugins, so PixelForge sends icons via Open Cloud through our hosted Cloudflare Worker proxy. Just paste your asset:write API key in Upload settings; self-hosting the proxy is optional."
+	betaBody.Text = "Roblox doesn't let store plugins upload assets directly, so PixelForge hands the finished icon to a small free app you run on your computer (the PixelForge Uploader), which uploads it via Open Cloud. Paste your asset:write API key in Upload settings and grab the app there."
 	betaBody.Size = UDim2.new(1, 0, 0, 0)
 	betaBody.AutomaticSize = Enum.AutomaticSize.Y
 	betaBody.LayoutOrder = 2
@@ -684,31 +684,27 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	end)
 end
 
--- Public URL where the optional self-host proxy script lives. We do NOT embed
--- the worker source in the plugin itself: only the rare buyer who self-hosts
--- needs it, and the script is published separately (e.g. a GitHub gist) so the
--- shipped asset stays a small, ordinary Studio plugin. EDIT THIS to your live
--- published-script URL before release; the proxy-script dialog just points the
--- user here. The reference copy is `proxy/worker.js` at the repo root.
-local PROXY_SCRIPT_URL = "https://gist.github.com/juztripper/6bc8deb1bdd8b60cd875ae3db2e76c31"
+-- Public download page for the PixelForge Uploader app (the small local
+-- helper that performs the actual Open Cloud upload). EDIT THIS to your live
+-- release URL before shipping; the helper-setup dialog just points the user
+-- here. The app's source is in helper/ at the repo root.
+local HELPER_DOWNLOAD_URL = "https://github.com/juztripper/pixelforge-uploader/releases/latest"
 
--- Sub-dialog shown from Upload settings: walks the user through deploying
--- their own proxy. The worker source is NOT embedded in the plugin; this
--- dialog links out to the published script (PROXY_SCRIPT_URL), which the user
--- opens and copies in a browser.
-function Dialogs.showProxyScript(plugin, ui)
+-- Sub-dialog shown from Upload settings: links the user to the PixelForge
+-- Uploader app download and explains how to run it.
+function Dialogs.showHelperApp(plugin, ui)
 	local corner = ui.corner
 	local makeButton = ui.makeButton
 
-	local W, H = 560, 340
+	local W, H = 560, 360
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeProxyScript", info)
-	w.Title = "PixelForge - Self-host the upload proxy"
-	w.Name = "PixelForgeProxyScript"
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeHelperApp", info)
+	w.Title = "PixelForge - Uploader app"
+	w.Name = "PixelForgeHelperApp"
 
 	local bg = Instance.new("Frame")
 	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
@@ -735,7 +731,7 @@ function Dialogs.showProxyScript(plugin, ui)
 	title.TextColor3 = Color3.fromRGB(240, 240, 240)
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.TextWrapped = true
-	title.Text = "Host your own upload proxy (optional)"
+	title.Text = "Get the PixelForge Uploader app"
 	title.Size = UDim2.new(1, 0, 0, 0)
 	title.AutomaticSize = Enum.AutomaticSize.Y
 	title.LayoutOrder = 1
@@ -749,7 +745,7 @@ function Dialogs.showProxyScript(plugin, ui)
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploads are forwarded by a tiny Cloudflare Worker (free tier). Most buyers leave the proxy on \"PixelForge default\" and skip this. To run your own:\n\n1. Open the script link below and copy the worker source.\n2. Sign in at https://dash.cloudflare.com (free) -> Workers & Pages -> Create Worker.\n3. Edit code, paste the script, then Save and Deploy.\n4. Copy your worker URL and paste it into the \"Worker URL\" field on the previous screen."
+	intro.Text = "Uploading runs through a small free app on your own computer (like Rojo's local server). Capture and editing work without it; you only need it to upload.\n\n1. Open the download link below and grab the app for your OS.\n2. Run it - a window opens saying \"PixelForge Uploader is running\". Leave it open.\n3. Back in Studio, paste your API key + creator id here and hit Upload.\n\nThat's it. Your API key only ever goes from the app straight to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -761,14 +757,12 @@ function Dialogs.showProxyScript(plugin, ui)
 	linkLabel.TextSize = 12
 	linkLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
 	linkLabel.TextXAlignment = Enum.TextXAlignment.Left
-	linkLabel.Text = "Worker script:"
+	linkLabel.Text = "Download:"
 	linkLabel.Size = UDim2.new(1, 0, 0, 16)
 	linkLabel.LayoutOrder = 3
 	linkLabel.Parent = bg
 
-	-- Selectable, read-only URL the user copies and opens in a browser. The
-	-- script lives outside the plugin so the shipped asset carries no embedded
-	-- worker source.
+	-- Selectable, read-only URL the user copies and opens in a browser.
 	local urlBox = Instance.new("TextBox")
 	urlBox.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 	urlBox.BorderSizePixel = 0
@@ -776,7 +770,7 @@ function Dialogs.showProxyScript(plugin, ui)
 	urlBox.Font = Enum.Font.Code
 	urlBox.TextSize = 12
 	urlBox.TextXAlignment = Enum.TextXAlignment.Left
-	urlBox.Text = PROXY_SCRIPT_URL
+	urlBox.Text = HELPER_DOWNLOAD_URL
 	urlBox.ClearTextOnFocus = false
 	urlBox.TextEditable = false
 	urlBox.ClipsDescendants = true
@@ -814,7 +808,7 @@ function Dialogs.showProxyScript(plugin, ui)
 		urlBox.CursorPosition = #urlBox.Text + 1
 		urlBox.SelectionStart = 1
 		if setclipboard then
-			pcall(setclipboard, PROXY_SCRIPT_URL)
+			pcall(setclipboard, HELPER_DOWNLOAD_URL)
 		end
 	end)
 
@@ -828,14 +822,13 @@ function Dialogs.showProxyScript(plugin, ui)
 	end)
 end
 
--- Upload settings dialog. Three cards (API key, Creator, Proxy mode) inside
+-- Upload settings dialog. Three cards (API key, Creator, Uploader app) inside
 -- a scrolling body, with a live status banner up top and a fixed action row
 -- at the bottom. The banner is the user's at-a-glance readiness check: it
 -- shows missing-X amber while fields are empty/invalid and flips to a green
--- "Ready" once everything required is set. Proxy mode is a hybrid: the
--- bundled DEFAULT_PROXY_URL covers most buyers; switching the cycle to
--- "Custom" reveals a Worker URL field plus a "Show proxy script" sub-dialog
--- for buyers who want to self-host.
+-- "Ready" once everything required is set. The Uploader-app card explains the
+-- local helper, links to the download, has an optional port field, and a
+-- "Check connection" button that pings the app.
 --
 -- `opts.initial` seeds the form (current config from OpenCloud.getConfig).
 -- `opts.onSave` is called with the new config dict and is responsible for
@@ -843,10 +836,13 @@ end
 -- `opts.getStudioUserId` returns the Studio user's UserId (via
 -- StudioService:GetUserId() in init.server.luau) so "Use my Studio account"
 -- can auto-fill the field for the common case.
+-- `opts.pingHelper` returns true iff the local Uploader app is answering on
+-- the saved port (OpenCloud.pingHelper); used for the live status indicator.
 function Dialogs.showUploadSettings(plugin, ui, opts: {
-	initial: { apiKey: string, creatorType: string, creatorId: string, proxyUrl: string },
-	onSave: ({ apiKey: string, creatorType: string, creatorId: string, proxyUrl: string }) -> (),
+	initial: { apiKey: string, creatorType: string, creatorId: string, port: string },
+	onSave: ({ apiKey: string, creatorType: string, creatorId: string, port: string }) -> (),
 	getStudioUserId: (() -> number?)?,
+	pingHelper: (() -> boolean)?,
 })
 	local corner = ui.corner
 	local stroke = ui.stroke
@@ -892,8 +888,8 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	-- ===== Top-level layout =====
 	-- The body is a ScrollingFrame sized to fill the space between the banner
 	-- (top, fixed) and the action row (bottom, fixed). Cards grow as needed
-	-- (Custom proxy mode is taller than Default); if the dialog is squashed
-	-- the user can still scroll to reach Save.
+	-- as content needs; if the dialog is squashed the user can still scroll to
+	-- reach Save.
 
 	local banner = Instance.new("Frame")
 	banner.BackgroundColor3 = WARN_BG
@@ -1069,7 +1065,7 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	-- factories below in natural top-to-bottom order without a chicken-
 	-- and-egg between "widget references" and "behaviour over widgets".
 	local refreshIdLabel: () -> ()
-	local refreshProxyMode: () -> ()
+	local refreshHelper: () -> ()
 	local refreshBanner: () -> ()
 
 	-- ===== Card 2: Creator =====
@@ -1118,66 +1114,56 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	useMineBtn.TextSize = 12
 	useMineBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 
-	-- ===== Card 3: Proxy mode (advanced) =====
-	local proxyCard = makeCardInline("UPLOAD PROXY  (advanced)", 3)
+	-- ===== Card 3: Uploader app =====
+	local helperCard = makeCardInline("UPLOADER APP", 3)
 
-	makeWrappedText(proxyCard, "Uploads are forwarded through a small Cloudflare Worker (free tier). Most buyers can leave this on \"PixelForge default\" and ignore it.", LABEL_BRIGHT, 1)
+	makeWrappedText(helperCard, "Uploading runs through a small free app on your computer (like Rojo's local server). Capture & edit work without it; only Upload needs it running.", LABEL_BRIGHT, 1)
 
-	local initialProxyIsCustom = (opts.initial.proxyUrl ~= "")
-	local proxyCycle = makeCycle(proxyCard, {
-		label = "Mode",
-		options = { "PixelForge default", "Custom" },
-		default = if initialProxyIsCustom then "Custom" else "PixelForge default",
-		onChange = function()
-			refreshProxyMode()
-			refreshBanner()
-		end,
-	})
-	proxyCycle.frame.LayoutOrder = 2
+	-- Live status line; updated by refreshHelper via opts.pingHelper.
+	local helperStatus = makeWrappedText(helperCard, "Checking for the app…", LABEL_DIM, 2, 12)
 
-	-- Status line under the cycle, sized to wrap. Its content swaps depending
-	-- on mode: friendly note when default, hint to paste a URL when custom.
-	local proxyModeNote = makeWrappedText(proxyCard, "", LABEL_DIM, 3, 11)
+	local helperRow = Instance.new("Frame")
+	helperRow.BackgroundTransparency = 1
+	helperRow.Size = UDim2.new(1, 0, 0, 30)
+	helperRow.LayoutOrder = 3
+	helperRow.Parent = helperCard
 
-	local customRow = Instance.new("Frame")
-	customRow.BackgroundTransparency = 1
-	customRow.Size = UDim2.new(1, 0, 0, 0)
-	customRow.AutomaticSize = Enum.AutomaticSize.Y
-	customRow.LayoutOrder = 4
-	customRow.Parent = proxyCard
+	local helperList = Instance.new("UIListLayout")
+	helperList.FillDirection = Enum.FillDirection.Horizontal
+	helperList.Padding = UDim.new(0, 8)
+	helperList.SortOrder = Enum.SortOrder.LayoutOrder
+	helperList.Parent = helperRow
 
-	local customList = Instance.new("UIListLayout")
-	customList.Padding = UDim.new(0, 6)
-	customList.SortOrder = Enum.SortOrder.LayoutOrder
-	customList.Parent = customRow
-
-	local customUrlLabel = Instance.new("TextLabel")
-	customUrlLabel.BackgroundTransparency = 1
-	customUrlLabel.Font = Enum.Font.Gotham
-	customUrlLabel.TextSize = 12
-	customUrlLabel.TextColor3 = LABEL_MUTED
-	customUrlLabel.TextXAlignment = Enum.TextXAlignment.Left
-	customUrlLabel.Text = "Worker URL"
-	customUrlLabel.Size = UDim2.new(1, 0, 0, 16)
-	customUrlLabel.LayoutOrder = 1
-	customUrlLabel.Parent = customRow
-
-	local proxyBox = makeTextBox(opts.initial.proxyUrl, customRow, 100)
-	proxyBox.Size = UDim2.new(1, 0, 0, 28)
-	proxyBox.LayoutOrder = 2
-	proxyBox.PlaceholderText = "https://your-worker.<your-subdomain>.workers.dev"
-	proxyBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-	proxyBox.TextSize = 12
-	padTextBox(proxyBox)
-
-	local showScriptBtn = makeButton("Show proxy script", customRow)
-	showScriptBtn.Size = UDim2.new(0, 200, 0, 28)
-	showScriptBtn.LayoutOrder = 3
-	showScriptBtn.TextSize = 12
-	showScriptBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
-	showScriptBtn.MouseButton1Click:Connect(function()
-		Dialogs.showProxyScript(plugin, ui)
+	local getAppBtn = makeButton("Get the app", helperRow)
+	getAppBtn.Size = UDim2.new(0, 150, 0, 28)
+	getAppBtn.LayoutOrder = 1
+	getAppBtn.TextSize = 12
+	getAppBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+	getAppBtn.MouseButton1Click:Connect(function()
+		Dialogs.showHelperApp(plugin, ui)
 	end)
+
+	local checkBtn = makeButton("Check connection", helperRow)
+	checkBtn.Size = UDim2.new(0, 170, 0, 28)
+	checkBtn.LayoutOrder = 2
+	checkBtn.TextSize = 12
+	checkBtn.BackgroundColor3 = Color3.fromRGB(80, 84, 100)
+	checkBtn.MouseButton1Click:Connect(function()
+		helperStatus.Text = "Checking…"
+		task.defer(function() refreshHelper() end)
+	end)
+
+	-- Advanced: only needed if the user changed the app's port.
+	local portLabel = makeWrappedText(helperCard, "Port (advanced) - leave blank unless you changed it in the app:", LABEL_MUTED, 4, 11)
+	portLabel.LayoutOrder = 4
+
+	local portBox = makeTextBox(opts.initial.port, helperCard, 100)
+	portBox.Size = UDim2.new(0, 140, 0, 28)
+	portBox.LayoutOrder = 5
+	portBox.PlaceholderText = "34890"
+	portBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
+	portBox.TextSize = 12
+	padTextBox(portBox)
 
 	-- ===== Status banner logic =====
 	-- Re-evaluated whenever any input changes. Walks the fields in order so
@@ -1199,8 +1185,6 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	refreshBanner = function()
 		local key = keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
 		local id = idBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-		local mode = proxyCycle.getValue()
-		local proxy = proxyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
 		if key == "" then
 			setBanner(false, "Paste your Roblox Open Cloud API key.")
 			return
@@ -1213,12 +1197,7 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 			setBanner(false, "Creator ID must be numeric.")
 			return
 		end
-		if mode == "Custom" and proxy == "" then
-			setBanner(false, "Paste your worker URL or switch the proxy back to PixelForge default.")
-			return
-		end
-		local via = if mode == "Custom" then "your custom Cloudflare Worker" else "the PixelForge hosted proxy"
-		setBanner(true, "Ready. Uploads will go through " .. via .. ".")
+		setBanner(true, "Ready. Start the PixelForge Uploader app, then capture and Upload.")
 	end
 
 	refreshIdLabel = function()
@@ -1230,17 +1209,26 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 		idBox.Size = if userMode then UDim2.new(1, -170, 0, 28) else UDim2.new(1, 0, 0, 28)
 	end
 
-	refreshProxyMode = function()
-		local custom = proxyCycle.getValue() == "Custom"
-		customRow.Visible = custom
-		proxyModeNote.Text = if custom
-			then "Paste your worker URL below. Click \"Show proxy script\" to see the script you need to deploy."
-			else "Using the PixelForge-hosted Cloudflare Worker. No setup needed; works out of the box."
+	-- Pings the local Uploader app (on the saved port) and reflects it in the
+	-- status line. Not run on every keystroke - only on open and Check.
+	refreshHelper = function()
+		local running = false
+		local ping = opts.pingHelper
+		if ping then
+			local ok, res = pcall(ping)
+			running = ok and res == true
+		end
+		if running then
+			helperStatus.Text = "App detected and running. You're good to upload."
+			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
+		else
+			helperStatus.Text = "App not detected. Click \"Get the app\", run it, then \"Check connection\"."
+			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
+		end
 	end
 
 	keyBox.FocusLost:Connect(refreshBanner)
 	idBox.FocusLost:Connect(refreshBanner)
-	proxyBox.FocusLost:Connect(refreshBanner)
 
 	useMineBtn.MouseButton1Click:Connect(function()
 		local fn = opts.getStudioUserId
@@ -1252,10 +1240,11 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 		end
 	end)
 
-	-- Initial paint.
+	-- Initial paint. Defer the helper ping so the dialog shows instantly and
+	-- the (possibly slow) localhost request doesn't block the first frame.
 	refreshIdLabel()
-	refreshProxyMode()
 	refreshBanner()
+	task.defer(function() refreshHelper() end)
 
 	-- ===== Action row =====
 
@@ -1271,17 +1260,13 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	saveBtn.Size = UDim2.new(0, 160, 0, 36)
 	saveBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	saveBtn.MouseButton1Click:Connect(function()
-		-- Default proxy mode persists as proxyUrl = "" (the convention in
-		-- OpenCloud.luau for "use the bundled default"). Custom mode persists
-		-- whatever the user pasted.
-		local effectiveProxy = if proxyCycle.getValue() == "Custom"
-			then (proxyBox.Text:gsub("^%s+", ""):gsub("%s+$", ""))
-			else ""
+		-- Blank port persists as "" (OpenCloud.luau falls back to the default
+		-- port); a value lets a user who changed the app's port match it.
 		local cfg = {
 			apiKey = (keyBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
 			creatorType = if cycle.getValue() == "Group" then "group" else "user",
 			creatorId = (idBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
-			proxyUrl = effectiveProxy,
+			port = (portBox.Text:gsub("^%s+", ""):gsub("%s+$", "")),
 		}
 		opts.onSave(cfg)
 		w:Destroy()

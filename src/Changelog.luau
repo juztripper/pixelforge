@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.1.2"
+Changelog.VERSION = "1.1.3"
 
 export type Entry = {
 	version: string,
@@ -17,30 +17,13 @@ export type Entry = {
 
 Changelog.ENTRIES = {
 	{
-		version = "1.1.2",
+		version = "1.1.3",
 		date = "2026-05-23",
 		changes = {
-			"Upload integration cleanup. The optional self-host proxy script now lives at a link (opened from Upload settings) instead of being bundled inside the plugin. Nothing changes for default-proxy users; how you capture, edit, and upload is identical.",
-		},
-	},
-	{
-		version = "1.1.1",
-		date = "2026-05-23",
-		changes = {
-			"Compliance fix for the Creator Store: removed the prohibited InsertService:LoadAsset call that got the plugin disabled (\"Misusing Roblox Systems\").",
-			"Uploads now create an Image asset directly instead of a Decal, so the id PixelForge gives you is already the Image id you paste into ImageLabel.Image -- no more Decal-vs-Image mismatch and no resolution step. Nothing changes for your setup: asset:write is still the only API key scope required, and the proxy is unchanged.",
-		},
-	},
-	{
-		version = "1.1.0",
-		date = "2026-05-23",
-		changes = {
-			"Upload to Roblox now works on Creator-Store installs. PixelForge encodes your icon as PNG and sends it to the Open Cloud Assets API through a small Cloudflare Worker proxy.",
-			"Default upload uses the PixelForge-hosted proxy: you only need to paste an asset:write API key and confirm your user or group id. The new Upload settings dialog walks you through getting the key and shows a live readiness banner.",
-			"Library now shows the underlying Image asset id (what you actually paste into ImageLabel.Image) instead of the Decal wrapper id. The Decal id is still accessible via Copy Decal ID in the row's ⋯ menu for the rare case you need the wrapper. Thumbnails render via rbxthumb:// so they work consistently across both old and new uploads.",
-			"Security-conscious users can switch the proxy to a self-hosted Cloudflare Worker from the same dialog, with a link to the worker script.",
-			"Welcome dialog points new installs at the one-step setup instead of the old Studio Beta toggle.",
-			"Local-installed plugins with the CreateAssetAsync Studio Beta enabled still work without any Open Cloud configuration as a dev-only fallback.",
+			"Upload to Roblox: capture an icon and send it straight to your account or group via Open Cloud. Uploads run through the free PixelForge Uploader app you run on your own computer (download link in Upload settings) - the same local-helper approach tools like Rojo use.",
+			"Setup is two fields: paste an Open Cloud API key (asset:write) and your user/group id in Upload settings. A live banner shows when you're ready and a Check button confirms the Uploader app is running.",
+			"Uploaded icons go to the Library with the Image id you paste straight into ImageLabel.Image.",
+			"Locally-installed copies with the CreateAssetAsync Studio Beta enabled can still upload without the app, as a fallback.",
 		},
 	},
 	{
