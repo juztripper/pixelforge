@@ -9,7 +9,8 @@
     "build": "npm run build-win && npm run build-mac",
     "build-win": "pkg src.js --targets node18-win-x64 --output dist/PixelForgeUploader-win-x64.exe",
     "build-mac": "pkg src.js --targets node18-macos-arm64 --output dist/PixelForgeUploader-macos-arm64",
-    "build-mac-x64": "pkg src.js --targets node18-macos-x64 --output dist/PixelForgeUploader-macos-x64"
+    "build-mac-x64": "pkg src.js --targets node18-macos-x64 --output dist/PixelForgeUploader-macos-x64",
+    "dist": "npm run build && npm run build-mac-x64 && bash package-macos.sh"
   },
   "pkg": {
     "outputPath": "dist"

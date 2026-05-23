@@ -15,9 +15,16 @@ key lives only here, never in the plugin.
 
 ## Run it
 
-**Option A - prebuilt app (recommended):** download the release for your OS and
-run it. On first launch it asks for your Open Cloud API key and creator id, then
-opens a window saying "PixelForge Uploader is running". Leave it open while you
+**Option A - prebuilt app (recommended):**
+
+- **Windows:** download `PixelForgeUploader-win-x64.exe` and double-click it. If
+  Windows shows a blue "protected your PC" box, click "More info" -> "Run anyway".
+- **macOS:** download the `.zip` for your chip (Apple Silicon = arm64, Intel =
+  x64), unzip it, and double-click **Start PixelForge Uploader**. The first time,
+  macOS asks if you're sure you want to open it - click Open.
+
+A window opens saying "PixelForge Uploader is running". On first launch it asks
+for your Open Cloud API key and creator id. Leave the window open while you
 upload; close it when you're done.
 
 **Option B - from source (needs Node.js 18+):**
@@ -51,17 +58,24 @@ The plugin sends the raw pixels here; this app encodes the PNG, uploads it via
 Open Cloud, and hands the Image id back to the plugin. The default port is
 `34890` (override with `PIXELFORGE_PORT`).
 
-## Build single-file binaries
+## Build the release files
 
 ```
 cd helper
-npm install      # installs pkg (dev dependency only)
-npm run build    # outputs dist/ binaries: Windows x64 + macOS arm64
+npm install     # installs pkg (dev dependency only)
+npm run dist    # builds the binaries AND zips the macOS launchers
 ```
 
-For an Intel-Mac (x64) binary you need Rosetta (`softwareupdate --install-rosetta`),
-then `npm run build-mac-x64`. Intel-Mac users without a binary can just run
-`node src.js`.
+`npm run dist` produces in `dist/`:
+
+- `PixelForgeUploader-win-x64.exe` - ship as-is.
+- `PixelForgeUploader-macOS-arm64.zip` / `-x64.zip` - each holds the binary plus
+  a double-clickable "Start PixelForge Uploader.command" launcher (the launcher
+  clears macOS's quarantine and runs the binary, so a bare download "just works").
+
+The macOS x64 build needs Rosetta (`softwareupdate --install-rosetta`). Ship the
+`.zip`s for macOS, not the bare binaries - macOS won't run an unsigned bare
+executable on double-click.
 
 No runtime dependencies - plain Node `http`/`https`/`zlib`. Your API key only
 ever goes from this app directly to `apis.roblox.com`.
