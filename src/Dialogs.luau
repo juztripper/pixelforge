@@ -1095,7 +1095,7 @@ function Dialogs.showUploadSettings(plugin, ui, opts: {
 	local keyBox = makeTextBox(opts.initial.apiKey, apiCard, 100)
 	keyBox.Size = UDim2.new(1, 0, 0, 28)
 	keyBox.LayoutOrder = 2
-	keyBox.PlaceholderText = "Paste your asset:write API key here"
+	keyBox.PlaceholderText = "Paste your API key here"
 	keyBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
 	keyBox.TextSize = 12
 	padTextBox(keyBox)

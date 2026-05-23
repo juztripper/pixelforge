@@ -19,19 +19,17 @@ local Library = {}
 
 export type Item = {
 	id: number,
-	-- The asset id the user should use in their game. For uploads via
-	-- CreateAssetAsync this is the Image asset id. For uploads via Open
-	-- Cloud (which creates Decals), this is the underlying Image asset id
-	-- resolved from the Decal via InsertService:LoadAsset; if the resolve
-	-- fails we fall back to the Decal id so the user has _something_.
+	-- The Image asset id the user pastes into ImageLabel.Image. Open Cloud
+	-- uploads with assetType = "Image", so this is the id Roblox returns
+	-- directly; CreateAssetAsync (dev-local fallback) also yields the Image id.
 	assetId: string,
 	name: string,
 	folderId: number?,
 	createdAt: number,
-	-- Present only for Open Cloud uploads where the Decal id and the
-	-- underlying Image id are distinct. Surfaced in the row's kebab menu so
-	-- users who want the Decal wrapper (e.g. for Decal Instance.Texture)
-	-- can copy it.
+	-- Legacy field: older versions uploaded as a Decal and stored its wrapper
+	-- id here when it differed from the Image id. New uploads are Images, so
+	-- this is nil; kept only so library entries saved by older versions still
+	-- load and still expose "Copy Decal ID" in the kebab.
 	decalId: string?,
 }
 

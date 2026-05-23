@@ -1960,9 +1960,10 @@ uploadButton.MouseButton1Click:Connect(function()
 		end
 
 		-- assetId is what the user copies into ImageLabel.Image (the Image
-		-- asset id). decalId is the Open Cloud Decal wrapper id, only set
-		-- when the two are distinct (i.e. Open Cloud path with successful
-		-- LoadAsset resolution); CreateAssetAsync path passes nil.
+		-- asset id). Both upload paths now yield the Image id directly (Open
+		-- Cloud uploads as assetType="Image"; CreateAssetAsync returns it too),
+		-- so decalId is always nil here -- the param is kept only so older
+		-- Library entries that stored a separate Decal id still round-trip.
 		local function onSuccess(assetId: string, viaLabel: string, decalId: string?)
 			finishUI()
 			setResult(assetId)

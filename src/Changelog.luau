@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.1.0"
+Changelog.VERSION = "1.1.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,14 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.1.1",
+		date = "2026-05-23",
+		changes = {
+			"Compliance fix for the Creator Store: removed the prohibited InsertService:LoadAsset call that got the plugin disabled (\"Misusing Roblox Systems\").",
+			"Uploads now create an Image asset directly instead of a Decal, so the id PixelForge gives you is already the Image id you paste into ImageLabel.Image -- no more Decal-vs-Image mismatch and no resolution step. Nothing changes for your setup: asset:write is still the only API key scope required, and the proxy is unchanged.",
+		},
+	},
 	{
 		version = "1.1.0",
 		date = "2026-05-23",
