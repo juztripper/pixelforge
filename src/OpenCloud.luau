@@ -51,6 +51,24 @@ local function normalizePort(s: string): string
 	return s
 end
 
+-- HttpService REJECTS header values containing '%' (and control / non-ASCII
+-- bytes) - "Header ... has unallowed character % in value". So we can't put a
+-- URL-encoded name/description in a header. Send them as plain text, stripped
+-- to printable ASCII minus '%'. This is also a no-op through the helper's
+-- decodeURIComponent (a '%'-free string decodes to itself), so it stays
+-- compatible with the already-published Uploader app.
+local function headerSafe(s: string?): string
+	s = s or ""
+	local out = {}
+	for i = 1, #s do
+		local b = string.byte(s, i)
+		if b >= 32 and b <= 126 and b ~= 37 then -- printable ASCII, not '%'
+			out[#out + 1] = string.char(b)
+		end
+	end
+	return table.concat(out)
+end
+
 -- HttpService:RequestAsync errors come back as raw Roblox strings. The common
 -- case here is "the user hasn't started the Uploader app", so lead with that.
 local function translateNetworkError(raw: any): string
@@ -176,8 +194,8 @@ function OpenCloud.create(plugin: Plugin, settingKey: string)
 				["x-pf-api-key"] = current.apiKey,
 				["x-pf-creator-type"] = current.creatorType,
 				["x-pf-creator-id"] = current.creatorId,
-				["x-pf-name"] = HttpService:UrlEncode(opts.name or "Icon"),
-				["x-pf-description"] = HttpService:UrlEncode(opts.description or ""),
+				["x-pf-name"] = headerSafe(opts.name or "Icon"),
+				["x-pf-description"] = headerSafe(opts.description or ""),
 			},
 			Body = pngBytes,
 		}
