@@ -1917,8 +1917,8 @@ end)
 --
 --   1. Open Cloud (preferred, required for Creator-Store installs):
 --      encode the full-res RGBA buffer to PNG (png-luau, pure Luau) and
---      POST to apis.roblox.com/assets/v1/assets via HttpService. Selected
---      whenever the user has configured an API key + creator id.
+--      POST it to the Open Cloud Assets API through the configured proxy.
+--      Selected whenever the user has configured an API key + creator id.
 --
 --   2. CreateAssetAsync (legacy, local-installed dev only): the original
 --      EditableImage wrapper-juggling path. Still around because users on
