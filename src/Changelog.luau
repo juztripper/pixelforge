@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.2.0"
+Changelog.VERSION = "1.2.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,13 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.2.1",
+		date = "2026-05-24",
+		changes = {
+			"Clearer upload errors: if a direct upload can't run, the status bar now tells you how to fix it (turn on the Studio Beta setting, or start the PixelForge Uploader app) instead of showing a raw error message.",
+		},
+	},
 	{
 		version = "1.2.0",
 		date = "2026-05-23",

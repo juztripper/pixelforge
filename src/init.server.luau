@@ -1906,8 +1906,9 @@ end)
 --      a locally installed plugin with the Studio Beta enabled can keep
 --      uploading without the app.
 --
--- If CreateAssetAsync fails with the store-plugin block, the status bar
--- nudges the user toward Upload settings.
+-- If CreateAssetAsync is unavailable (store-plugin block, or local install
+-- without the Studio Beta), the status bar nudges the user toward Upload
+-- settings instead of echoing the raw Roblox error.
 -- =====================================================================
 
 uploadButton.MouseButton1Click:Connect(function()
@@ -2051,13 +2052,19 @@ uploadButton.MouseButton1Click:Connect(function()
 		if not ok then
 			finishUI()
 			local errStr = table.concat(errors, " | ")
-			-- Specific guidance for the Creator-Store block: point at the
-			-- Uploader so the user has a clear next step instead of a
-			-- copy-pasted Roblox error.
+			-- The direct path fails in two distinct ways, with different fixes:
+			--   * Store installs get "...from store plugins yet" -- the Beta
+			--     toggle does nothing for them, so point only at the Uploader.
+			--   * Local installs without the Studio Beta get "...are not
+			--     available yet" -- enabling the Beta fixes the direct path, so
+			--     offer that first, then the Uploader as the no-Beta route.
+			-- Anything else falls through to the raw error for diagnosis.
 			if string.find(errStr, "store plugins", 1, true)
 				or string.find(errStr, "not be used from store", 1, true)
 			then
-				setStatus("CreateAssetAsync is blocked for store plugins. Open \"Upload settings\" and run the PixelForge Uploader (one command).", true)
+				setStatus("Couldn't upload directly. Open \"Upload settings\" and run the PixelForge Uploader app, then try again.", true)
+			elseif string.find(errStr, "not available", 1, true) then
+				setStatus("Direct upload is off. Enable File → Beta Features → \"Allow CreateAssetAsync to be used in Studio\" and restart Studio, or run the PixelForge Uploader app (Upload settings).", true)
 			else
 				setStatus("Upload failed: " .. errStr, true)
 			end
