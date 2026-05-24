@@ -134,7 +134,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
 	-- resize, but min == initial prevents the user from shrinking it.
-	local W, H = 480, 290
+	local W, H = 480, 370
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
@@ -218,7 +218,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 	heading.TextXAlignment = Enum.TextXAlignment.Left
 	heading.TextWrapped = true
-	heading.Text = "One-time setup: connect Open Cloud"
+	heading.Text = "Optional, but highly recommended: the Uploader"
 	heading.Size = UDim2.new(1, 0, 0, 0)
 	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.Parent = card
@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you run a small free tool with one command (see Upload settings; it needs Node.js). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
+	body.Text = "Capturing and editing work right away. You don't need anything else to use PixelForge.\n\nFor the best experience we strongly recommend the free PixelForge Uploader: one click sends a finished icon straight to Roblox, or saves a clean PNG, with nothing left behind. It runs with one command (see Upload settings; needs Node.js) and asks for your Open Cloud key just once.\n\nNo Uploader? You can still save icons as files with a couple of manual steps."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -686,7 +686,7 @@ end
 
 -- Terminal command that runs the PixelForge Uploader (published to npm;
 -- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
--- if you publish under a different npm name. The app's source is in helper/.
+-- if you publish under a different npm name. The server's source is in helper/.
 local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
 -- The single upload-setup dialog: explains the local Uploader, shows the
@@ -747,7 +747,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading uses a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
+	intro.Text = "Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload or Save PNG to disk.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -785,7 +785,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	corner(urlBox, 4)
 	urlBox.Parent = bg
 
-	-- Live status: pings the app and reflects whether it's running.
+	-- Live status: pings the server and reflects whether it's running.
 	local helperStatus = Instance.new("TextLabel")
 	helperStatus.BackgroundTransparency = 1
 	helperStatus.Font = Enum.Font.Gotham
@@ -806,7 +806,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 			running = ok and res == true
 		end
 		if running then
-			helperStatus.Text = "Uploader is running. You're good to upload."
+			helperStatus.Text = "Uploader is running. You're good to upload or save PNGs."
 			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
 		else
 			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
@@ -864,6 +864,181 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 
 	-- Defer the first ping so the dialog appears instantly.
 	task.defer(refreshStatus)
+end
+
+
+-- Steps for the in-Studio "Export Selection" fallback (no Uploader needed). The
+-- export object has already been created + selected by the caller. `opts`:
+--   onRemove()      -- delete the export object from ServerStorage
+--   onUseUploader() -- open the Uploader dialog (the easier, one-click path)
+function Dialogs.showManualExport(plugin, ui, opts: { onRemove: (() -> ())?, onUseUploader: (() -> ())?, firstRun: boolean? }?)
+	local corner = ui.corner
+	local stroke = ui.stroke
+	local makeButton = ui.makeButton
+	opts = opts or {}
+	local firstRun = opts.firstRun == true
+
+	-- The first-run banner adds height; give it room.
+	local W, H = 560, firstRun and 340 or 280
+	local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, true, W, H, W, H)
+	local w = plugin:CreateDockWidgetPluginGui("PixelForgeManualExport", info)
+	w.Title = "PixelForge - Save as a file"
+	w.Name = "PixelForgeManualExport"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 16)
+	pad.PaddingBottom = UDim.new(0, 16)
+	pad.PaddingLeft = UDim.new(0, 18)
+	pad.PaddingRight = UDim.new(0, 18)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 10)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 16
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextWrapped = true
+	title.Text = "Save as a file (no Uploader needed)"
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	-- First time only: explain why running the Uploader is the better path.
+	if firstRun then
+		local banner = Instance.new("Frame")
+		banner.BackgroundColor3 = Color3.fromRGB(40, 38, 32)
+		banner.BorderSizePixel = 0
+		banner.Size = UDim2.new(1, 0, 0, 0)
+		banner.AutomaticSize = Enum.AutomaticSize.Y
+		banner.LayoutOrder = 2
+		corner(banner, 6)
+		stroke(banner, Color3.fromRGB(200, 160, 70), 1)
+		banner.Parent = bg
+
+		local bpad = Instance.new("UIPadding")
+		bpad.PaddingTop = UDim.new(0, 10); bpad.PaddingBottom = UDim.new(0, 10)
+		bpad.PaddingLeft = UDim.new(0, 12); bpad.PaddingRight = UDim.new(0, 12)
+		bpad.Parent = banner
+
+		local blist = Instance.new("UIListLayout")
+		blist.Padding = UDim.new(0, 4)
+		blist.SortOrder = Enum.SortOrder.LayoutOrder
+		blist.Parent = banner
+
+		local bhead = Instance.new("TextLabel")
+		bhead.BackgroundTransparency = 1
+		bhead.Font = Enum.Font.GothamBold
+		bhead.TextSize = 13
+		bhead.TextColor3 = Color3.fromRGB(220, 180, 100)
+		bhead.TextXAlignment = Enum.TextXAlignment.Left
+		bhead.TextWrapped = true
+		bhead.Text = "The PixelForge Uploader isn't running"
+		bhead.Size = UDim2.new(1, 0, 0, 0)
+		bhead.AutomaticSize = Enum.AutomaticSize.Y
+		bhead.LayoutOrder = 1
+		bhead.Parent = banner
+
+		local bbody = Instance.new("TextLabel")
+		bbody.BackgroundTransparency = 1
+		bbody.Font = Enum.Font.Gotham
+		bbody.TextSize = 12
+		bbody.TextColor3 = Color3.fromRGB(220, 220, 230)
+		bbody.TextXAlignment = Enum.TextXAlignment.Left
+		bbody.TextYAlignment = Enum.TextYAlignment.Top
+		bbody.TextWrapped = true
+		bbody.Text = "It's the recommended way to get icons out: one click saves a clean PNG (or uploads straight to Roblox) with no extra files and nothing left in your place. Set it up under Upload settings; it's a one-time, one-command setup.\n\nYou don't have it running now, so the steps below export the icon using Studio alone."
+		bbody.Size = UDim2.new(1, 0, 0, 0)
+		bbody.AutomaticSize = Enum.AutomaticSize.Y
+		bbody.LayoutOrder = 2
+		bbody.Parent = banner
+	end
+
+	local steps = Instance.new("TextLabel")
+	steps.BackgroundTransparency = 1
+	steps.Font = Enum.Font.Gotham
+	steps.TextSize = 12
+	steps.TextColor3 = Color3.fromRGB(220, 220, 230)
+	steps.TextXAlignment = Enum.TextXAlignment.Left
+	steps.TextYAlignment = Enum.TextYAlignment.Top
+	steps.TextWrapped = true
+	steps.Text = "Your icon is ready in the Explorer, under ServerStorage → __PIXELFORGE, and it's already selected.\n\nTo save it as a PNG:\n1. In the Explorer, right-click the selected object.\n2. Choose \"Export Selection\" and save it as a .obj file, wherever you like.\n3. Your transparent PNG is the file ending in _diff.png, in that same folder. (You can ignore the .obj and .mtl files.)\n\nClick \"Remove object\" below when you're done, so it doesn't get saved into your place."
+	steps.Size = UDim2.new(1, 0, 0, 0)
+	steps.AutomaticSize = Enum.AutomaticSize.Y
+	steps.LayoutOrder = 3
+	steps.Parent = bg
+
+	local note = Instance.new("TextLabel")
+	note.BackgroundTransparency = 1
+	note.Font = Enum.Font.GothamMedium
+	note.TextSize = 12
+	note.TextColor3 = Color3.fromRGB(150, 200, 160)
+	note.TextXAlignment = Enum.TextXAlignment.Left
+	note.TextYAlignment = Enum.TextYAlignment.Top
+	note.TextWrapped = true
+	note.Text = "Tip: the PixelForge Uploader saves a clean PNG in one click, with no extra files and nothing left in your place. This file route is only here for when you'd rather not run it."
+	note.Size = UDim2.new(1, 0, 0, 0)
+	note.AutomaticSize = Enum.AutomaticSize.Y
+	note.LayoutOrder = 4
+	-- On first run the banner already makes the case for the Uploader, so skip
+	-- the smaller tip to avoid repeating it.
+	if not firstRun then
+		note.Parent = bg
+	end
+
+	local actionRow = Instance.new("Frame")
+	actionRow.BackgroundTransparency = 1
+	actionRow.Size = UDim2.new(1, 0, 0, 36)
+	actionRow.LayoutOrder = 5
+	actionRow.Parent = bg
+
+	local actionList = Instance.new("UIListLayout")
+	actionList.FillDirection = Enum.FillDirection.Horizontal
+	actionList.Padding = UDim.new(0, 10)
+	actionList.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	actionList.SortOrder = Enum.SortOrder.LayoutOrder
+	actionList.Parent = actionRow
+
+	local uploaderBtn = makeButton("Upload settings", actionRow)
+	uploaderBtn.LayoutOrder = 1
+	uploaderBtn.Size = UDim2.new(0, 140, 0, 32)
+	uploaderBtn.TextSize = 12
+	uploaderBtn.BackgroundColor3 = Color3.fromRGB(80, 84, 100)
+	uploaderBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+		if opts.onUseUploader then opts.onUseUploader() end
+	end)
+
+	local removeBtn = makeButton("Remove object", actionRow)
+	removeBtn.LayoutOrder = 2
+	removeBtn.Size = UDim2.new(0, 150, 0, 32)
+	removeBtn.TextSize = 12
+	removeBtn.BackgroundColor3 = Color3.fromRGB(150, 90, 80)
+	removeBtn.MouseButton1Click:Connect(function()
+		if opts.onRemove then opts.onRemove() end
+		w:Destroy()
+	end)
+
+	local closeBtn = makeButton("Close", actionRow)
+	closeBtn.LayoutOrder = 3
+	closeBtn.Size = UDim2.new(0, 90, 0, 32)
+	closeBtn.TextSize = 12
+	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	closeBtn.MouseButton1Click:Connect(function()
+		w:Destroy()
+	end)
 end
 
 

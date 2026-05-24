@@ -14,6 +14,8 @@
 --     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
 --     body:    raw RGBA bytes (width*height*4)
 --   -> 200 { imageId } | { error }
+--   POST http://localhost:34890/save  (same headers + body)
+--   -> 200 { path }    | { error }    -- writes a PNG to disk instead
 --   GET /ping detects whether the Uploader is running.
 
 local HttpService = game:GetService("HttpService")
@@ -95,6 +97,39 @@ function Uploader.upload(rgba: string, opts: { width: number, height: number, na
 		return false, "Unexpected response from the PixelForge Uploader."
 	end
 	return true, tostring(dec.imageId), nil
+end
+
+-- Sends the same raw RGBA pixels to the Uploader, which encodes the PNG and
+-- writes it to a folder on disk (no Open Cloud, no API key). Returns
+-- (true, savedPath) or (false, errorMessage). Requires the Uploader to be
+-- running -- a plugin can't write files itself, so there is no fallback.
+function Uploader.save(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string)
+	local request = {
+		Url = BASE_URL .. "/save",
+		Method = "POST",
+		Headers = {
+			["Content-Type"] = "application/octet-stream",
+			["x-pf-width"] = tostring(opts.width),
+			["x-pf-height"] = tostring(opts.height),
+			["x-pf-name"] = headerSafe(opts.name or "Icon"),
+		},
+		Body = rgba,
+	}
+	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	if not ok then
+		return false, translateNetworkError(resp)
+	end
+	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+	if not resp.Success then
+		if okDec and type(dec) == "table" and type(dec.error) == "string" then
+			return false, dec.error
+		end
+		return false, "Save failed (HTTP " .. tostring(resp.StatusCode) .. ")."
+	end
+	if not okDec or type(dec) ~= "table" or dec.path == nil then
+		return false, "Unexpected response from the PixelForge Uploader."
+	end
+	return true, tostring(dec.path)
 end
 
 return Uploader

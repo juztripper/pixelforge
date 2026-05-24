@@ -1,7 +1,7 @@
 {
   "name": "pixelforge-uploader",
-  "version": "2.1.0",
-  "description": "Local helper that uploads PixelForge icons to Roblox via Open Cloud. The Studio plugin sends raw pixels over localhost; this app holds the API key, encodes the PNG, and uploads.",
+  "version": "2.2.0",
+  "description": "Local server that uploads PixelForge icons to Roblox via Open Cloud, or saves them as PNGs on disk. The Studio plugin sends raw pixels over localhost; this server holds the API key, encodes the PNG, and uploads or writes the file.",
   "license": "MIT",
   "engines": { "node": ">=18" },
   "main": "src.js",

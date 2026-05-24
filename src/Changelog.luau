@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.2.1"
+Changelog.VERSION = "1.3.0"
 
 export type Entry = {
 	version: string,
@@ -17,10 +17,20 @@ export type Entry = {
 
 Changelog.ENTRIES = {
 	{
+		version = "1.3.0",
+		date = "2026-05-24",
+		changes = {
+			"Save your icon as a PNG: a new button next to Upload saves the captured icon as a transparent PNG. With the free PixelForge Uploader running it lands straight in a folder on your computer (Pictures/PixelForge by default) and opens it for you; saving needs no Open Cloud key.",
+			"No Uploader? Save still works: if the Uploader isn't running, the same button automatically exports your icon through Studio itself, so you still get a transparent PNG with no extra tools. The Uploader stays the recommended one-click way, with nothing left behind.",
+			"Capture a single part: point PixelForge at one Part or MeshPart, not just a Model, and it frames and captures it the same way.",
+			"Cleaner names: uploaded and saved icons are now named after your Model (or part) directly, without the old \"Icon_\" prefix.",
+		},
+	},
+	{
 		version = "1.2.1",
 		date = "2026-05-24",
 		changes = {
-			"Clearer upload errors: if a direct upload can't run, the status bar now tells you how to fix it (turn on the Studio Beta setting, or start the PixelForge Uploader app) instead of showing a raw error message.",
+			"Clearer upload errors: if a direct upload can't run, the status bar now tells you how to fix it (turn on the Studio Beta setting, or start the PixelForge Uploader) instead of showing a raw error message.",
 		},
 	},
 	{

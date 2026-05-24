@@ -6,7 +6,7 @@
 --          (restart Studio if it was open)
 --
 -- USAGE:
---   1. Select a Model in the explorer.
+--   1. Select a Model (or a single Part) in the explorer.
 --   2. Click "PixelForge" in the Plugins toolbar to open the dock widget.
 --   3. Adjust size / camera mode / background mode.
 --   4. Click "Center on selection" to frame the model.
@@ -46,9 +46,13 @@ local Changelog = require(script:WaitForChild("Changelog"))
 local library = (require(script:WaitForChild("Library"))).create(plugin, "PixelForge_library")
 
 -- Upload module: POSTs the captured pixels to the local PixelForge Uploader
--- app over localhost, which holds the API key, encodes the PNG, and does the
+-- server over localhost, which holds the API key, encodes the PNG, and does the
 -- Open Cloud upload. The plugin stores no key and references no Roblox API.
 local uploader = require(script:WaitForChild("Uploader"))
+
+-- Manual "no Uploader" export: builds a textured MeshPart in ServerStorage so
+-- the user can right-click -> Export Selection -> .obj. Pure in-Studio fallback.
+local exportObj = require(script:WaitForChild("ExportObj"))
 
 -- Forward declaration: defined right after setStatus is in scope (so the
 -- onSave handler can post a confirmation in the status bar). The Upload tab
@@ -1169,11 +1173,36 @@ editor.swapImage = function(img)
 	end
 end
 
-local uploadButton = makeButton("Upload to Roblox", tabCapture)
-uploadButton.LayoutOrder = 5
+-- Upload (primary, wide) + a small icon-only Save button share one row.
+local actionsRow = Instance.new("Frame")
+actionsRow.BackgroundTransparency = 1
+actionsRow.Size = UDim2.new(1, 0, 0, 32)
+actionsRow.LayoutOrder = 5
+actionsRow.Parent = tabCapture
+
+local uploadButton = makeButton("Upload to Roblox", actionsRow)
+uploadButton.Size = UDim2.new(1, -40, 0, 32)
+uploadButton.Position = UDim2.new(0, 0, 0, 0)
 uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
+
+-- Small icon-only "Save PNG" button beside Upload. If the Uploader is running it
+-- saves a PNG via the server; if not, it auto-falls back to the in-Studio export
+-- (no separate button -- the fallback is chosen by whether the server answers).
+local savePngButton = makeButton("", actionsRow)
+savePngButton.Size = UDim2.new(0, 36, 0, 32)
+savePngButton.Position = UDim2.new(1, -36, 0, 0)
+savePngButton.BackgroundColor3 = Color3.fromRGB(70, 90, 110)
+local savePngIcon = Instance.new("ImageLabel")
+savePngIcon.BackgroundTransparency = 1
+savePngIcon.Image = "rbxassetid://100602513164763"
+savePngIcon.ImageColor3 = Color3.fromRGB(240, 240, 240)
+savePngIcon.Size = UDim2.fromOffset(18, 18)
+savePngIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+savePngIcon.Position = UDim2.fromScale(0.5, 0.5)
+savePngIcon.ZIndex = savePngButton.ZIndex + 1
+savePngIcon.Parent = savePngButton
 
 -- "Upload settings" link sits right beneath the Upload button, secondary
 -- styling. Opens the Open Cloud settings dialog (api key + creator config).
@@ -1185,7 +1214,7 @@ uploadSettingsBtn.Font = Enum.Font.Gotham
 uploadSettingsBtn.TextSize = 12
 uploadSettingsBtn.Text = "Upload settings"
 uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
-uploadSettingsBtn.LayoutOrder = 6
+uploadSettingsBtn.LayoutOrder = 7
 uploadSettingsBtn.Parent = tabCapture
 uploadSettingsBtn.MouseEnter:Connect(function()
 	uploadSettingsBtn.TextColor3 = Color3.fromRGB(200, 200, 220)
@@ -1198,7 +1227,7 @@ uploadSettingsBtn.MouseButton1Click:Connect(function()
 end)
 
 -- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", tabCapture, 7)
+local resultSection = makeSection("Last upload", tabCapture, 9)
 resultSection.Visible = false
 
 -- Helper text above the box
@@ -1468,10 +1497,18 @@ heightBox.FocusLost:Connect(overlay.refresh)
 -- Selection tracking
 -- =====================================================================
 
-local function getSelectedModel(): Model?
+-- The capture target: a selected Model, or failing that a single BasePart
+-- (Part/MeshPart/etc.). A Model wins when both are selected. Despite the name,
+-- callers treat the result as an opaque target -- bounds/framing handle both.
+local function getSelectedModel(): Instance?
 	local sel = Selection:Get()
 	for _, inst in sel do
 		if inst:IsA("Model") then
+			return inst
+		end
+	end
+	for _, inst in sel do
+		if inst:IsA("BasePart") then
 			return inst
 		end
 	end
@@ -1484,7 +1521,7 @@ local function refreshSelectionLabel()
 		selectionLabel.Text = "Selected: " .. m.Name
 		selectionLabel.TextColor3 = Color3.fromRGB(200, 220, 200)
 	else
-		selectionLabel.Text = "(select a Model in the explorer)"
+		selectionLabel.Text = "(select a Model or Part in the explorer)"
 		selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
 	end
 end
@@ -1497,10 +1534,18 @@ refreshSelectionLabel()
 
 -- Full-model bounding sphere; used by backdrop sizing and geometry hiding
 -- which always need to cover the entire visible model.
-local function modelBoundingSphere(model: Model): (Vector3, number)
-	local cf, size = model:GetBoundingBox()
+local function modelBoundingSphere(target: Instance): (Vector3, number)
+	local center, size
+	if target:IsA("Model") then
+		local cf
+		cf, size = target:GetBoundingBox()
+		center = cf.Position
+	else
+		-- Single BasePart: its own CFrame + Size are the bounds.
+		center, size = (target :: BasePart).Position, (target :: BasePart).Size
+	end
 	local r = math.sqrt(size.X * size.X + size.Y * size.Y + size.Z * size.Z) / 2
-	return cf.Position, r
+	return center, r
 end
 
 -- The framing target depends on state.centerMode. PrimaryPart / Custom both
@@ -1511,16 +1556,22 @@ local function partBoundingSphere(p: BasePart): (Vector3, number)
 	return p.Position, math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z) / 2
 end
 
-local function getFramingTarget(model: Model): (Vector3, number)
-	if state.centerMode == "PrimaryPart" and model.PrimaryPart then
-		return partBoundingSphere(model.PrimaryPart)
-	elseif state.centerMode == "Custom" then
+local function getFramingTarget(target: Instance): (Vector3, number)
+	-- Custom re-targets a user-picked part, for Models and single parts alike.
+	if state.centerMode == "Custom" then
 		local p = state.centerCustomPart
 		if p and p.Parent then
 			return partBoundingSphere(p)
 		end
 	end
-	return modelBoundingSphere(model)
+	-- PrimaryPart only means something for a Model; for a single part it's moot.
+	if target:IsA("Model") then
+		if state.centerMode == "PrimaryPart" and target.PrimaryPart then
+			return partBoundingSphere(target.PrimaryPart)
+		end
+		return modelBoundingSphere(target)
+	end
+	return partBoundingSphere(target :: BasePart)
 end
 
 local activeCameraTween: Tween? = nil
@@ -1582,7 +1633,7 @@ end
 local function frameCameraOnSelection()
 	local m = getSelectedModel()
 	if not m then
-		setStatus("Select a Model first.", true)
+		setStatus("Select a Model or Part first.", true)
 		return
 	end
 	local cam = Workspace.CurrentCamera
@@ -1828,7 +1879,7 @@ applyPreset = function(p)
 	if moved then
 		setStatus("Applied preset: " .. p.name)
 	else
-		setStatus("Applied preset: " .. p.name .. " (select a Model to see the framing)")
+		setStatus("Applied preset: " .. p.name .. " (select a Model or Part to see the framing)")
 	end
 end
 
@@ -1898,13 +1949,13 @@ end)
 --
 --   1. Local Uploader (preferred, required for Creator-Store installs):
 --      POST the raw full-res RGBA buffer to the PixelForge Uploader on
---      localhost; the app encodes the PNG and uploads via Open Cloud. Used
---      whenever the app is running (uploader.isRunning()).
+--      localhost; the server encodes the PNG and uploads via Open Cloud. Used
+--      whenever the server is running (uploader.isRunning()).
 --
 --   2. CreateAssetAsync (legacy, local-installed dev only): the original
 --      EditableImage wrapper-juggling path. Still around because users on
 --      a locally installed plugin with the Studio Beta enabled can keep
---      uploading without the app.
+--      uploading without the server.
 --
 -- If CreateAssetAsync is unavailable (store-plugin block, or local install
 -- without the Studio Beta), the status bar nudges the user toward Upload
@@ -1933,7 +1984,7 @@ uploadButton.MouseButton1Click:Connect(function()
 		end
 
 		local model = getSelectedModel()
-		local assetName = if model then "Icon_" .. model.Name else "Icon"
+		local assetName = if model then model.Name else "Icon"
 
 		local function finishUI()
 			uploadButton.AutoButtonColor = true
@@ -2062,9 +2113,9 @@ uploadButton.MouseButton1Click:Connect(function()
 			if string.find(errStr, "store plugins", 1, true)
 				or string.find(errStr, "not be used from store", 1, true)
 			then
-				setStatus("Couldn't upload directly. Open \"Upload settings\" and run the PixelForge Uploader app, then try again.", true)
+				setStatus("Couldn't upload directly. Open \"Upload settings\" and run the PixelForge Uploader, then try again.", true)
 			elseif string.find(errStr, "not available", 1, true) then
-				setStatus("Direct upload is off. Enable File → Beta Features → \"Allow CreateAssetAsync to be used in Studio\" and restart Studio, or run the PixelForge Uploader app (Upload settings).", true)
+				setStatus("Direct upload is off. Enable File → Beta Features → \"Allow CreateAssetAsync to be used in Studio\" and restart Studio, or run the PixelForge Uploader (Upload settings).", true)
 			else
 				setStatus("Upload failed: " .. errStr, true)
 			end
@@ -2099,6 +2150,84 @@ uploadButton.MouseButton1Click:Connect(function()
 end)
 
 -- =====================================================================
+-- Save PNG (the small icon button beside Upload)
+--
+-- One button, two paths picked by whether the Uploader is running:
+--   * running     -> POST the pixels to /save; the server writes a clean PNG.
+--   * not running -> auto-fall back to the in-Studio Export Selection route
+--                    (ExportObj builds a textured MeshPart the user exports).
+-- The first time the fallback runs, the dialog explains the Uploader's
+-- advantages plus the manual steps; after that it just shows the steps.
+-- =====================================================================
+
+savePngButton.MouseButton1Click:Connect(function()
+	if not state.originalBuffer then
+		setStatus("Nothing to save. Capture first.", true)
+		return
+	end
+
+	savePngButton.AutoButtonColor = false
+	setStatus("Rendering final…")
+
+	task.spawn(function()
+		local function finishUI()
+			savePngButton.AutoButtonColor = true
+		end
+
+		local finalBuf, fullW, fullH = editor.buildFullResBuffer()
+		if not finalBuf then
+			finishUI()
+			setStatus("Nothing to save (no captured pixels).", true)
+			return
+		end
+
+		local model = getSelectedModel()
+		local assetName = if model then model.Name else "Icon"
+
+		-- Path 1: Uploader running -> save a clean PNG via the server.
+		if uploader.isRunning() then
+			local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
+				width = fullW,
+				height = fullH,
+				name = assetName,
+			})
+			finishUI()
+			if not ok then
+				setStatus("Save failed: " .. tostring(pathOrErr), true)
+				return
+			end
+			setStatus("Saved PNG to " .. tostring(pathOrErr))
+			return
+		end
+
+		-- Path 2: no server -> build the export object for the manual route.
+		local ok, err = pcall(function()
+			return exportObj.export(finalBuf, fullW, fullH, assetName)
+		end)
+		finishUI()
+		if not ok then
+			setStatus("Couldn't prepare the export: " .. tostring(err), true)
+			return
+		end
+
+		-- Show the Uploader-advantages banner only the first time.
+		local noticeKey = SETTING_PREFIX .. "NoServerNoticeShown"
+		local _, seen = pcall(function() return plugin:GetSetting(noticeKey) end)
+		local firstRun = not seen
+		pcall(function() plugin:SetSetting(noticeKey, true) end)
+
+		setStatus("No Uploader running. See the window to save as a file.")
+		Dialogs.showManualExport(plugin, UI, {
+			firstRun = firstRun,
+			onRemove = function() exportObj.clear() end,
+			onUseUploader = function()
+				if openConfigureUpload then openConfigureUpload() end
+			end,
+		})
+	end)
+end)
+
+-- =====================================================================
 -- Session reset
 --
 -- Closing the widget is treated as "end of session": every piece of in-memory
@@ -2118,6 +2247,10 @@ editor.resetSession = function()
 		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
 		"backgroundMode", "keyA", "keyB", "solidBg",
 	}
+
+	-- 0. Remove any leftover manual-export object so it never gets saved into
+	-- the user's place (it lives in ServerStorage).
+	pcall(function() exportObj.clear() end)
 
 	-- 1. Drop the captured pixel buffers and the EditableImages backing the
 	-- preview so a stale image can't come back if the user reopens.
@@ -2218,6 +2351,8 @@ plugin.Unloading:Connect(function()
 	-- close, plugin uninstall/update, and any other reason we get unloaded.
 	pcall(studio.restore)
 	if overlay then overlay.destroy() end
+	-- Remove any leftover manual-export object so it isn't saved into the place.
+	pcall(function() exportObj.clear() end)
 	-- Destroy the EditableImages but don't run a full resetSession here: it
 	-- would wipe settings on every Studio close, which would also throw away
 	-- any state from sessions where the user never explicitly closed the

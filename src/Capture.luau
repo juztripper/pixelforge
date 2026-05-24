@@ -211,7 +211,7 @@ function Capture.create(deps)
 	local function run()
 		local model = getSelectedModel()
 		if not model then
-			setStatus("Select a Model first.", true)
+			setStatus("Select a Model or Part first.", true)
 			return
 		end
 		captureButton.AutoButtonColor = false
