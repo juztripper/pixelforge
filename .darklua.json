@@ -1,5 +1,5 @@
 {
-	"generator": "retain_lines",
+	"generator": "readable",
 	"rules": [
 		"remove_comments"
 	]

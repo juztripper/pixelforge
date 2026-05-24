@@ -259,8 +259,14 @@ local toggleButton = toolbar:CreateButton(
 -- closed on Studio launch, regardless of whether the user left it open last session.
 -- Initial floating size sized to fit either tab without scrolling. Min keeps
 -- some flexibility so the widget can dock comfortably.
+--
+-- Float (not Left): left-docked DockWidgetPluginGuis intermittently fail to
+-- render their pane on the first enable in a session (the "click 3 times" bug),
+-- while floating ones (like the Library widget) appear reliably. Float just sets
+-- the FIRST-open state; the user can drag it to dock left and Studio remembers
+-- that for next time.
 local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Left,
+	Enum.InitialDockState.Float,
 	false,
 	true,
 	340,
@@ -352,7 +358,21 @@ end
 -- reverts to what was captured. Idempotent on both sides.
 local studio = StudioSnapshot.create()
 
+-- Mass Export (its own dock, created later) and the main dock both drive the
+-- Studio camera + capture pipeline, so they must never be open at once or they
+-- fight over the camera. Both are reassigned in the Mass Export do-block;
+-- `notifyMassBusy` shows a hint in the Mass Export status bar (the visible one,
+-- since the main dock is closed) so a silently-ignored click isn't alarming.
+local massExportActive: () -> boolean = function() return false end
+local notifyMassBusy: () -> () = function() end
+
 toggleButton.Click:Connect(function()
+	-- While Mass Export owns the camera, the main dock stays shut (open it by
+	-- closing Mass Export first). Avoids the two clobbering each other.
+	if massExportActive() then
+		notifyMassBusy()
+		return
+	end
 	widget.Enabled = not widget.Enabled
 end)
 
@@ -463,6 +483,8 @@ end
 local tabSetup = makeTabPage()
 local tabCapture = makeTabPage()
 tabCapture.Visible = false
+local tabPresets = makeTabPage()
+tabPresets.Visible = false
 
 local function makeTabButton(text: string, order: number): TextButton
 	local b = Instance.new("TextButton")
@@ -473,24 +495,32 @@ local function makeTabButton(text: string, order: number): TextButton
 	b.TextColor3 = Color3.fromRGB(230, 230, 240)
 	b.BackgroundColor3 = TAB_INACTIVE
 	b.BorderSizePixel = 0
-	b.Size = UDim2.new(0.5, 0, 1, 0)
+	b.Size = UDim2.new(1 / 3, 0, 1, 0)
 	b.LayoutOrder = order
 	b.Parent = tabBar
 	return b
 end
 
-local setupTabBtn = makeTabButton("Setup", 1)
-local captureTabBtn = makeTabButton("Capture", 2)
-setupTabBtn.BackgroundColor3 = TAB_ACTIVE
-
+-- Tables (not per-tab locals) so adding a tab costs no extra main-chunk
+-- register. setActiveTab toggles page visibility + button highlight by name.
+local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
+local tabBtns = {
+	Setup = makeTabButton("Setup", 1),
+	Capture = makeTabButton("Capture", 2),
+	Presets = makeTabButton("Presets", 3),
+}
 local function setActiveTab(which: string)
-	tabSetup.Visible = (which == "Setup")
-	tabCapture.Visible = (which == "Capture")
-	setupTabBtn.BackgroundColor3 = if which == "Setup" then TAB_ACTIVE else TAB_INACTIVE
-	captureTabBtn.BackgroundColor3 = if which == "Capture" then TAB_ACTIVE else TAB_INACTIVE
+	for name, page in tabPages do
+		page.Visible = (name == which)
+	end
+	for name, btn in tabBtns do
+		btn.BackgroundColor3 = if name == which then TAB_ACTIVE else TAB_INACTIVE
+	end
 end
-setupTabBtn.MouseButton1Click:Connect(function() setActiveTab("Setup") end)
-captureTabBtn.MouseButton1Click:Connect(function() setActiveTab("Capture") end)
+for name, btn in tabBtns do
+	btn.MouseButton1Click:Connect(function() setActiveTab(name) end)
+end
+setActiveTab("Setup")
 
 -- Persistent status bar pinned to the bottom of the dock, visible on both tabs.
 local statusBar = Instance.new("Frame")
@@ -507,8 +537,10 @@ statusPad.PaddingLeft = UDim.new(0, 12)
 statusPad.PaddingRight = UDim.new(0, 12)
 statusPad.Parent = statusBar
 
--- Presets section (populated later, once all dependencies exist).
-local presetsSection = makeSection("Presets", tabSetup, 1)
+-- Presets section lives on its own tab (populated later, once all dependencies
+-- exist). It carries the full icon recipe -- camera, size, background AND the
+-- Adjust grade/outline -- so it gets a dedicated page rather than sharing Setup.
+local presetsSection = makeSection("Presets", tabPresets, 1)
 
 -- Selection section
 local selSection = makeSection("Selection", tabSetup, 2)
@@ -1556,17 +1588,22 @@ local function partBoundingSphere(p: BasePart): (Vector3, number)
 	return p.Position, math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z) / 2
 end
 
-local function getFramingTarget(target: Instance): (Vector3, number)
+local function getFramingTarget(target: Instance, v: any?): (Vector3, number)
+	-- `v` defaults to the live state; the batch flow passes a preset's values so
+	-- each model is framed by the chosen preset instead of the live UI.
+	v = v or state
 	-- Custom re-targets a user-picked part, for Models and single parts alike.
-	if state.centerMode == "Custom" then
-		local p = state.centerCustomPart
+	-- A preset's values carry no Instance ref (centerCustomPart is nil there), so
+	-- Custom from a preset falls through to whole-model framing.
+	if v.centerMode == "Custom" then
+		local p = v.centerCustomPart
 		if p and p.Parent then
 			return partBoundingSphere(p)
 		end
 	end
 	-- PrimaryPart only means something for a Model; for a single part it's moot.
 	if target:IsA("Model") then
-		if state.centerMode == "PrimaryPart" and target.PrimaryPart then
+		if v.centerMode == "PrimaryPart" and target.PrimaryPart then
 			return partBoundingSphere(target.PrimaryPart)
 		end
 		return modelBoundingSphere(target)
@@ -1576,13 +1613,14 @@ end
 
 local activeCameraTween: Tween? = nil
 
-local function orbitTargetCFrame(model: Model): (CFrame, number, Vector3, number)
-	local center, radius = getFramingTarget(model)
-	local fovRad = math.rad(state.fov)
+local function orbitTargetCFrame(model: Model, v: any?): (CFrame, number, Vector3, number)
+	v = v or state
+	local center, radius = getFramingTarget(model, v)
+	local fovRad = math.rad(v.fov)
 	local autoDist = (radius * FRAMING_MARGIN) / math.tan(fovRad / 2)
-	local dist = autoDist * state.orbitDistance
-	local yaw = math.rad(state.orbitYaw)
-	local pitch = math.rad(state.orbitPitch)
+	local dist = autoDist * v.orbitDistance
+	local yaw = math.rad(v.orbitYaw)
+	local pitch = math.rad(v.orbitPitch)
 	local cy, sy = math.cos(yaw), math.sin(yaw)
 	local cp, sp = math.cos(pitch), math.sin(pitch)
 	-- Offset from target: yaw rotates around +Y, pitch tilts up/down.
@@ -1592,7 +1630,7 @@ local function orbitTargetCFrame(model: Model): (CFrame, number, Vector3, number
 	local baseCF = CFrame.lookAt(basePos, center, Vector3.yAxis)
 	-- Pan slides both camera + target along the view's right/up axes by the
 	-- same vector, so rotation is preserved.
-	local shift = baseCF.RightVector * (state.panX * radius) + baseCF.UpVector * (state.panY * radius)
+	local shift = baseCF.RightVector * (v.panX * radius) + baseCF.UpVector * (v.panY * radius)
 	return CFrame.lookAt(basePos + shift, center + shift, Vector3.yAxis), dist, center, radius
 end
 
@@ -1686,8 +1724,15 @@ centerButton.MouseButton1Click:Connect(frameCameraOnSelection)
 -- Apply a preset to a different Model to reproduce the same icon style.
 -- centerCustomPart is intentionally not stored — Instance refs can't survive
 -- across sessions, and the picked part is model-specific anyway.
+--
+-- Wrapped in `do ... end` so the whole presets-UI subsystem (list rows, save
+-- box, applyPreset, rebuildPresetsList, ...) lives in block scope and frees
+-- those slots from the main chunk's local-register budget (we are right at
+-- Luau's 200-local limit). Nothing after this block references these locals.
+-- (Body kept at column 0 to avoid a 240-line reindent; Lua ignores it.)
 -- =====================================================================
 
+do
 -- List container (each row added as a child later by rebuildPresetsList).
 local presetsList = Instance.new("Frame")
 presetsList.BackgroundTransparency = 1
@@ -1745,6 +1790,16 @@ savePresetBtn.Position = UDim2.new(1, -72, 0, 1)
 savePresetBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 savePresetBtn.TextSize = 13
 
+-- Make it clear a preset captures everything, including the Adjust grade (which
+-- lives on the Capture tab), and that Update re-saves the current look onto an
+-- existing preset.
+local presetsHint = makeLabel("Saves the camera, size, background and Adjust settings. Use Update to overwrite a preset with the current look.", presetsSection)
+presetsHint.TextColor3 = Color3.fromRGB(120, 122, 135)
+presetsHint.TextSize = 11
+presetsHint.TextWrapped = true
+presetsHint.Size = UDim2.new(1, 0, 0, 34)
+presetsHint.LayoutOrder = 4
+
 -- Forward declaration: applyPreset uses rebuildPresetsList? No, but the row
 -- handlers built by rebuildPresetsList call applyPreset. Declare both.
 local applyPreset: (Presets.Preset) -> ()
@@ -1774,7 +1829,7 @@ rebuildPresetsList = function()
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
 		nameLbl.Text = p.name
-		nameLbl.Size = UDim2.new(1, -110, 1, 0)
+		nameLbl.Size = UDim2.new(1, -146, 1, 0)
 		nameLbl.Position = UDim2.new(0, 10, 0, 0)
 		nameLbl.Parent = row
 
@@ -1786,12 +1841,33 @@ rebuildPresetsList = function()
 		applyBtn.Font = Enum.Font.GothamMedium
 		applyBtn.TextSize = 12
 		applyBtn.Text = "Apply"
-		applyBtn.Size = UDim2.new(0, 62, 0, 22)
-		applyBtn.Position = UDim2.new(1, -100, 0, 3)
+		applyBtn.Size = UDim2.new(0, 44, 0, 22)
+		applyBtn.Position = UDim2.new(1, -138, 0, 3)
 		corner(applyBtn, 4)
 		applyBtn.Parent = row
 		applyBtn.MouseButton1Click:Connect(function()
 			applyPreset(p)
+		end)
+
+		-- Update: overwrite this preset's values with the current setup (the
+		-- "edit" users were missing -- tweak camera/Adjust, then re-save here).
+		local updateBtn = Instance.new("TextButton")
+		updateBtn.AutoButtonColor = true
+		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
+		updateBtn.BorderSizePixel = 0
+		updateBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		updateBtn.Font = Enum.Font.GothamMedium
+		updateBtn.TextSize = 12
+		updateBtn.Text = "Update"
+		updateBtn.Size = UDim2.new(0, 56, 0, 22)
+		updateBtn.Position = UDim2.new(1, -90, 0, 3)
+		corner(updateBtn, 4)
+		updateBtn.Parent = row
+		updateBtn.MouseButton1Click:Connect(function()
+			presets[i] = Presets.fromState(p.name, state)
+			savePresets()
+			rebuildPresetsList()
+			setStatus("Updated preset: " .. p.name)
 		end)
 
 		local delBtn = Instance.new("TextButton")
@@ -1802,8 +1878,8 @@ rebuildPresetsList = function()
 		delBtn.Font = Enum.Font.GothamBold
 		delBtn.TextSize = 14
 		delBtn.Text = "×"
-		delBtn.Size = UDim2.new(0, 26, 0, 22)
-		delBtn.Position = UDim2.new(1, -32, 0, 3)
+		delBtn.Size = UDim2.new(0, 24, 0, 22)
+		delBtn.Position = UDim2.new(1, -30, 0, 3)
 		corner(delBtn, 4)
 		delBtn.Parent = row
 		delBtn.MouseButton1Click:Connect(function()
@@ -1899,6 +1975,7 @@ savePresetBtn.MouseButton1Click:Connect(function()
 end)
 
 rebuildPresetsList()
+end -- presets-UI subsystem (see the `do` above)
 
 -- =====================================================================
 -- Capture pipeline (lives in src/Capture.luau)
@@ -1926,6 +2003,112 @@ local captureCtl = CaptureModule.create({
 	readSolid = readSolid,
 })
 
+-- =====================================================================
+-- Mass Export: batch-capture many models from a folder/selection with a saved
+-- preset, then review the results and save and/or upload the keepers. Its own
+-- toolbar button + dock, built lazily like the Library widget. All
+-- orchestration lives in MassExportUI; we inject the shared capture core, the
+-- preset-driven framing, the Uploader, the Library, and the id-module writer.
+-- Wrapped in do/end so its locals stay out of the main chunk's register budget.
+-- =====================================================================
+do
+	local massButton = toolbar:CreateButton(
+		"Mass Export",
+		"Open PixelForge - Mass Export",
+		"rbxassetid://135005198461733"
+	)
+	local massInfo = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float, -- Float for reliable first-open (see main widget note)
+		false,
+		true,
+		480,
+		760,
+		380,
+		480
+	)
+	local massWidget = plugin:CreateDockWidgetPluginGui("PixelForgeMassExport", massInfo)
+	massWidget.Title = "PixelForge - Mass Export"
+	massWidget.Name = "PixelForgeMassExport"
+
+	-- Built lazily on first enable; referenced by notifyMassBusy below, so it
+	-- must be declared before that closure (Lua scopes locals from declaration).
+	local massHandle: any = nil
+
+	massButton.Click:Connect(function()
+		massWidget.Enabled = not massWidget.Enabled
+	end)
+	massWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		massButton:SetActive(massWidget.Enabled)
+		-- Closing the window hands the edit camera back (and stops any batch).
+		if not massWidget.Enabled and massHandle and massHandle.onClose then
+			pcall(massHandle.onClose)
+		end
+	end)
+
+	-- Mutual exclusion with the main dock: opening Mass Export closes the main
+	-- window (the main toolbar button is then inert via massExportActive above),
+	-- so the two never drive the camera at the same time.
+	massExportActive = function() return massWidget.Enabled end
+	notifyMassBusy = function()
+		-- Prominent banner (not the quiet status line) so it reads as a
+		-- deliberate guard, not a dead button.
+		if massHandle and massHandle.flashNotice then
+			pcall(massHandle.flashNotice, "Mass Export is open — close it to use the main window.")
+		end
+	end
+	massWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if massWidget.Enabled and widget.Enabled then
+			widget.Enabled = false
+		end
+	end)
+	task.defer(function()
+		if massWidget.Enabled then
+			massWidget.Enabled = false
+		end
+	end)
+
+	-- Frame the camera on a model using an explicit preset's values (not the
+	-- live UI state). Defined here (not at file scope) so it doesn't consume a
+	-- main-chunk register; reuses the shared orbit math.
+	local function frameTarget(model, v)
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		local cf = orbitTargetCFrame(model, v)
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = cf
+		cam.FieldOfView = v.fov
+	end
+
+	massWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if not massWidget.Enabled then return end
+		if not massHandle then
+			local MassExportUI = require(script:WaitForChild("MassExportUI"))
+			massHandle = MassExportUI.create({
+				widget = massWidget,
+				plugin = plugin,
+				ui = UIModule.bind(massWidget),
+				getPresets = function() return presets end,
+				uploader = uploader,
+				library = library,
+				Presets = Presets,
+				CaptureMath = CaptureMath,
+				captureTarget = captureCtl.captureTarget,
+				frameTarget = frameTarget,
+				staging = require(script:WaitForChild("Staging")),
+				openHelper = openConfigureUpload,
+			})
+		elseif massHandle.onShow then
+			pcall(massHandle.onShow)
+		end
+	end)
+
+	-- Final safety net: if Studio closes mid-batch, put back any model we had
+	-- relocated for capture and restore the camera.
+	plugin.Unloading:Connect(function()
+		if massHandle and massHandle.onClose then pcall(massHandle.onClose) end
+	end)
+end
+
 -- One-time warning before the first capture: viewport overlays (other plugin
 -- widgets, gizmos from non-PixelForge tools, Studio chrome) end up in the
 -- screenshot, and PixelForge can't hide those automatically. Dialog UI lives
@@ -1945,21 +2128,11 @@ end)
 -- =====================================================================
 -- Upload to Roblox
 --
--- Two paths:
---
---   1. Local Uploader (preferred, required for Creator-Store installs):
---      POST the raw full-res RGBA buffer to the PixelForge Uploader on
---      localhost; the server encodes the PNG and uploads via Open Cloud. Used
---      whenever the server is running (uploader.isRunning()).
---
---   2. CreateAssetAsync (legacy, local-installed dev only): the original
---      EditableImage wrapper-juggling path. Still around because users on
---      a locally installed plugin with the Studio Beta enabled can keep
---      uploading without the server.
---
--- If CreateAssetAsync is unavailable (store-plugin block, or local install
--- without the Studio Beta), the status bar nudges the user toward Upload
--- settings instead of echoing the raw Roblox error.
+-- The plugin never uploads assets itself; it only POSTs the captured pixels to
+-- the local PixelForge Uploader on localhost, which encodes the PNG and performs
+-- the Open Cloud upload from the user's own machine. If the Uploader isn't
+-- running, point the user at Upload settings. (There is deliberately no
+-- in-plugin asset-creation call.)
 -- =====================================================================
 
 uploadButton.MouseButton1Click:Connect(function()
@@ -1992,8 +2165,7 @@ uploadButton.MouseButton1Click:Connect(function()
 		end
 
 		-- assetId is what the user copies into ImageLabel.Image (the Image
-		-- asset id). Both upload paths now yield the Image id directly (Open
-		-- Cloud uploads as assetType="Image"; CreateAssetAsync returns it too),
+		-- asset id). The upload yields the Image id directly (assetType="Image"),
 		-- so decalId is always nil here -- the param is kept only so older
 		-- Library entries that stored a separate Decal id still round-trip.
 		local function onSuccess(assetId: string, viaLabel: string, decalId: string?)
@@ -2025,127 +2197,11 @@ uploadButton.MouseButton1Click:Connect(function()
 			return
 		end
 
-		-- Path 2: CreateAssetAsync (local-installed plugin with the Studio
-		-- Beta enabled). Wrapped in an EditableImage with several candidate
-		-- container classes because Roblox accepts only specific Instance
-		-- types per asset type and rejects Decal for Image uploads.
-		local img = AssetService:CreateEditableImage({ Size = Vector2.new(fullW, fullH) })
-		img:WritePixelsBuffer(Vector2.zero, Vector2.new(fullW, fullH), finalBuf)
-		setStatus("Uploading via CreateAssetAsync…")
-
-		local attempts = {
-			{ label = "EditableImage", make = function() return img end },
-			{ label = "ImageLabel", make = function()
-				local w = Instance.new("ImageLabel")
-				w.ImageContent = Content.fromObject(img)
-				return w
-			end },
-			{ label = "ImageButton", make = function()
-				local w = Instance.new("ImageButton")
-				w.ImageContent = Content.fromObject(img)
-				return w
-			end },
-			{ label = "Texture", make = function()
-				local w = Instance.new("Texture")
-				w.TextureContent = Content.fromObject(img)
-				return w
-			end },
-		}
-
-		-- Try to extract a usable asset id from arbitrary return shapes.
-		local function findAssetId(value): string?
-			if value == nil then return nil end
-			local t = typeof(value)
-			if t == "number" or t == "string" then
-				local s = tostring(value)
-				if s ~= "" and s ~= "0" then return s end
-				return nil
-			end
-			if t == "Instance" or t == "table" then
-				for _, key in { "AssetId", "Id", "assetId", "id", "ContentId", "ContentID" } do
-					local okp, v = pcall(function() return (value :: any)[key] end)
-					if okp then
-						local id = findAssetId(v)
-						if id then return id end
-					end
-				end
-			end
-			return nil
-		end
-
-		local ok, lastLabel, returns, assetId
-		local errors = {}
-		for _, a in attempts do
-			local wrapper = a.make()
-			local r = table.pack(pcall(function()
-				return AssetService:CreateAssetAsync(wrapper, Enum.AssetType.Image, {
-					Name = assetName,
-					Description = "Created with PixelForge",
-				})
-			end))
-			if wrapper ~= img and wrapper.Destroy then wrapper:Destroy() end
-			ok = r[1]
-			lastLabel = a.label
-			if ok then
-				returns = { table.unpack(r, 2, r.n) }
-				for _, ret in returns do
-					assetId = findAssetId(ret)
-					if assetId then break end
-				end
-				break
-			end
-			table.insert(errors, ("%s: %s"):format(a.label, tostring(r[2])))
-		end
-
-		-- Free the temporary EditableImage regardless of outcome.
-		pcall(function() img:Destroy() end)
-
-		if not ok then
-			finishUI()
-			local errStr = table.concat(errors, " | ")
-			-- The direct path fails in two distinct ways, with different fixes:
-			--   * Store installs get "...from store plugins yet" -- the Beta
-			--     toggle does nothing for them, so point only at the Uploader.
-			--   * Local installs without the Studio Beta get "...are not
-			--     available yet" -- enabling the Beta fixes the direct path, so
-			--     offer that first, then the Uploader as the no-Beta route.
-			-- Anything else falls through to the raw error for diagnosis.
-			if string.find(errStr, "store plugins", 1, true)
-				or string.find(errStr, "not be used from store", 1, true)
-			then
-				setStatus("Couldn't upload directly. Open \"Upload settings\" and run the PixelForge Uploader, then try again.", true)
-			elseif string.find(errStr, "not available", 1, true) then
-				setStatus("Direct upload is off. Enable File → Beta Features → \"Allow CreateAssetAsync to be used in Studio\" and restart Studio, or run the PixelForge Uploader (Upload settings).", true)
-			else
-				setStatus("Upload failed: " .. errStr, true)
-			end
-			return
-		end
-
+		-- Not running: the plugin can't upload on its own, so it only ever goes
+		-- through the local Uploader. Direct the user to start it (Upload
+		-- settings has the one-line command + a live "is it running?" check).
 		finishUI()
-		if assetId then
-			onSuccess(assetId, lastLabel or "CreateAssetAsync")
-		else
-			-- Diagnostic: only print the raw return shape when extraction
-			-- failed, so we can refine the AssetId lookup in a future build.
-			-- Success path stays silent to keep Output uncluttered.
-			print("[PixelForge] CreateAssetAsync via " .. tostring(lastLabel) .. " returned:")
-			if returns then
-				for i, ret in returns do
-					print(("  [%d] type=%s value=%s"):format(i, typeof(ret), tostring(ret)))
-					if typeof(ret) == "Instance" then
-						for _, key in { "AssetId", "Id", "ContentId", "Name" } do
-							local okp, v = pcall(function() return (ret :: any)[key] end)
-							if okp and v ~= nil then
-								print(("      .%s = %s"):format(key, tostring(v)))
-							end
-						end
-					end
-				end
-			end
-			setResult(nil)
-			setStatus(("Uploaded via %s but no ID found in return. Full return printed in Output."):format(lastLabel or "?"), true)
-		end
+		setStatus("Start the PixelForge Uploader to upload (see Upload settings below), then try again.", true)
 	end)
 end)
 

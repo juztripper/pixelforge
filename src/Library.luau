@@ -1,7 +1,7 @@
 --!nocheck
 -- Library storage: persists uploaded icons (and optional folders) to a single
 -- plugin:SetSetting key. Items are auto-recorded by the upload flow when an
--- asset id comes back from CreateAssetAsync; the user can later rename, move
+-- asset id comes back from the upload; the user can later rename, move
 -- between folders, or remove them from the Library widget.
 --
 -- Storage shape (one JSON-encoded setting under SETTING_PREFIX .. "library"):
@@ -19,9 +19,8 @@ local Library = {}
 
 export type Item = {
 	id: number,
-	-- The Image asset id the user pastes into ImageLabel.Image. Open Cloud
-	-- uploads with assetType = "Image", so this is the id Roblox returns
-	-- directly; CreateAssetAsync (dev-local fallback) also yields the Image id.
+	-- The Image asset id the user pastes into ImageLabel.Image. Uploads use
+	-- assetType = "Image", so this is the Image id the upload returns directly.
 	assetId: string,
 	name: string,
 	folderId: number?,
@@ -216,15 +215,18 @@ function Library.create(plugin: Plugin, settingKey: string)
 		end
 	end
 
-	-- Removes the folder; items inside fall back to the root rather than being
-	-- deleted along with it (they're the precious data, the folder is a label).
+	-- Removes the folder AND the icon entries inside it (the user expects a
+	-- folder delete to take its contents). Only the Library records are removed;
+	-- the uploaded Roblox assets themselves are untouched (a plugin can't delete
+	-- those). The confirm dialog in LibraryUI warns before this runs.
 	function api.deleteFolder(folderId: number)
 		for i, f in store.folders do
 			if f.id == folderId then
 				table.remove(store.folders, i)
-				for _, it in store.items do
-					if it.folderId == folderId then
-						it.folderId = nil
+				-- Walk backwards so table.remove doesn't skip entries.
+				for j = #store.items, 1, -1 do
+					if store.items[j].folderId == folderId then
+						table.remove(store.items, j)
 					end
 				end
 				save()

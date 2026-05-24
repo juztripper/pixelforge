@@ -2,13 +2,11 @@
 -- Upload module: hands the captured image to the local PixelForge Uploader
 -- over localhost and gets back the Image id.
 --
--- The plugin holds NO API key and references NO Roblox API - it only POSTs raw
--- pixels to localhost. The Uploader holds the key, encodes the PNG, and does
--- the Open Cloud upload from the user's own machine. A store plugin can't
--- upload itself (no CreateAssetAsync, no apis.roblox.com over HttpService) and
--- a REMOTE proxy gets it disabled for "Misusing Roblox Systems"; localhost is
--- allowed, so the plugin offloads the upload to the local Uploader (an npm
--- tool the user runs with `npx pixelforge-uploader`).
+-- The plugin holds NO API key and performs NO upload itself - it only POSTs raw
+-- pixels to localhost. The local helper holds the key, encodes the PNG, and
+-- performs the Open Cloud upload from the user's own machine. The plugin offloads
+-- the upload to that helper (an npm tool the user runs with
+-- `npx pixelforge-uploader`); the plugin only ever talks to localhost.
 --
 --   POST http://localhost:34890/upload
 --     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
@@ -103,16 +101,21 @@ end
 -- writes it to a folder on disk (no Open Cloud, no API key). Returns
 -- (true, savedPath) or (false, errorMessage). Requires the Uploader to be
 -- running -- a plugin can't write files itself, so there is no fallback.
-function Uploader.save(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string)
+function Uploader.save(rgba: string, opts: { width: number, height: number, name: string?, subdir: string? }): (boolean, string)
+	local headers = {
+		["Content-Type"] = "application/octet-stream",
+		["x-pf-width"] = tostring(opts.width),
+		["x-pf-height"] = tostring(opts.height),
+		["x-pf-name"] = headerSafe(opts.name or "Icon"),
+	}
+	-- Optional subfolder: mass exports group their PNGs under one named folder.
+	if opts.subdir and opts.subdir ~= "" then
+		headers["x-pf-subdir"] = headerSafe(opts.subdir)
+	end
 	local request = {
 		Url = BASE_URL .. "/save",
 		Method = "POST",
-		Headers = {
-			["Content-Type"] = "application/octet-stream",
-			["x-pf-width"] = tostring(opts.width),
-			["x-pf-height"] = tostring(opts.height),
-			["x-pf-name"] = headerSafe(opts.name or "Icon"),
-		},
+		Headers = headers,
 		Body = rgba,
 	}
 	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)

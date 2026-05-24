@@ -544,7 +544,7 @@ function robloxRequest(method, url, headers, bodyBuffer) {
 				const raw = Buffer.concat(chunks).toString("utf8");
 				let json = null;
 				try { json = JSON.parse(raw); } catch (_) {}
-				resolve({ status: resp.statusCode, json, raw });
+				resolve({ status: resp.statusCode, json, raw, headers: resp.headers });
 			});
 		});
 		req.on("error", reject);
@@ -554,6 +554,31 @@ function robloxRequest(method, url, headers, bodyBuffer) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Open Cloud rate-limits (429), and occasionally returns a transient 5xx. A
+// batch upload can hit those fast, so retry with backoff instead of hammering:
+// honour Retry-After when Roblox sends it, otherwise grow the wait
+// exponentially (with a little jitter) up to a cap. Gives up after maxAttempts
+// and returns the last response so the caller can surface the real error.
+async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
+	opts = opts || {};
+	const maxAttempts = opts.maxAttempts || 5;
+	for (let attempt = 1; ; attempt++) {
+		const resp = await robloxRequest(method, url, headers, bodyBuffer);
+		const retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
+		if (!retryable || attempt >= maxAttempts) return resp;
+		const retryAfter = Number(resp.headers && resp.headers["retry-after"]);
+		let waitMs;
+		if (Number.isFinite(retryAfter) && retryAfter > 0) {
+			waitMs = Math.min(retryAfter * 1000, 60000);
+		} else {
+			waitMs = Math.min(1000 * 2 ** (attempt - 1), 30000) + Math.floor(Math.random() * 400);
+		}
+		const why = resp.status === 429 ? "Rate limited by Roblox" : "Roblox returned " + resp.status;
+		log(col("yellow", "⏳ " + why + "; waiting " + Math.round(waitMs / 1000) + "s (" + attempt + "/" + (maxAttempts - 1) + ")…"));
+		await sleep(waitMs);
+	}
+}
 
 async function uploadImage(c, name, pngBuffer) {
 	const creator = c.creatorType === "group" ? { groupId: Number(c.creatorId) } : { userId: Number(c.creatorId) };
@@ -565,7 +590,7 @@ async function uploadImage(c, name, pngBuffer) {
 		`--${boundary}${CRLF}Content-Disposition: form-data; name="fileContent"; filename="icon.png"${CRLF}Content-Type: image/png${CRLF}${CRLF}`, "utf8");
 	const body = Buffer.concat([pre, pngBuffer, Buffer.from(`${CRLF}--${boundary}--${CRLF}`, "utf8")]);
 
-	const post = await robloxRequest("POST", ASSETS_URL, {
+	const post = await robloxRequestRetry("POST", ASSETS_URL, {
 		"x-api-key": c.apiKey,
 		"Content-Type": "multipart/form-data; boundary=" + boundary,
 		"Content-Length": body.length,
@@ -624,6 +649,16 @@ function safeFileName(name) {
 	return s || "Icon";
 }
 
+// Like safeFileName but for an optional single subfolder segment (mass exports
+// drop their PNGs in a folder named after the export). Returns "" for missing
+// or unusable input so /save just writes straight to saveDir(). Strips path
+// separators so it can never escape saveDir().
+function safeSubdir(name) {
+	if (!name) return "";
+	let s = String(name).replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+	return s;
+}
+
 // First free "<base>.png", then "<base> (2).png", ... so saves never overwrite.
 function uniquePngPath(dir, base) {
 	let p = path.join(dir, base + ".png");
@@ -648,7 +683,7 @@ function revealFile(filePath) {
 function startServer() {
 	server = http.createServer(async (req, res) => {
 		if (req.method === "GET" && req.url === "/ping") {
-			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "4", configured: canUpload(), saveDir: saveDir() });
+			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "5", configured: canUpload(), saveDir: saveDir() });
 		}
 		if (req.method === "POST" && req.url.startsWith("/save")) {
 			const name = req.headers["x-pf-name"] || "Icon";
@@ -660,13 +695,17 @@ function startServer() {
 				if (rgba.length !== width * height * 4) {
 					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${width * height * 4}.` });
 				}
-				const dir = saveDir();
+				// Optional subfolder (mass exports group their PNGs under one).
+				const sub = safeSubdir(req.headers["x-pf-subdir"]);
+				const dir = sub ? path.join(saveDir(), sub) : saveDir();
 				fs.mkdirSync(dir, { recursive: true });
 				const png = encodePng(rgba, width, height);
 				const outPath = uniquePngPath(dir, safeFileName(name));
 				fs.writeFileSync(outPath, png);
 				saveCount++;
-				revealFile(outPath);
+				// Reveal single saves in the OS file browser; a batch (subfolder
+				// set) would otherwise pop a window per icon, so skip it there.
+				if (!sub) revealFile(outPath);
 				log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
 				return json(res, 200, { path: outPath });
 			} catch (err) {

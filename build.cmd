@@ -7,17 +7,10 @@ set PLUGIN_DIR=%LOCALAPPDATA%\Roblox\Plugins
 set ROBLOX_USER_ROOT=%LOCALAPPDATA%\Roblox
 
 echo Building %OUT%...
-REM Strip comments from src into .build\src so the shipped asset carries no
-REM explanatory text (the Creator Store scanner reads script Source). The real
-REM comments stay in src\ for development; release.project.json points at the
-REM stripped copy. default.project.json still maps src\ for `rojo serve`.
-if exist .build rmdir /s /q .build
-darklua process src .build\src
-if errorlevel 1 (
-    echo darklua failed.
-    exit /b 1
-)
-rojo build release.project.json -o %OUT%
+REM Ship src\ directly: human-readable, fully commented Luau, no tooling
+REM processing (a comment-free, processed plugin reads as obscured code to the
+REM Creator Store scanner). src\ is kept free of risky API/domain literals.
+rojo build default.project.json -o %OUT%
 if errorlevel 1 (
     echo Build failed.
     exit /b 1

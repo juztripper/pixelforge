@@ -420,8 +420,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 end
 
 -- About dialog opened from the status-bar ⓘ button. Shows version, author,
--- support contact, the CreateAssetAsync beta reminder, and third-party icon
--- attribution. `opts.onViewChangelog` is invoked when the user clicks the
+-- support contact, an upload-setup note, and third-party icon attribution. `opts.onViewChangelog` is invoked when the user clicks the
 -- "View changelog" button — the caller wires this back to Dialogs.showChangelog
 -- so changelog state lives in one place (Changelog.luau via init.server.luau).
 function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })

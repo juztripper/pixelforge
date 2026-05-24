@@ -20,10 +20,28 @@ local ExportObj = {}
 
 local FOLDER_NAME = "__PIXELFORGE"
 
--- Remove any leftover export object. Safe to call when nothing exists.
-function ExportObj.clear()
+local function getFolder(create: boolean?): Instance?
 	local f = ServerStorage:FindFirstChild(FOLDER_NAME)
-	if f then
+	if not f and create then
+		f = Instance.new("Folder")
+		f.Name = FOLDER_NAME
+		f.Parent = ServerStorage
+	end
+	return f
+end
+
+-- Remove the throwaway export quad(s) we created, but leave any id modules
+-- (ModuleScripts) the Mass Export flow generated -- those are deliverables the
+-- user wants kept. Removes the shared folder only once nothing remains.
+function ExportObj.clear()
+	local f = getFolder(false)
+	if not f then return end
+	for _, c in f:GetChildren() do
+		if not c:IsA("ModuleScript") then
+			c:Destroy()
+		end
+	end
+	if #f:GetChildren() == 0 then
 		f:Destroy()
 	end
 end
@@ -72,10 +90,10 @@ function ExportObj.export(rgba: buffer, width: number, height: number, name: str
 	meshPart.Anchored = true
 	meshPart.Name = name
 
-	local folder = Instance.new("Folder")
-	folder.Name = FOLDER_NAME
+	-- Reuse the shared folder (it may already hold generated id modules, which
+	-- ExportObj.clear above intentionally preserved).
+	local folder = getFolder(true)
 	meshPart.Parent = folder
-	folder.Parent = ServerStorage
 
 	Selection:Set({ meshPart })
 	return meshPart

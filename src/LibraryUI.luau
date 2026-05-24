@@ -848,23 +848,20 @@ function LibraryUI.create(deps: {
 					label = "Delete folder",
 					danger = true,
 					onClick = function()
-						-- Empty folders disappear silently. Non-empty ones
-						-- prompt because the icons inside represent real
-						-- upload work the user shouldn't lose to a misclick.
-						-- (deleteFolder currently rehomes items to root rather
-						-- than deleting them, but the dialog still confirms
-						-- the intent.)
+						-- Empty folders disappear silently. Non-empty ones prompt
+						-- because deleting now removes the icons inside too, and
+						-- those represent real upload work.
 						if itemCount > 0 then
 							openConfirm({
 								title = "Delete this folder?",
 								body = string.format(
-									"\"%s\" contains %d icon%s. Deleting the folder will move %s back to the root. The icons themselves stay in your library.",
+									"\"%s\" has %d icon%s inside. Deleting it removes %s from your library too. Your uploaded images on Roblox are not affected.",
 									folder.name,
 									itemCount,
 									if itemCount == 1 then "" else "s",
 									if itemCount == 1 then "it" else "them"
 								),
-								confirmLabel = "Delete folder",
+								confirmLabel = "Delete folder and icons",
 								onConfirm = function()
 									library.deleteFolder(folder.id)
 								end,
@@ -1090,9 +1087,9 @@ function LibraryUI.create(deps: {
 			local entries = {
 				{ label = "Rename", onClick = function() nameHandle.enterEditMode() end },
 			}
-			-- "Copy Decal ID" only when the upload path produced a Decal wrapper
-			-- distinct from the Image id (i.e. Open Cloud uploads). Old
-			-- CreateAssetAsync uploads have no Decal id and never see this row.
+			-- "Copy Decal ID" only when an older upload stored a Decal wrapper id
+			-- distinct from the Image id. New Image uploads have no Decal id and
+			-- never see this row.
 			if item.decalId then
 				table.insert(entries, {
 					label = "Copy Decal ID",
