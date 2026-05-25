@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.4.2"
+Changelog.VERSION = "1.5.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,22 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.5.0",
+		date = "2026-05-25",
+		changes = {
+			"Batch Export: select multiple models in Explorer, pick a saved preset, and export them all at once. Save as PNGs, upload to Roblox, or both.",
+			"Review before exporting: every model is captured first, then you get a list to uncheck the ones that didn't turn out right. Only the keepers are saved or uploaded.",
+			"Preset Adjust settings (hue, saturation, brightness, contrast, outline) are applied to every icon in the batch, matching exactly what you see in the main window.",
+		},
+	},
+	{
+		version = "1.4.3",
+		date = "2026-05-24",
+		changes = {
+			"Save PNG now always goes through the PixelForge Uploader. If it isn't running, the plugin shows you how to start it.",
+		},
+	},
 	{
 		version = "1.4.2",
 		date = "2026-05-24",
@@ -34,11 +50,11 @@ Changelog.ENTRIES = {
 		version = "1.4.0",
 		date = "2026-05-24",
 		changes = {
-			"Mass Export: a new toolbar button captures a whole folder of models at once. Pick a saved preset, name the export, and choose to save the PNGs, upload them, or both. Needs the PixelForge Uploader running.",
+			"Batch Export: a new toolbar button captures a whole folder of models at once. Pick a saved preset, name the export, and choose to save the PNGs, upload them, or both. Needs the PixelForge Uploader running.",
 			"Review before publishing: every model is captured first, then you get a grid to uncheck the ones that didn't turn out. Only the keepers are saved or uploaded.",
 			"Tidy results: local PNGs go into a folder named after your export, and uploads land in a matching Library folder. Big batches are spaced out and retried gently if Roblox rate-limits, and uploads can still be held by moderation.",
 			"Name your icons your way: use the model name, the parent's name, or a custom format with {name} {parent} {index} {date}, with a live preview. Names are automatically cleaned so they always save as files. A progress estimate shows how long a big batch has left.",
-			"Optional id table: tick a box and Mass Export shows a copyable table of model name to image id at the end, ready to paste into your own ModuleScript so you can reference icons by name in code.",
+			"Optional id table: tick a box and Batch Export shows a copyable table of model name to image id at the end, ready to paste into your own ModuleScript so you can reference icons by name in code.",
 			"Fix the stragglers: at the end you see which icons failed or were set aside, with one-click retry or re-capture, or jump to the model in Explorer to do it by hand.",
 			"Presets get their own tab, with an Update button to overwrite a preset with your current setup. Presets include the Adjust settings too.",
 			"Deleting a Library folder now also removes the icons inside it (it asks first). Your uploaded images on Roblox are not affected.",

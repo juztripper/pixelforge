@@ -103,6 +103,9 @@ let uploadCount = 0;
 let saveCount = 0;
 const logLines = [];       // recent activity shown in the dashboard
 
+// Batch progress (set by /batch-start, cleared by /batch-end or timeout)
+let batch = null; // { name, total, done, saved, uploaded, failed, t0, timer }
+
 function log(msg) {
 	const ts = new Date().toTimeString().slice(0, 5);
 	logLines.push(col("gray", ts) + "  " + msg);
@@ -110,6 +113,28 @@ function log(msg) {
 	if (uiMode === "menu" || uiMode === "busy") renderDashboard();
 	else if (!interactive) console.log(stripAnsi(ts + "  " + msg));
 	// uiMode === "prompt": hold off, the prompt owns the screen; it renders after.
+}
+
+function batchTick(kind) {
+	if (!batch) return;
+	batch.done++;
+	if (kind === "save") batch.saved++;
+	else if (kind === "upload") batch.uploaded++;
+	else if (kind === "fail") batch.failed++;
+	if (interactive) renderDashboard();
+}
+
+function batchEnd() {
+	if (!batch) return;
+	if (batch.timer) clearTimeout(batch.timer);
+	const b = batch;
+	batch = null;
+	const elapsed = ((Date.now() - b.t0) / 1000).toFixed(1);
+	const parts = [];
+	if (b.saved) parts.push(b.saved + " saved");
+	if (b.uploaded) parts.push(b.uploaded + " uploaded");
+	if (b.failed) parts.push(b.failed + " failed");
+	log(col("green", "✓ ") + bold("Batch \"" + b.name + "\"") + col("gray", ": " + parts.join(", ") + " in " + elapsed + "s"));
 }
 
 // ---------- config ----------
@@ -156,32 +181,62 @@ function renderDashboard() {
 	const out = [CLEAR + HIDE_CURSOR, ""];
 	out.push("  " + col("orange", "◆ ") + bold("PixelForge Uploader"));
 	out.push("  " + rule);
-	out.push("");
-	out.push(row("Status", col("green", "● running") + (canUpload() ? "" : col("gray", "  (save-only)"))));
-	out.push(row("Address", col("cyan", "http://localhost:" + PORT)));
-	if (canUpload()) {
-		out.push(row("Upload to", creatorPhrase(cfg)));
-		out.push(row("API key", col("gray", maskKey(cfg && cfg.apiKey))));
-	}
-	out.push(row("Save to", col("gray", saveDir())));
-	out.push(row("Session", uploadCount + " uploaded · " + saveCount + " saved"));
-	out.push("");
-	out.push("  " + rule);
-	out.push("  " + bold("What would you like to do?"));
-	out.push("");
-	// One source of truth (menuItems) drives both the numbers shown and the
-	// keypress dispatch, so they can never drift out of sync.
-	for (const it of menuItems()) {
-		out.push("    " + col("orange", it.k) + col("gray", "  ") + it.label);
-	}
-	out.push("  " + rule);
-	if (logLines.length) {
-		out.push("  " + bold("Recent"));
-		for (const l of logLines) out.push("    " + l);
+
+	if (batch) {
+		// Dedicated batch view: progress only, no menu
+		out.push("");
+		out.push("  " + bold("Batch Export") + col("gray", ":  ") + col("cyan", batch.name));
+		out.push("");
+		const pct = batch.total > 0 ? batch.done / batch.total : 0;
+		const barW = Math.max(10, W - 4);
+		const filled = Math.round(pct * barW);
+		const bar = col("green", "█".repeat(filled)) + col("gray", "░".repeat(barW - filled));
+		out.push("  " + bar);
+		out.push("");
+		const countStr = batch.done + " / " + batch.total + " steps";
+		const parts = [countStr];
+		if (batch.saved) parts.push(col("cyan", batch.saved + " saved"));
+		if (batch.uploaded) parts.push(col("green", batch.uploaded + " uploaded"));
+		if (batch.failed) parts.push(col("red", batch.failed + " failed"));
+		if (batch.done > 0 && batch.done < batch.total) {
+			const elapsed = (Date.now() - batch.t0) / 1000;
+			const eta = Math.ceil(elapsed / batch.done * (batch.total - batch.done));
+			parts.push(col("gray", "~" + eta + "s left"));
+		}
+		out.push("  " + parts.join(col("gray", "  ·  ")));
+		out.push("");
+		out.push("  " + rule);
+		if (logLines.length) {
+			for (const l of logLines) out.push("    " + l);
+		}
+		out.push("");
 	} else {
-		out.push("  " + col("gray", "Waiting for icons from Studio. Leave this window open."));
+		// Normal dashboard with status + menu
+		out.push("");
+		out.push(row("Status", col("green", "● running") + (canUpload() ? "" : col("gray", "  (save-only)"))));
+		out.push(row("Address", col("cyan", "http://localhost:" + PORT)));
+		if (canUpload()) {
+			out.push(row("Upload to", creatorPhrase(cfg)));
+			out.push(row("API key", col("gray", maskKey(cfg && cfg.apiKey))));
+		}
+		out.push(row("Save to", col("gray", saveDir())));
+		out.push(row("Session", uploadCount + " uploaded · " + saveCount + " saved"));
+		out.push("");
+		out.push("  " + rule);
+		out.push("  " + bold("What would you like to do?"));
+		out.push("");
+		for (const it of menuItems()) {
+			out.push("    " + col("orange", it.k) + col("gray", "  ") + it.label);
+		}
+		out.push("  " + rule);
+		if (logLines.length) {
+			out.push("  " + bold("Recent"));
+			for (const l of logLines) out.push("    " + l);
+		} else {
+			out.push("  " + col("gray", "Waiting for icons from Studio. Leave this window open."));
+		}
+		out.push("");
 	}
-	out.push("");
 	process.stdout.write(out.join("\n") + "\n");
 }
 
@@ -685,32 +740,107 @@ function startServer() {
 		if (req.method === "GET" && req.url === "/ping") {
 			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "5", configured: canUpload(), saveDir: saveDir() });
 		}
+		if (req.method === "POST" && req.url.startsWith("/batch-start")) {
+			await readBody(req);
+			const urlParams = new URL(req.url, "http://localhost").searchParams;
+			const total = Number(req.headers["x-pf-total"] || urlParams.get("total") || 0);
+			const name = req.headers["x-pf-name"] || urlParams.get("name") || "Export";
+			if (batch && batch.timer) clearTimeout(batch.timer);
+			batch = { name, total, done: 0, saved: 0, uploaded: 0, failed: 0, t0: Date.now() };
+			batch.timer = setTimeout(batchEnd, 10 * 60 * 1000);
+			log(col("cyan", "▶ ") + bold("Batch \"" + name + "\"") + col("gray", ": " + total + " icons"));
+			// Bring terminal window to foreground
+			try {
+				const cp = require("child_process");
+				if (process.platform === "darwin") {
+					const tp = process.env.TERM_PROGRAM || "";
+					const app = tp === "iTerm.app" ? "iTerm" : "Terminal";
+					cp.exec("osascript -e 'tell application \"" + app + "\" to activate'");
+				} else if (process.platform === "win32") {
+					// BEL flashes the taskbar on Windows
+					process.stdout.write("\x07");
+				}
+			} catch (_) {}
+			return json(res, 200, { ok: true });
+		}
+		if (req.method === "POST" && req.url === "/batch-end") {
+			await readBody(req);
+			batchEnd();
+			return json(res, 200, { ok: true });
+		}
 		if (req.method === "POST" && req.url.startsWith("/save")) {
-			const name = req.headers["x-pf-name"] || "Icon";
+			const rawName = req.headers["x-pf-name"] || "Icon";
 			try {
 				const width = Number(req.headers["x-pf-width"]);
 				const height = Number(req.headers["x-pf-height"]);
 				const rgba = await readBody(req);
 				if (!width || !height) return json(res, 400, { error: "Missing image dimensions." });
-				if (rgba.length !== width * height * 4) {
-					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${width * height * 4}.` });
-				}
-				// Optional subfolder (mass exports group their PNGs under one).
+				const chunkSize = width * height * 4;
 				const sub = safeSubdir(req.headers["x-pf-subdir"]);
+				// Batch mode: body contains multiple images (each w*h*4 bytes).
+				// Name header format: "mode:Name1|Name2|Name3"
+				// mode = save | upload | both
+				if (rgba.length > chunkSize) {
+					let mode = "save";
+					let nameStr = rawName;
+					const colonIdx = rawName.indexOf(":");
+					if (colonIdx > 0) {
+						const prefix = rawName.slice(0, colonIdx);
+						if (prefix === "save" || prefix === "upload" || prefix === "both") {
+							mode = prefix;
+							nameStr = rawName.slice(colonIdx + 1);
+						}
+					}
+					const names = nameStr.split(",");
+					const count = Math.floor(rgba.length / chunkSize);
+					const dir = sub ? path.join(saveDir(), sub) : saveDir();
+					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+					const results = [];
+					for (let i = 0; i < count; i++) {
+						const n = safeFileName(names[i] || `Icon_${i + 1}`);
+						const chunk = rgba.slice(i * chunkSize, (i + 1) * chunkSize);
+						const png = encodePng(chunk, width, height);
+						let savedPath = null;
+						let imageId = null;
+						if (mode === "save" || mode === "both") {
+							const outPath = uniquePngPath(dir, n);
+							fs.writeFileSync(outPath, png);
+							savedPath = outPath;
+							saveCount++;
+							log(col("cyan", "↓ ") + n + col("gray", " → " + outPath));
+						}
+						if ((mode === "upload" || mode === "both") && canUpload()) {
+							try {
+								imageId = await uploadImage(cfg, n, png);
+								uploadCount++;
+								log(col("green", "✓ ") + n + col("gray", " → Image ") + col("cyan", imageId));
+							} catch (upErr) {
+								results.push({ name: n, savedPath, error: upErr.message || String(upErr) });
+								continue;
+							}
+						}
+						results.push({ name: n, savedPath, imageId });
+					}
+					if ((mode === "save" || mode === "both") && sub) revealFile(dir);
+					return json(res, 200, { path: dir, results, count });
+				}
+				if (rgba.length !== chunkSize) {
+					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${chunkSize}.` });
+				}
 				const dir = sub ? path.join(saveDir(), sub) : saveDir();
 				fs.mkdirSync(dir, { recursive: true });
 				const png = encodePng(rgba, width, height);
-				const outPath = uniquePngPath(dir, safeFileName(name));
+				const outPath = uniquePngPath(dir, safeFileName(rawName));
 				fs.writeFileSync(outPath, png);
 				saveCount++;
-				// Reveal single saves in the OS file browser; a batch (subfolder
-				// set) would otherwise pop a window per icon, so skip it there.
+				batchTick("save");
 				if (!sub) revealFile(outPath);
-				log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
+				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
 				return json(res, 200, { path: outPath });
 			} catch (err) {
+				batchTick("fail");
 				const msg = err && err.message ? err.message : String(err);
-				log(col("red", "✗ " + name + ": " + msg));
+				log(col("red", "✗ " + rawName + ": " + msg));
 				return json(res, 502, { error: msg });
 			}
 		}
@@ -729,15 +859,71 @@ function startServer() {
 				const png = encodePng(rgba, width, height);
 				const imageId = await uploadImage(cfg, name, png);
 				uploadCount++;
+				batchTick("upload");
 				log(col("green", "✓ " + name) + col("gray", " → Image ") + col("cyan", imageId));
 				return json(res, 200, { imageId });
 			} catch (err) {
+				batchTick("fail");
 				const msg = err && err.message ? err.message : String(err);
 				log(col("red", "✗ " + name + ": " + msg));
 				return json(res, 502, { error: msg });
 			}
 		}
-		json(res, 404, { error: "Not found" });
+		if (req.method === "POST" && req.url.startsWith("/batch")) {
+				try {
+					const manifest = JSON.parse(req.headers["x-pf-manifest"] || "[]");
+					const mode = req.headers["x-pf-mode"] || "save";
+					const sub = safeSubdir(req.headers["x-pf-subdir"]);
+					const body = await readBody(req);
+					if (!Array.isArray(manifest) || manifest.length === 0) {
+						return json(res, 400, { error: "Empty manifest." });
+					}
+					const results = [];
+					let offset = 0;
+					const dir = sub ? path.join(saveDir(), sub) : saveDir();
+					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+					let folderId = null;
+					for (const item of manifest) {
+						const w = Number(item.w);
+						const h = Number(item.h);
+						const name = safeFileName(item.name);
+						const size = w * h * 4;
+						if (!w || !h || offset + size > body.length) {
+							results.push({ name, error: "Invalid dimensions or truncated data." });
+							offset += size;
+							continue;
+						}
+						const rgba = body.slice(offset, offset + size);
+						offset += size;
+						const png = encodePng(rgba, w, h);
+						let savedPath = null;
+						let imageId = null;
+						if (mode === "save" || mode === "both") {
+							const outPath = uniquePngPath(dir, name);
+							fs.writeFileSync(outPath, png);
+							savedPath = outPath;
+							saveCount++;
+							log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
+						}
+						if ((mode === "upload" || mode === "both") && canUpload()) {
+							try {
+								imageId = await uploadImage(cfg, name, png);
+								uploadCount++;
+								log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", imageId));
+							} catch (upErr) {
+								results.push({ name, savedPath, error: upErr.message || String(upErr) });
+								continue;
+							}
+						}
+						results.push({ name, savedPath, imageId });
+					}
+					if (sub) revealFile(dir);
+					return json(res, 200, { results });
+				} catch (err) {
+					return json(res, 502, { error: err.message || String(err) });
+				}
+			}
+			json(res, 404, { error: "Not found" });
 	});
 
 	server.listen(PORT, HOST, () => {
