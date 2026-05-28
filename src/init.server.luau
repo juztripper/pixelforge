@@ -1115,7 +1115,9 @@ do
 	local function setExpanded(v: boolean)
 		expanded = v
 		if header then
-			header.Text = (if v then "▾ " else "▸ ") .. titleText
+			-- Full-size triangles (▼ ▶) render in Gotham; the small variants
+			-- (▾ ▸) don't and show as a tofu square.
+			header.Text = (if v then "▼ " else "▶ ") .. titleText
 		end
 		for _, c in adjustSection:GetChildren() do
 			if c ~= header and c:IsA("GuiObject") then
@@ -1821,6 +1823,32 @@ local function frameCameraOnSelection()
 end
 
 centerButton.MouseButton1Click:Connect(frameCameraOnSelection)
+
+-- Wire the viewport overlay's direct-manipulation grips now that the camera
+-- functions exist. The grips write through state + sliders + applyOrbit, so
+-- capture and presets see the same values a slider drag would produce. These
+-- are anonymous closures (no new main-chunk locals) so they don't count against
+-- the 200-local register budget.
+overlay.bindFraming({
+	getFrameInfo = function()
+		local m = getSelectedModel()
+		if not m then return nil end
+		local _, dist, _, radius = orbitTargetCFrame(m)
+		return dist, radius
+	end,
+	setPan = function(x, y)
+		state.panX = math.clamp(x, PAN_MIN, PAN_MAX)
+		state.panY = math.clamp(y, PAN_MIN, PAN_MAX)
+		panXSlider.setValue(state.panX, false)
+		panYSlider.setValue(state.panY, false)
+		applyOrbit()
+	end,
+	setDistance = function(d)
+		state.orbitDistance = math.clamp(d, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
+		distanceSlider.setValue(state.orbitDistance, false)
+		applyOrbit()
+	end,
+})
 
 -- =====================================================================
 -- Presets: populate the Presets section UI.

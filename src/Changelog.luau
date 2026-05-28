@@ -22,6 +22,7 @@ Changelog.ENTRIES = {
 		changes = {
 			"Center camera now fits the model to the frame: it keeps your current angle but moves in or out so the model fills the icon, with no wasted space.",
 			"Batch Export has a new \"Auto-fit each model to the frame\" option. Turn it on and every model is sized to fill the icon on its own, so a mix of big and small models all come out framed the same.",
+			"Frame your model right in the viewport: drag the round grip in the middle to move it, drag any corner to zoom, or scroll the wheel over the crop to zoom. The sliders still work too.",
 		},
 	},
 	{
