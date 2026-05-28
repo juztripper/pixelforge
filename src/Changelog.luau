@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.5.0"
+Changelog.VERSION = "1.6.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,14 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.6.0",
+		date = "2026-05-28",
+		changes = {
+			"Center camera now fits the model to the frame: it keeps your current angle but moves in or out so the model fills the icon, with no wasted space.",
+			"Batch Export has a new \"Auto-fit each model to the frame\" option. Turn it on and every model is sized to fill the icon on its own, so a mix of big and small models all come out framed the same.",
+		},
+	},
 	{
 		version = "1.5.0",
 		date = "2026-05-25",

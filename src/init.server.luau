@@ -1631,6 +1631,127 @@ local function orbitTargetCFrame(model: Model, v: any?): (CFrame, number, Vector
 	return CFrame.lookAt(basePos + shift, center + shift, Vector3.yAxis), dist, center, radius
 end
 
+-- World-space corners of the geometry that actually RENDERS for `target`,
+-- mirroring getFramingTarget's instance choice. We fit to these (the 8 corners
+-- of every visible BasePart) instead of Model:GetBoundingBox(), because that box
+-- is the oriented bounds and its corners jut into empty space around rounded or
+-- irregular models, pushing the camera back and leaving the visible model small.
+local function fitPoints(target: Instance, v: any): { Vector3 }
+	local pts = {}
+	local function addPart(p: BasePart)
+		local s = p.Size / 2
+		local cf = p.CFrame
+		for sx = -1, 1, 2 do
+			for sy = -1, 1, 2 do
+				for sz = -1, 1, 2 do
+					table.insert(pts, cf * Vector3.new(sx * s.X, sy * s.Y, sz * s.Z))
+				end
+			end
+		end
+	end
+	if v.centerMode == "Custom" then
+		local p = v.centerCustomPart
+		if p and p.Parent then addPart(p); return pts end
+	end
+	if target:IsA("Model") then
+		if v.centerMode == "PrimaryPart" and target.PrimaryPart then
+			addPart(target.PrimaryPart); return pts
+		end
+		for _, d in target:GetDescendants() do
+			if d:IsA("BasePart") and d.Transparency < 1 then addPart(d) end
+		end
+		if #pts == 0 then
+			-- Nothing visible: fall back to the bounding box so we still frame it.
+			local cf, size = target:GetBoundingBox()
+			local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+			for sx = -1, 1, 2 do
+				for sy = -1, 1, 2 do
+					for sz = -1, 1, 2 do
+						table.insert(pts, cf * Vector3.new(sx * hx, sy * hy, sz * hz))
+					end
+				end
+			end
+		end
+		return pts
+	end
+	addPart(target :: BasePart)
+	return pts
+end
+
+-- How much of the frame the fitted target should fill (1 = the visible geometry
+-- exactly touches the edges). Kept just under 1 so anti-aliased edges don't clip.
+local FIT_FILL = 0.98
+
+-- Solve for the orbit distance + pan that make `target` fill the capture area as
+-- tightly as possible at the CURRENT yaw/pitch/fov (in `v`). Unlike the sphere
+-- framing in orbitTargetCFrame, this projects the target's visible geometry onto
+-- the view's right/up axes and fits that real 2D silhouette to the cropped icon
+-- rectangle, so long/flat/rounded models and non-square icons stop wasting space.
+-- Returns values in the same units the orbit sliders use (distance multiplier,
+-- panX, panY) so the result flows through preview, capture and presets unchanged.
+-- `vpAR` is the live viewport aspect (width/height); nil falls back to the icon
+-- aspect, which is exact whenever the icon is no wider than the viewport.
+local function computeFitOrbit(target: Instance, v: any?, vpAR: number?): (number, number, number)
+	v = v or state
+	local center, radius = getFramingTarget(target, v)
+	local pts = fitPoints(target, v)
+
+	-- View basis at this yaw/pitch, same convention as orbitTargetCFrame.
+	local yaw, pitch = math.rad(v.orbitYaw), math.rad(v.orbitPitch)
+	local cy, sy = math.cos(yaw), math.sin(yaw)
+	local cp, sp = math.cos(pitch), math.sin(pitch)
+	local offsetUnit = Vector3.new(cp * sy, sp, cp * cy)
+	local lookCF = CFrame.lookAt(center + offsetUnit, center, Vector3.yAxis)
+	local right, up, fwd = lookCF.RightVector, lookCF.UpVector, lookCF.LookVector
+
+	-- Pass 1: lateral extent of the visible corners, to find the silhouette centre.
+	local minR, maxR, minU, maxU = math.huge, -math.huge, math.huge, -math.huge
+	for _, c in pts do
+		local rel = c - center
+		local pr, pu = rel:Dot(right), rel:Dot(up)
+		if pr < minR then minR = pr end
+		if pr > maxR then maxR = pr end
+		if pu < minU then minU = pu end
+		if pu > maxU then maxU = pu end
+	end
+	local cR, cU = (minR + maxR) / 2, (minU + maxU) / 2
+
+	-- Angular half-extents of the FINAL (centre-cropped) icon. The icon keeps the
+	-- viewport's full height when it's no wider than the viewport, otherwise it is
+	-- letterboxed; tanHcrop/tanVcrop always carry the icon's aspect ratio.
+	local tanV = math.tan(math.rad(v.fov) / 2)
+	local iconAR = v.iconWidth / v.iconHeight
+	if not vpAR or vpAR <= 0 then vpAR = iconAR end
+	local cropWfrac, cropHfrac
+	if iconAR > vpAR then
+		cropWfrac, cropHfrac = 1, vpAR / iconAR
+	else
+		cropWfrac, cropHfrac = iconAR / vpAR, 1
+	end
+	local tanHcrop = tanV * vpAR * cropWfrac
+	local tanVcrop = tanV * cropHfrac
+
+	-- Pass 2: smallest camera->centre distance that keeps every corner inside the
+	-- frame, accounting for each corner's own depth (nearer corners loom larger).
+	local need = radius * 0.05
+	for _, c in pts do
+		local rel = c - center
+		local pr = rel:Dot(right) - cR
+		local pu = rel:Dot(up) - cU
+		local pz = rel:Dot(fwd) -- depth beyond the centre plane
+		local dR = math.abs(pr) / (tanHcrop * FIT_FILL) - pz
+		local dU = math.abs(pu) / (tanVcrop * FIT_FILL) - pz
+		if dR > need then need = dR end
+		if dU > need then need = dU end
+	end
+
+	local autoDist = (radius * FRAMING_MARGIN) / tanV
+	local orbitDistance = math.clamp(need / autoDist, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
+	local panX = math.clamp(cR / radius, PAN_MIN, PAN_MAX)
+	local panY = math.clamp(cU / radius, PAN_MIN, PAN_MAX)
+	return orbitDistance, panX, panY
+end
+
 -- Snap-apply orbit driven by the sliders. Used while dragging the orbit
 -- controls. Puts the camera into Scriptable so Studio doesn't fight us.
 applyOrbit = function()
@@ -1674,29 +1795,17 @@ local function frameCameraOnSelection()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
 
-	-- Preserve the user's current viewing angle: derive yaw/pitch from the
-	-- camera's current position relative to the framing target. Reset distance
-	-- and pan so the target lands nicely framed (the angle-only fix).
-	local center, radius = getFramingTarget(m)
-	local offset = cam.CFrame.Position - center
-	if offset.Magnitude < 0.001 then
-		state.orbitYaw = DEFAULT_ORBIT_YAW
-		state.orbitPitch = DEFAULT_ORBIT_PITCH
-	else
-		local horiz = math.sqrt(offset.X * offset.X + offset.Z * offset.Z)
-		state.orbitYaw = math.deg(math.atan2(offset.X, offset.Z))
-		state.orbitPitch = math.clamp(math.deg(math.atan2(offset.Y, horiz)), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
-	end
-	state.orbitDistance = DEFAULT_ORBIT_DISTANCE
-	state.panX = DEFAULT_PAN_X
-	state.panY = DEFAULT_PAN_Y
-	yawSlider.setValue(state.orbitYaw, false)
-	pitchSlider.setValue(state.orbitPitch, false)
+	-- Keep the current angle and field of view exactly as the user set them;
+	-- only move the camera (distance + pan) so the whole model sits centred and
+	-- nearly fills the frame. Yaw, pitch and FOV are deliberately untouched.
+	local vp = cam.ViewportSize
+	local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
+	state.orbitDistance, state.panX, state.panY = computeFitOrbit(m, state, vpAR)
 	distanceSlider.setValue(state.orbitDistance, false)
 	panXSlider.setValue(state.panX, false)
 	panYSlider.setValue(state.panY, false)
 
-	local targetCFrame, distance = orbitTargetCFrame(m)
+	local targetCFrame, distance, _, radius = orbitTargetCFrame(m)
 	cam.CameraType = Enum.CameraType.Scriptable
 
 	local tweenInfo = TweenInfo.new(CENTER_TWEEN_TIME, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
@@ -2130,6 +2239,7 @@ do
 		local sources, presetName, exportName, outputMode = {}, nil, "", "Both"
 		local namingMode = "Model name"
 		local showIdTable = true
+		local autoFit = false
 		local OUTPUT_OPTS = { "Save locally", "Upload to Roblox", "Both" }
 		local NAMING_OPTS = { "Model name", "Parent name", "Custom" }
 		local customFormat = "{name}"
@@ -2277,7 +2387,17 @@ do
 						end
 						curTk = stageModel(model)
 						task.wait(0.15)
-						frameTarget(model, v)
+						local vModel = v
+						if autoFit then
+							-- Keep the preset's angle/fov/size, but refit distance + pan
+							-- to this model's own bounds so every icon fills the frame.
+							local fcam = Workspace.CurrentCamera
+							local fvp = fcam and fcam.ViewportSize
+							local fvpAR = (fvp and fvp.X > 0 and fvp.Y > 0) and (fvp.X / fvp.Y) or nil
+							vModel = table.clone(v)
+							vModel.orbitDistance, vModel.panX, vModel.panY = computeFitOrbit(model, v, fvpAR)
+						end
+						frameTarget(model, vModel)
 						task.wait(0.05)
 						local buf, capErr = captureCtl.captureTarget(model, opts)
 						restoreModel(curTk); curTk = nil
@@ -2737,7 +2857,7 @@ do
 				local newBtn = bui.makeButton("New export", actSec, Color3.fromRGB(70, 130, 90))
 				newBtn.MouseButton1Click:Connect(function()
 					sources = {}; exportName = ""; presetName = nil
-					namingMode = "Model name"; customFormat = "{name}"; showIdTable = true
+					namingMode = "Model name"; customFormat = "{name}"; showIdTable = true; autoFit = false
 					buildSetup()
 				end)
 				setStatus(if failedN == 0 then "Finished." else string.format("Finished with %d error%s.", failedN, if failedN == 1 then "" else "s"), failedN > 0)
@@ -2840,6 +2960,28 @@ do
 				local pn = {}; for _, p in pl do table.insert(pn, p.name) end
 				if not presetName or not findPreset(presetName) then presetName = pn[1] end
 				bui.makeCycle(pSec, { label = "Use preset", options = pn, default = presetName, onChange = function(val) presetName = val end })
+
+				-- Auto-fit: keep the preset's angle, but resize the framing per model
+				-- so every model fills the icon regardless of how big or small it is.
+				local fitRow = Instance.new("Frame")
+				fitRow.BackgroundTransparency = 1; fitRow.Size = UDim2.new(1, 0, 0, 24); fitRow.Parent = pSec
+				local fitCheck = Instance.new("TextButton")
+				fitCheck.BackgroundColor3 = Color3.fromRGB(45, 47, 55); fitCheck.BorderSizePixel = 0
+				fitCheck.Size = UDim2.new(0, 20, 0, 20); fitCheck.Position = UDim2.new(0, 0, 0, 2)
+				fitCheck.Font = Enum.Font.GothamBold; fitCheck.TextSize = 14
+				fitCheck.TextColor3 = Color3.fromRGB(120, 200, 140)
+				fitCheck.Text = if autoFit then "✓" else ""
+				bui.corner(fitCheck, 3); fitCheck.Parent = fitRow
+				local fitLbl = Instance.new("TextLabel")
+				fitLbl.BackgroundTransparency = 1; fitLbl.TextColor3 = Color3.fromRGB(190, 192, 205)
+				fitLbl.Font = Enum.Font.Gotham; fitLbl.TextSize = 12
+				fitLbl.TextXAlignment = Enum.TextXAlignment.Left
+				fitLbl.Text = "Auto-fit each model to the frame"; fitLbl.Size = UDim2.new(1, -28, 1, 0)
+				fitLbl.Position = UDim2.new(0, 28, 0, 0); fitLbl.Parent = fitRow
+				fitCheck.MouseButton1Click:Connect(function()
+					autoFit = not autoFit
+					fitCheck.Text = if autoFit then "✓" else ""
+				end)
 			end
 
 			local oSec = bui.makeSection("Output", cnt, 5)
