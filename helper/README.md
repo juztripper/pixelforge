@@ -1,66 +1,135 @@
 # PixelForge Uploader
 
-A tiny local program that uploads [PixelForge](https://create.roblox.com) icons
-to Roblox through Open Cloud.
+![npm version](https://img.shields.io/npm/v/pixelforge-uploader.svg)
+![node](https://img.shields.io/node/v/pixelforge-uploader.svg)
+![license](https://img.shields.io/npm/l/pixelforge-uploader.svg)
+![dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
 
-## Why a separate program?
+The companion uploader for the **PixelForge** Roblox Studio plugin. It takes the
+icons you capture in Studio and either uploads them to Roblox (via Open Cloud)
+or saves them as transparent PNG files on your computer.
 
-Roblox Studio plugins can't upload assets on their own: `CreateAssetAsync` is
-blocked for Creator-Store installs, and `HttpService` can't reach
-`apis.roblox.com`. A plugin that uploads through a *remote* server gets removed
-for "Misusing Roblox Systems".
-
-So the plugin talks to this small program running on **your own machine**
-(`localhost`), and it does the upload from your own connection. Your API key
-lives only here, never in the plugin.
-
-## Run it
-
-Needs [Node.js](https://nodejs.org) 18+ (one-time install). Then, in a terminal:
+It runs on your own machine, with one command:
 
 ```
 npx pixelforge-uploader
 ```
 
-The first time, it walks you through a short setup (your API key and where to
-upload), then shows a small status screen. Leave it open while you upload; close
-the window when you're done. Same command on Windows and macOS.
+That's it. No install, no account, no sign-up. Same command on Windows and macOS.
+
+---
+
+## Is it safe to run?
+
+Short answer: yes. Here is exactly why, so you don't have to take my word for it.
+
+- **It runs only on your computer.** It opens a tiny local web server on
+  `localhost` (`127.0.0.1:34890`) that the Studio plugin talks to. It is not
+  reachable from the internet.
+- **Zero dependencies.** It's plain Node.js (`http` / `https` / `zlib`). There
+  is no `node_modules` tree to vet, nothing else gets downloaded.
+- **It's one readable file.** The whole program is a single `src.js` (~700
+  lines) shipped right inside this package. Open it and read it, it's all there.
+- **Your API key stays yours.** It's saved locally at
+  `~/.pixelforge-uploader/config.json` (file permissions `600`) and is only ever
+  sent straight to Roblox's official Open Cloud endpoint (`apis.roblox.com`) to
+  do your uploads. It is never sent anywhere else.
+- **No analytics, no telemetry, no background service.** Nothing phones home.
+  When you close the window, it stops.
+
+---
+
+## What it does
+
+```
+Studio (PixelForge plugin)  ──raw pixels over localhost──►  this uploader
+                                                              │
+                                          ┌───────────────────┴───────────────────┐
+                                          ▼                                        ▼
+                                  Upload to Roblox                          Save a PNG file
+                              (Open Cloud, your key)                      (no key needed)
+```
+
+The plugin can't upload images by itself (Roblox blocks that for Studio
+plugins), so it hands the finished pixels to this little helper, which encodes
+the PNG and does the upload from your own connection. Your key lives here, never
+in the plugin.
+
+It also powers PixelForge's **Mass Export**, capturing a whole folder of models
+and saving / uploading them in one go.
+
+---
+
+## Quick start
+
+1. Install [Node.js](https://nodejs.org) 18 or newer (one time, free).
+2. In a terminal, run `npx pixelforge-uploader`.
+3. Follow the short first-run setup (or skip it to just save PNGs).
+4. Leave the window open, then capture and upload from PixelForge in Studio.
+
+Just want to **save PNGs** and not upload? Answer "n" when it asks about
+uploading. Saving needs no API key. You can turn on uploading later from the
+menu.
+
+---
 
 ## First-run setup
 
-A guided wizard asks for:
+A guided wizard asks for two things:
 
-- **API key** - an Open Cloud key with the `asset:write` scope. Create one at
-  https://create.roblox.com/dashboard/credentials (add the "asset" API, check
-  `asset:write`, set IP Address to `0.0.0.0/0`).
-- **Creator** - upload to your account (user) or a group, and the numeric id.
+- **An Open Cloud API key** with the `asset:write` scope. Create one (free) at
+  <https://create.roblox.com/dashboard/credentials>: add the **Assets** API,
+  tick `asset:write`, and set the IP address to `0.0.0.0/0`.
+- **Where to upload**: your account, or a group, plus its numeric id.
 
-These are saved to `~/.pixelforge-uploader/config.json` (permissions 600).
+These are saved locally to `~/.pixelforge-uploader/config.json`. You only do
+this once.
 
-## The status screen
+---
 
-While it's running it shows whether it's connected, where icons upload, and your
-recent uploads. Press a key any time to change things, no restart needed:
+## The dashboard
 
-- `k` - change your API key
-- `c` - switch between your account and a group
-- `t` - test your API key (a quick check that doesn't upload anything)
-- `o` - open the settings folder
-- `r` - redo the whole setup
-- `q` - quit
+While it runs in a terminal, it shows a clean status screen: whether it's
+running, where icons upload, where PNGs save, and your recent activity. A short
+numbered menu lets you change things without restarting; press the number:
 
-You can also re-run setup with `npx pixelforge-uploader reconfigure`, or set the
-env vars `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE`, `PIXELFORGE_CREATOR_ID`
-(handy for scripts; this skips the status screen).
+When uploading is set up:
 
-## Use it
+| Key | Action |
+| --- | --- |
+| `1` | Change your API key |
+| `2` | Switch between your account and a group |
+| `3` | Change the folder where PNGs are saved (opens a folder picker) |
+| `4` | Test your API key (a safe check, uploads nothing) |
+| `q` | Quit |
 
-1. Start it (`npx pixelforge-uploader`).
-2. In Studio, capture an icon in PixelForge and hit Upload.
+In save-only mode the menu is just `1` set up uploading, `2` change the save
+folder, and `q` quit.
 
-The plugin sends the raw pixels here; this app encodes the PNG, uploads it via
-Open Cloud, and hands the Image id back to the plugin. Default port `34890`
-(override with `PIXELFORGE_PORT`).
+---
 
-No dependencies - plain Node `http`/`https`/`zlib`. Your API key only ever goes
-from this app directly to `apis.roblox.com`.
+## Saving PNGs
+
+"Save PNG" in the plugin writes a transparent PNG straight to a folder, with no
+API key and no upload. Files go to `~/Pictures/PixelForge` by default; change
+the folder from menu option `3`. Mass Export drops each batch in its own
+subfolder.
+
+---
+
+## Options for power users
+
+- `npx pixelforge-uploader reconfigure` re-runs the setup wizard.
+- Environment variables (handy for scripts, these skip the dashboard):
+  `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE` (`user` / `group`),
+  `PIXELFORGE_CREATOR_ID`, `PIXELFORGE_SAVE_DIR`, `PIXELFORGE_PORT`
+  (default `34890`).
+
+---
+
+## Need help?
+
+- **X / Twitter:** <https://x.com/juztripper>
+- **Email:** juztripper@hotmail.com
+
+Made for [PixelForge - Icon Tool](https://create.roblox.com).

@@ -6,7 +6,7 @@
 --          (restart Studio if it was open)
 --
 -- USAGE:
---   1. Select a Model in the explorer.
+--   1. Select a Model (or a single Part) in the explorer.
 --   2. Click "PixelForge" in the Plugins toolbar to open the dock widget.
 --   3. Adjust size / camera mode / background mode.
 --   4. Click "Center on selection" to frame the model.
@@ -18,6 +18,7 @@ local plugin = plugin :: Plugin
 
 local CaptureService = game:GetService("CaptureService")
 local AssetService = game:GetService("AssetService")
+local HttpService = game:GetService("HttpService")
 local Selection = game:GetService("Selection")
 local CoreGui = game:GetService("CoreGui")
 local Lighting = game:GetService("Lighting")
@@ -46,7 +47,7 @@ local Changelog = require(script:WaitForChild("Changelog"))
 local library = (require(script:WaitForChild("Library"))).create(plugin, "PixelForge_library")
 
 -- Upload module: POSTs the captured pixels to the local PixelForge Uploader
--- app over localhost, which holds the API key, encodes the PNG, and does the
+-- server over localhost, which holds the API key, encodes the PNG, and does the
 -- Open Cloud upload. The plugin stores no key and references no Roblox API.
 local uploader = require(script:WaitForChild("Uploader"))
 
@@ -255,8 +256,14 @@ local toggleButton = toolbar:CreateButton(
 -- closed on Studio launch, regardless of whether the user left it open last session.
 -- Initial floating size sized to fit either tab without scrolling. Min keeps
 -- some flexibility so the widget can dock comfortably.
+--
+-- Float (not Left): left-docked DockWidgetPluginGuis intermittently fail to
+-- render their pane on the first enable in a session (the "click 3 times" bug),
+-- while floating ones (like the Library widget) appear reliably. Float just sets
+-- the FIRST-open state; the user can drag it to dock left and Studio remembers
+-- that for next time.
 local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Left,
+	Enum.InitialDockState.Float,
 	false,
 	true,
 	340,
@@ -348,7 +355,21 @@ end
 -- reverts to what was captured. Idempotent on both sides.
 local studio = StudioSnapshot.create()
 
+-- Batch Export (its own dock, created later) and the main dock both drive the
+-- Studio camera + capture pipeline, so they must never be open at once or they
+-- fight over the camera. Both are reassigned in the Batch Export do-block;
+-- `notifyMassBusy` shows a hint in the Batch Export status bar (the visible
+-- one, since the main dock is closed) so a silently-ignored click isn't alarming.
+local massExportActive: () -> boolean = function() return false end
+local notifyMassBusy: () -> () = function() end
+
 toggleButton.Click:Connect(function()
+	-- While Batch Export owns the camera, the main dock stays shut (open it by
+	-- closing Batch Export first). Avoids the two clobbering each other.
+	if massExportActive() then
+		notifyMassBusy()
+		return
+	end
 	widget.Enabled = not widget.Enabled
 end)
 
@@ -459,6 +480,8 @@ end
 local tabSetup = makeTabPage()
 local tabCapture = makeTabPage()
 tabCapture.Visible = false
+local tabPresets = makeTabPage()
+tabPresets.Visible = false
 
 local function makeTabButton(text: string, order: number): TextButton
 	local b = Instance.new("TextButton")
@@ -469,24 +492,32 @@ local function makeTabButton(text: string, order: number): TextButton
 	b.TextColor3 = Color3.fromRGB(230, 230, 240)
 	b.BackgroundColor3 = TAB_INACTIVE
 	b.BorderSizePixel = 0
-	b.Size = UDim2.new(0.5, 0, 1, 0)
+	b.Size = UDim2.new(1 / 3, 0, 1, 0)
 	b.LayoutOrder = order
 	b.Parent = tabBar
 	return b
 end
 
-local setupTabBtn = makeTabButton("Setup", 1)
-local captureTabBtn = makeTabButton("Capture", 2)
-setupTabBtn.BackgroundColor3 = TAB_ACTIVE
-
+-- Tables (not per-tab locals) so adding a tab costs no extra main-chunk
+-- register. setActiveTab toggles page visibility + button highlight by name.
+local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
+local tabBtns = {
+	Setup = makeTabButton("Setup", 1),
+	Capture = makeTabButton("Capture", 2),
+	Presets = makeTabButton("Presets", 3),
+}
 local function setActiveTab(which: string)
-	tabSetup.Visible = (which == "Setup")
-	tabCapture.Visible = (which == "Capture")
-	setupTabBtn.BackgroundColor3 = if which == "Setup" then TAB_ACTIVE else TAB_INACTIVE
-	captureTabBtn.BackgroundColor3 = if which == "Capture" then TAB_ACTIVE else TAB_INACTIVE
+	for name, page in tabPages do
+		page.Visible = (name == which)
+	end
+	for name, btn in tabBtns do
+		btn.BackgroundColor3 = if name == which then TAB_ACTIVE else TAB_INACTIVE
+	end
 end
-setupTabBtn.MouseButton1Click:Connect(function() setActiveTab("Setup") end)
-captureTabBtn.MouseButton1Click:Connect(function() setActiveTab("Capture") end)
+for name, btn in tabBtns do
+	btn.MouseButton1Click:Connect(function() setActiveTab(name) end)
+end
+setActiveTab("Setup")
 
 -- Persistent status bar pinned to the bottom of the dock, visible on both tabs.
 local statusBar = Instance.new("Frame")
@@ -503,8 +534,10 @@ statusPad.PaddingLeft = UDim.new(0, 12)
 statusPad.PaddingRight = UDim.new(0, 12)
 statusPad.Parent = statusBar
 
--- Presets section (populated later, once all dependencies exist).
-local presetsSection = makeSection("Presets", tabSetup, 1)
+-- Presets section lives on its own tab (populated later, once all dependencies
+-- exist). It carries the full icon recipe -- camera, size, background AND the
+-- Adjust grade/outline -- so it gets a dedicated page rather than sharing Setup.
+local presetsSection = makeSection("Presets", tabPresets, 1)
 
 -- Selection section
 local selSection = makeSection("Selection", tabSetup, 2)
@@ -1169,11 +1202,36 @@ editor.swapImage = function(img)
 	end
 end
 
-local uploadButton = makeButton("Upload to Roblox", tabCapture)
-uploadButton.LayoutOrder = 5
+-- Upload (primary, wide) + a small icon-only Save button share one row.
+local actionsRow = Instance.new("Frame")
+actionsRow.BackgroundTransparency = 1
+actionsRow.Size = UDim2.new(1, 0, 0, 32)
+actionsRow.LayoutOrder = 5
+actionsRow.Parent = tabCapture
+
+local uploadButton = makeButton("Upload to Roblox", actionsRow)
+uploadButton.Size = UDim2.new(1, -40, 0, 32)
+uploadButton.Position = UDim2.new(0, 0, 0, 0)
 uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
+
+-- Small icon-only "Save PNG" button beside Upload. If the Uploader is running it
+-- saves a PNG via the server; if not, it auto-falls back to the in-Studio export
+-- (no separate button -- the fallback is chosen by whether the server answers).
+local savePngButton = makeButton("", actionsRow)
+savePngButton.Size = UDim2.new(0, 36, 0, 32)
+savePngButton.Position = UDim2.new(1, -36, 0, 0)
+savePngButton.BackgroundColor3 = Color3.fromRGB(70, 90, 110)
+local savePngIcon = Instance.new("ImageLabel")
+savePngIcon.BackgroundTransparency = 1
+savePngIcon.Image = "rbxassetid://100602513164763"
+savePngIcon.ImageColor3 = Color3.fromRGB(240, 240, 240)
+savePngIcon.Size = UDim2.fromOffset(18, 18)
+savePngIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+savePngIcon.Position = UDim2.fromScale(0.5, 0.5)
+savePngIcon.ZIndex = savePngButton.ZIndex + 1
+savePngIcon.Parent = savePngButton
 
 -- "Upload settings" link sits right beneath the Upload button, secondary
 -- styling. Opens the Open Cloud settings dialog (api key + creator config).
@@ -1185,7 +1243,7 @@ uploadSettingsBtn.Font = Enum.Font.Gotham
 uploadSettingsBtn.TextSize = 12
 uploadSettingsBtn.Text = "Upload settings"
 uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
-uploadSettingsBtn.LayoutOrder = 6
+uploadSettingsBtn.LayoutOrder = 7
 uploadSettingsBtn.Parent = tabCapture
 uploadSettingsBtn.MouseEnter:Connect(function()
 	uploadSettingsBtn.TextColor3 = Color3.fromRGB(200, 200, 220)
@@ -1198,7 +1256,7 @@ uploadSettingsBtn.MouseButton1Click:Connect(function()
 end)
 
 -- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", tabCapture, 7)
+local resultSection = makeSection("Last upload", tabCapture, 9)
 resultSection.Visible = false
 
 -- Helper text above the box
@@ -1468,10 +1526,18 @@ heightBox.FocusLost:Connect(overlay.refresh)
 -- Selection tracking
 -- =====================================================================
 
-local function getSelectedModel(): Model?
+-- The capture target: a selected Model, or failing that a single BasePart
+-- (Part/MeshPart/etc.). A Model wins when both are selected. Despite the name,
+-- callers treat the result as an opaque target -- bounds/framing handle both.
+local function getSelectedModel(): Instance?
 	local sel = Selection:Get()
 	for _, inst in sel do
 		if inst:IsA("Model") then
+			return inst
+		end
+	end
+	for _, inst in sel do
+		if inst:IsA("BasePart") then
 			return inst
 		end
 	end
@@ -1484,7 +1550,7 @@ local function refreshSelectionLabel()
 		selectionLabel.Text = "Selected: " .. m.Name
 		selectionLabel.TextColor3 = Color3.fromRGB(200, 220, 200)
 	else
-		selectionLabel.Text = "(select a Model in the explorer)"
+		selectionLabel.Text = "(select a Model or Part in the explorer)"
 		selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
 	end
 end
@@ -1497,10 +1563,18 @@ refreshSelectionLabel()
 
 -- Full-model bounding sphere; used by backdrop sizing and geometry hiding
 -- which always need to cover the entire visible model.
-local function modelBoundingSphere(model: Model): (Vector3, number)
-	local cf, size = model:GetBoundingBox()
+local function modelBoundingSphere(target: Instance): (Vector3, number)
+	local center, size
+	if target:IsA("Model") then
+		local cf
+		cf, size = target:GetBoundingBox()
+		center = cf.Position
+	else
+		-- Single BasePart: its own CFrame + Size are the bounds.
+		center, size = (target :: BasePart).Position, (target :: BasePart).Size
+	end
 	local r = math.sqrt(size.X * size.X + size.Y * size.Y + size.Z * size.Z) / 2
-	return cf.Position, r
+	return center, r
 end
 
 -- The framing target depends on state.centerMode. PrimaryPart / Custom both
@@ -1511,27 +1585,39 @@ local function partBoundingSphere(p: BasePart): (Vector3, number)
 	return p.Position, math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z) / 2
 end
 
-local function getFramingTarget(model: Model): (Vector3, number)
-	if state.centerMode == "PrimaryPart" and model.PrimaryPart then
-		return partBoundingSphere(model.PrimaryPart)
-	elseif state.centerMode == "Custom" then
-		local p = state.centerCustomPart
+local function getFramingTarget(target: Instance, v: any?): (Vector3, number)
+	-- `v` defaults to the live state; the batch flow passes a preset's values so
+	-- each model is framed by the chosen preset instead of the live UI.
+	v = v or state
+	-- Custom re-targets a user-picked part, for Models and single parts alike.
+	-- A preset's values carry no Instance ref (centerCustomPart is nil there), so
+	-- Custom from a preset falls through to whole-model framing.
+	if v.centerMode == "Custom" then
+		local p = v.centerCustomPart
 		if p and p.Parent then
 			return partBoundingSphere(p)
 		end
 	end
-	return modelBoundingSphere(model)
+	-- PrimaryPart only means something for a Model; for a single part it's moot.
+	if target:IsA("Model") then
+		if v.centerMode == "PrimaryPart" and target.PrimaryPart then
+			return partBoundingSphere(target.PrimaryPart)
+		end
+		return modelBoundingSphere(target)
+	end
+	return partBoundingSphere(target :: BasePart)
 end
 
 local activeCameraTween: Tween? = nil
 
-local function orbitTargetCFrame(model: Model): (CFrame, number, Vector3, number)
-	local center, radius = getFramingTarget(model)
-	local fovRad = math.rad(state.fov)
+local function orbitTargetCFrame(model: Model, v: any?): (CFrame, number, Vector3, number)
+	v = v or state
+	local center, radius = getFramingTarget(model, v)
+	local fovRad = math.rad(v.fov)
 	local autoDist = (radius * FRAMING_MARGIN) / math.tan(fovRad / 2)
-	local dist = autoDist * state.orbitDistance
-	local yaw = math.rad(state.orbitYaw)
-	local pitch = math.rad(state.orbitPitch)
+	local dist = autoDist * v.orbitDistance
+	local yaw = math.rad(v.orbitYaw)
+	local pitch = math.rad(v.orbitPitch)
 	local cy, sy = math.cos(yaw), math.sin(yaw)
 	local cp, sp = math.cos(pitch), math.sin(pitch)
 	-- Offset from target: yaw rotates around +Y, pitch tilts up/down.
@@ -1541,7 +1627,7 @@ local function orbitTargetCFrame(model: Model): (CFrame, number, Vector3, number
 	local baseCF = CFrame.lookAt(basePos, center, Vector3.yAxis)
 	-- Pan slides both camera + target along the view's right/up axes by the
 	-- same vector, so rotation is preserved.
-	local shift = baseCF.RightVector * (state.panX * radius) + baseCF.UpVector * (state.panY * radius)
+	local shift = baseCF.RightVector * (v.panX * radius) + baseCF.UpVector * (v.panY * radius)
 	return CFrame.lookAt(basePos + shift, center + shift, Vector3.yAxis), dist, center, radius
 end
 
@@ -1582,7 +1668,7 @@ end
 local function frameCameraOnSelection()
 	local m = getSelectedModel()
 	if not m then
-		setStatus("Select a Model first.", true)
+		setStatus("Select a Model or Part first.", true)
 		return
 	end
 	local cam = Workspace.CurrentCamera
@@ -1635,8 +1721,15 @@ centerButton.MouseButton1Click:Connect(frameCameraOnSelection)
 -- Apply a preset to a different Model to reproduce the same icon style.
 -- centerCustomPart is intentionally not stored — Instance refs can't survive
 -- across sessions, and the picked part is model-specific anyway.
+--
+-- Wrapped in `do ... end` so the whole presets-UI subsystem (list rows, save
+-- box, applyPreset, rebuildPresetsList, ...) lives in block scope and frees
+-- those slots from the main chunk's local-register budget (we are right at
+-- Luau's 200-local limit). Nothing after this block references these locals.
+-- (Body kept at column 0 to avoid a 240-line reindent; Lua ignores it.)
 -- =====================================================================
 
+do
 -- List container (each row added as a child later by rebuildPresetsList).
 local presetsList = Instance.new("Frame")
 presetsList.BackgroundTransparency = 1
@@ -1694,6 +1787,16 @@ savePresetBtn.Position = UDim2.new(1, -72, 0, 1)
 savePresetBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 savePresetBtn.TextSize = 13
 
+-- Make it clear a preset captures everything, including the Adjust grade (which
+-- lives on the Capture tab), and that Update re-saves the current look onto an
+-- existing preset.
+local presetsHint = makeLabel("Saves the camera, size, background and Adjust settings. Use Update to overwrite a preset with the current look.", presetsSection)
+presetsHint.TextColor3 = Color3.fromRGB(120, 122, 135)
+presetsHint.TextSize = 11
+presetsHint.TextWrapped = true
+presetsHint.Size = UDim2.new(1, 0, 0, 34)
+presetsHint.LayoutOrder = 4
+
 -- Forward declaration: applyPreset uses rebuildPresetsList? No, but the row
 -- handlers built by rebuildPresetsList call applyPreset. Declare both.
 local applyPreset: (Presets.Preset) -> ()
@@ -1723,7 +1826,7 @@ rebuildPresetsList = function()
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
 		nameLbl.Text = p.name
-		nameLbl.Size = UDim2.new(1, -110, 1, 0)
+		nameLbl.Size = UDim2.new(1, -146, 1, 0)
 		nameLbl.Position = UDim2.new(0, 10, 0, 0)
 		nameLbl.Parent = row
 
@@ -1735,12 +1838,33 @@ rebuildPresetsList = function()
 		applyBtn.Font = Enum.Font.GothamMedium
 		applyBtn.TextSize = 12
 		applyBtn.Text = "Apply"
-		applyBtn.Size = UDim2.new(0, 62, 0, 22)
-		applyBtn.Position = UDim2.new(1, -100, 0, 3)
+		applyBtn.Size = UDim2.new(0, 44, 0, 22)
+		applyBtn.Position = UDim2.new(1, -138, 0, 3)
 		corner(applyBtn, 4)
 		applyBtn.Parent = row
 		applyBtn.MouseButton1Click:Connect(function()
 			applyPreset(p)
+		end)
+
+		-- Update: overwrite this preset's values with the current setup (the
+		-- "edit" users were missing -- tweak camera/Adjust, then re-save here).
+		local updateBtn = Instance.new("TextButton")
+		updateBtn.AutoButtonColor = true
+		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
+		updateBtn.BorderSizePixel = 0
+		updateBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		updateBtn.Font = Enum.Font.GothamMedium
+		updateBtn.TextSize = 12
+		updateBtn.Text = "Update"
+		updateBtn.Size = UDim2.new(0, 56, 0, 22)
+		updateBtn.Position = UDim2.new(1, -90, 0, 3)
+		corner(updateBtn, 4)
+		updateBtn.Parent = row
+		updateBtn.MouseButton1Click:Connect(function()
+			presets[i] = Presets.fromState(p.name, state)
+			savePresets()
+			rebuildPresetsList()
+			setStatus("Updated preset: " .. p.name)
 		end)
 
 		local delBtn = Instance.new("TextButton")
@@ -1751,8 +1875,8 @@ rebuildPresetsList = function()
 		delBtn.Font = Enum.Font.GothamBold
 		delBtn.TextSize = 14
 		delBtn.Text = "×"
-		delBtn.Size = UDim2.new(0, 26, 0, 22)
-		delBtn.Position = UDim2.new(1, -32, 0, 3)
+		delBtn.Size = UDim2.new(0, 24, 0, 22)
+		delBtn.Position = UDim2.new(1, -30, 0, 3)
 		corner(delBtn, 4)
 		delBtn.Parent = row
 		delBtn.MouseButton1Click:Connect(function()
@@ -1828,7 +1952,7 @@ applyPreset = function(p)
 	if moved then
 		setStatus("Applied preset: " .. p.name)
 	else
-		setStatus("Applied preset: " .. p.name .. " (select a Model to see the framing)")
+		setStatus("Applied preset: " .. p.name .. " (select a Model or Part to see the framing)")
 	end
 end
 
@@ -1848,6 +1972,7 @@ savePresetBtn.MouseButton1Click:Connect(function()
 end)
 
 rebuildPresetsList()
+end -- presets-UI subsystem (see the `do` above)
 
 -- =====================================================================
 -- Capture pipeline (lives in src/Capture.luau)
@@ -1875,6 +2000,906 @@ local captureCtl = CaptureModule.create({
 	readSolid = readSolid,
 })
 
+-- =====================================================================
+-- Batch Export: batch-capture many models from a folder/selection with a saved
+-- preset, then save and/or upload. Its own toolbar button + dock, built lazily
+-- like the Library widget. All logic inline to avoid a separate ModuleScript.
+-- Wrapped in do/end so its locals stay out of the main chunk's register budget.
+-- =====================================================================
+do
+	local batchButton = toolbar:CreateButton(
+		"Batch Export",
+		"Open PixelForge - Batch Export",
+		"rbxassetid://135005198461733"
+	)
+	local batchInfo = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		false,
+		true,
+		480,
+		760,
+		380,
+		480
+	)
+	local batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", batchInfo)
+	batchWidget.Title = "PixelForge - Batch Export"
+	batchWidget.Name = "PixelForgeBatchExport"
+
+	local batchHandle: any = nil
+
+	batchButton.Click:Connect(function()
+		batchWidget.Enabled = not batchWidget.Enabled
+	end)
+	batchWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		batchButton:SetActive(batchWidget.Enabled)
+		if not batchWidget.Enabled and batchHandle and batchHandle.onClose then
+			pcall(batchHandle.onClose)
+		end
+	end)
+
+	massExportActive = function() return batchWidget.Enabled end
+	notifyMassBusy = function()
+		if batchHandle and batchHandle.flashNotice then
+			pcall(batchHandle.flashNotice, "Batch Export is open. Close it to use the main window.")
+		end
+	end
+	batchWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if batchWidget.Enabled and widget.Enabled then
+			widget.Enabled = false
+		end
+	end)
+	task.defer(function()
+		if batchWidget.Enabled then
+			batchWidget.Enabled = false
+		end
+	end)
+
+	local function frameTarget(model, v)
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		local cf = orbitTargetCFrame(model, v)
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.CFrame = cf
+		cam.FieldOfView = v.fov
+	end
+
+	local STAGE_Y = Vector3.new(0, 2048, 0)
+	local bui = UIModule.bind(batchWidget)
+	local batchRunning = false
+	local batchCancel = false
+
+	local function batchBuild()
+		batchHandle = { flashNotice = nil, onClose = nil }
+		local root = Instance.new("Frame")
+		root.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+		root.BorderSizePixel = 0
+		root.Size = UDim2.fromScale(1, 1)
+		root.Parent = batchWidget
+		local TH, SH = 30, 34
+		local title = Instance.new("TextLabel")
+		title.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+		title.BorderSizePixel = 0
+		title.TextColor3 = Color3.fromRGB(210, 214, 226)
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 13
+		title.Text = "Batch Export"
+		title.Size = UDim2.new(1, 0, 0, TH)
+		title.Parent = root
+		local banner = Instance.new("TextLabel")
+		banner.BackgroundColor3 = Color3.fromRGB(214, 150, 45)
+		banner.BorderSizePixel = 0
+		banner.TextColor3 = Color3.fromRGB(25, 22, 12)
+		banner.Font = Enum.Font.GothamBold
+		banner.TextSize = 12
+		banner.TextWrapped = true
+		banner.Text = ""
+		banner.Size = UDim2.new(1, 0, 0, TH)
+		banner.ZIndex = 50
+		banner.Visible = false
+		banner.Parent = root
+		local bnToken = 0
+		batchHandle.flashNotice = function(text)
+			banner.Text = text; banner.Visible = true; bnToken += 1
+			local m = bnToken
+			task.delay(4, function() if m == bnToken then banner.Visible = false end end)
+		end
+		local cnt = Instance.new("ScrollingFrame")
+		cnt.BackgroundTransparency = 1; cnt.BorderSizePixel = 0
+		cnt.Position = UDim2.new(0, 0, 0, TH)
+		cnt.Size = UDim2.new(1, 0, 1, -TH - SH)
+		cnt.CanvasSize = UDim2.new()
+		cnt.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		cnt.ScrollBarThickness = 6
+		cnt.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+		cnt.Parent = root
+		local cp = Instance.new("UIPadding"); cp.PaddingTop = UDim.new(0, 12); cp.PaddingBottom = UDim.new(0, 12)
+		cp.PaddingLeft = UDim.new(0, 12); cp.PaddingRight = UDim.new(0, 12); cp.Parent = cnt
+		local cl = Instance.new("UIListLayout"); cl.Padding = UDim.new(0, 10); cl.SortOrder = Enum.SortOrder.LayoutOrder; cl.Parent = cnt
+		local sb = Instance.new("Frame"); sb.AnchorPoint = Vector2.new(0, 1); sb.Position = UDim2.new(0, 0, 1, 0)
+		sb.Size = UDim2.new(1, 0, 0, SH); sb.BackgroundColor3 = Color3.fromRGB(22, 24, 30); sb.BorderSizePixel = 0; sb.Parent = root
+		local sl = Instance.new("TextLabel"); sl.BackgroundTransparency = 1; sl.TextColor3 = Color3.fromRGB(180, 180, 200)
+		sl.Font = Enum.Font.Gotham; sl.TextSize = 12; sl.TextWrapped = true; sl.TextXAlignment = Enum.TextXAlignment.Left
+		sl.Size = UDim2.new(1, -24, 1, 0); sl.Position = UDim2.new(0, 12, 0, 0); sl.Text = "Ready."; sl.Parent = sb
+		local function setStatus(t, e)
+			sl.Text = t; sl.TextColor3 = if e then Color3.fromRGB(255, 130, 130) else Color3.fromRGB(180, 180, 200)
+		end
+		local function clearCnt()
+			for _, c in cnt:GetChildren() do if c:IsA("GuiObject") then c:Destroy() end end
+		end
+
+		local sources, presetName, exportName, outputMode = {}, nil, "", "Both"
+		local namingMode = "Model name"
+		local showIdTable = true
+		local OUTPUT_OPTS = { "Save locally", "Upload to Roblox", "Both" }
+		local NAMING_OPTS = { "Model name", "Parent name", "Custom" }
+		local customFormat = "{name}"
+
+		local function gatherTargets(roots)
+			local out, seen = {}, {}
+			for _, inst in roots do
+				if inst:IsA("Model") or inst:IsA("BasePart") then
+					if not seen[inst] then seen[inst] = true; table.insert(out, inst) end
+				else
+					for _, d in inst:GetDescendants() do
+						if d:IsA("Model") and not seen[d] then
+							local anc, nested = d.Parent, false
+							while anc and anc ~= inst do
+								if anc:IsA("Model") then nested = true; break end
+								anc = anc.Parent
+							end
+							if not nested then seen[d] = true; table.insert(out, d) end
+						end
+					end
+				end
+			end
+			return out
+		end
+
+		local function findPreset(n)
+			if not n then return nil end
+			for _, p in presets do if p.name == n then return p end end
+			return nil
+		end
+
+		local function sanitizeName(s)
+			local o = {}
+			for i = 1, #s do
+				local b = string.byte(s, i)
+				if b >= 32 and b <= 126 and b ~= 37
+					and b ~= 47 and b ~= 92 and b ~= 58 and b ~= 42
+					and b ~= 63 and b ~= 34 and b ~= 60 and b ~= 62 and b ~= 124 then
+					o[#o + 1] = string.char(b)
+				end
+			end
+			local r = table.concat(o)
+			if r == "" then r = "Icon" end
+			return r
+		end
+
+		local function resolveName(model, index)
+			if namingMode == "Parent name" then
+				return sanitizeName(if model.Parent then model.Parent.Name else model.Name)
+			elseif namingMode == "Custom" then
+				local s = customFormat
+				s = string.gsub(s, "{name}", model.Name)
+				s = string.gsub(s, "{parent}", if model.Parent then model.Parent.Name else "")
+				s = string.gsub(s, "{index}", tostring(index))
+				s = string.gsub(s, "{date}", os.date("%Y-%m-%d"))
+				return sanitizeName(s)
+			end
+			return sanitizeName(model.Name)
+		end
+
+		local buildSetup
+
+		local function stageModel(t)
+			local par, piv = t.Parent, t:GetPivot()
+			t.Parent = Workspace
+			local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = piv:GetComponents()
+			t:PivotTo(CFrame.new(STAGE_Y.X, STAGE_Y.Y, STAGE_Y.Z, r00, r01, r02, r10, r11, r12, r20, r21, r22))
+			return { target = t, parent = par, pivot = piv }
+		end
+		local function restoreModel(tk)
+			pcall(function() tk.target:PivotTo(tk.pivot); tk.target.Parent = tk.parent end)
+		end
+
+		local function applyGrade(src, w, h, v)
+			local c3f = Presets.color3FromRGB
+			local has = v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0
+			local wrk = if has then CaptureMath.applyHSV(src, w, h, v.hueShift, v.saturation, v.brightness, v.contrast) else nil
+			if not wrk then wrk = buffer.create(w * h * 4); buffer.copy(wrk, 0, src, 0, w * h * 4) end
+			local r = math.floor((v.outlineThickness or 0) + 0.5)
+			if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
+			if r > 0 and (v.outlineOpacity or 0) > 0 then
+				return CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
+			end
+			return wrk
+		end
+
+		local function batchSignal(endpoint, headers)
+			pcall(function()
+				HttpService:RequestAsync({
+					Url = "http://localhost:34890" .. endpoint,
+					Method = "POST",
+					Headers = headers or {},
+					Body = "{}",
+				})
+			end)
+		end
+
+		local buildReview, buildDone
+
+		local function runBatch()
+			local preset = findPreset(presetName)
+			if not preset then setStatus("Choose a preset.", true); return end
+			if #sources == 0 then setStatus("Pick models first.", true); return end
+			if exportName == "" then setStatus("Name the export.", true); return end
+			if not uploader.isRunning() then setStatus("Start the PixelForge Uploader first.", true); return end
+
+			local doSave = outputMode == "Save locally" or outputMode == "Both"
+			local doUpload = outputMode == "Upload to Roblox" or outputMode == "Both"
+
+			batchRunning = true; batchCancel = false
+			clearCnt()
+			local sec = bui.makeSection("Capturing", cnt, 1)
+			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
+			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
+			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
+
+			local v = preset.values
+			local c3f = Presets.color3FromRGB
+			local opts = {
+				iconWidth = v.iconWidth, iconHeight = v.iconHeight,
+				backgroundMode = v.backgroundMode,
+				keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+				frameValues = v,
+			}
+			local cam = Workspace.CurrentCamera
+			local camSaved = cam and {
+				cf = cam.CFrame, fov = cam.FieldOfView, type = cam.CameraType,
+				focus = cam.Focus, subject = cam.CameraSubject,
+			} or nil
+
+			task.spawn(function()
+				local items = {}
+				local total = #sources
+				local t0 = os.clock()
+				local curTk = nil
+				local allOk, allErr = pcall(function()
+					for i, model in sources do
+						if batchCancel then break end
+						if not model.Parent then continue end
+						big.Text = string.format("Capturing %d / %d:  %s", i, total, model.Name)
+						if i > 1 then
+							local rem = (os.clock() - t0) / (i - 1) * (total - i + 1)
+							eta.Text = string.format("About %ds left", math.ceil(rem))
+						end
+						curTk = stageModel(model)
+						task.wait(0.15)
+						frameTarget(model, v)
+						task.wait(0.05)
+						local buf, capErr = captureCtl.captureTarget(model, opts)
+						restoreModel(curTk); curTk = nil
+						local n = resolveName(model, i)
+						if buf then
+							local graded = applyGrade(buf, v.iconWidth, v.iconHeight, v)
+							table.insert(items, {
+								name = n, model = model, buf = buffer.tostring(graded),
+								ok = true, keep = true,
+							})
+						else
+							table.insert(items, {
+								name = n, model = model, buf = nil,
+								ok = false, keep = false, capError = capErr,
+							})
+						end
+						task.wait()
+					end
+				end)
+				if curTk then pcall(function() restoreModel(curTk) end) end
+				if cam and camSaved then
+					pcall(function()
+						cam.CameraType = Enum.CameraType.Scriptable
+						cam.CFrame = camSaved.cf
+						cam.FieldOfView = camSaved.fov
+						cam.Focus = camSaved.focus
+						if camSaved.subject then cam.CameraSubject = camSaved.subject end
+					end)
+					task.wait()
+					pcall(function() cam.CameraType = camSaved.type end)
+				end
+
+				batchRunning = false
+				local hasAny = false
+				for _, it in items do if it.ok then hasAny = true; break end end
+				if not hasAny then
+					buildSetup()
+					setStatus("Nothing captured.", true); return
+				end
+				buildReview(items, v, doSave, doUpload)
+			end)
+		end
+
+		buildReview = function(items, v, doSave, doUpload)
+			clearCnt()
+			local THUMB = 96
+
+			local function countKept()
+				local n = 0
+				for _, it in items do if it.keep and it.ok then n += 1 end end
+				return n
+			end
+
+			local section = bui.makeSection("Review", cnt, 1)
+			local intro = bui.makeLabel("", section)
+			intro.TextWrapped = true
+			intro.TextColor3 = Color3.fromRGB(180, 182, 195)
+			intro.Size = UDim2.new(1, 0, 0, 34)
+			local function refreshIntro()
+				local ok = 0
+				for _, it in items do if it.ok then ok += 1 end end
+				intro.Text = string.format("Uncheck any that didn't turn out. Keeping %d of %d.", countKept(), ok)
+			end
+			refreshIntro()
+
+			local toggleRow = Instance.new("Frame")
+			toggleRow.BackgroundTransparency = 1
+			toggleRow.Size = UDim2.new(1, 0, 0, 26)
+			toggleRow.Parent = section
+			local allBtn = bui.makeButton("Keep all", toggleRow, Color3.fromRGB(60, 90, 70))
+			allBtn.Size = UDim2.new(0.5, -3, 1, 0)
+			local noneBtn = bui.makeButton("Keep none", toggleRow, Color3.fromRGB(80, 70, 70))
+			noneBtn.Size = UDim2.new(0.5, -3, 1, 0)
+			noneBtn.Position = UDim2.new(0.5, 3, 0, 0)
+
+			local grid = Instance.new("Frame")
+			grid.BackgroundTransparency = 1
+			grid.AutomaticSize = Enum.AutomaticSize.Y
+			grid.Size = UDim2.new(1, 0, 0, 0)
+			grid.Parent = section
+			local gl = Instance.new("UIGridLayout")
+			gl.CellSize = UDim2.fromOffset(THUMB, THUMB + 26)
+			gl.CellPadding = UDim2.fromOffset(8, 8)
+			gl.SortOrder = Enum.SortOrder.LayoutOrder
+			gl.Parent = grid
+
+			local checkerImg = nil
+			pcall(function()
+				local ci = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
+				local px = buffer.create(16 * 16 * 4)
+				for y = 0, 15 do
+					for x = 0, 15 do
+						local c = if (math.floor(x / 8) + math.floor(y / 8)) % 2 == 0 then 45 else 35
+						local off = (y * 16 + x) * 4
+						buffer.writeu8(px, off, c); buffer.writeu8(px, off + 1, c)
+						buffer.writeu8(px, off + 2, c); buffer.writeu8(px, off + 3, 255)
+					end
+				end
+				ci:WritePixelsBuffer(Vector2.zero, Vector2.new(16, 16), px)
+				checkerImg = ci
+			end)
+
+			local thumbImages = {}
+			local cardRefreshers = {}
+
+			for idx, it in items do
+				local card = Instance.new("TextButton")
+				card.AutoButtonColor = false
+				card.Text = ""
+				card.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+				card.BorderSizePixel = 0
+				card.LayoutOrder = idx
+				bui.corner(card, 6)
+				local cardStroke = bui.stroke(card, Color3.fromRGB(70, 73, 88), 1)
+				card.Parent = grid
+
+				local thumbHolder = Instance.new("Frame")
+				thumbHolder.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+				thumbHolder.BorderSizePixel = 0
+				thumbHolder.Size = UDim2.new(1, -12, 0, 80)
+				thumbHolder.Position = UDim2.new(0, 6, 0, 6)
+				thumbHolder.ClipsDescendants = true
+				bui.corner(thumbHolder, 4)
+				thumbHolder.Parent = card
+
+				local thumbImg = nil
+				if it.ok and it.buf then
+					local ok2, ei = pcall(function()
+						return AssetService:CreateEditableImage({ Size = Vector2.new(THUMB, THUMB) })
+					end)
+					if ok2 and ei then
+						local small = CaptureMath.resizeAndCrop(
+							buffer.fromstring(it.buf), v.iconWidth, v.iconHeight,
+							0, 0, v.iconWidth, v.iconHeight, THUMB, THUMB
+						)
+						pcall(function() ei:WritePixelsBuffer(Vector2.zero, Vector2.new(THUMB, THUMB), small) end)
+						thumbImages[idx] = ei
+						if checkerImg then
+							local ck = Instance.new("ImageLabel")
+							ck.BackgroundTransparency = 1; ck.BorderSizePixel = 0
+							ck.ScaleType = Enum.ScaleType.Tile
+							ck.TileSize = UDim2.fromOffset(16, 16)
+							ck.ImageContent = Content.fromObject(checkerImg)
+							ck.Size = UDim2.fromScale(1, 1)
+							ck.Parent = thumbHolder
+						end
+						thumbImg = Instance.new("ImageLabel")
+						thumbImg.BackgroundTransparency = 1
+						thumbImg.ScaleType = Enum.ScaleType.Fit
+						thumbImg.Size = UDim2.fromScale(1, 1)
+						thumbImg.ImageContent = Content.fromObject(ei)
+						thumbImg.Parent = thumbHolder
+					end
+				else
+					local fail = Instance.new("TextLabel")
+					fail.BackgroundTransparency = 1
+					fail.TextColor3 = Color3.fromRGB(235, 140, 140)
+					fail.Font = Enum.Font.Gotham; fail.TextSize = 11
+					fail.TextWrapped = true; fail.Text = "capture failed"
+					fail.Size = UDim2.fromScale(1, 1)
+					fail.Parent = thumbHolder
+				end
+
+				local nameLbl = Instance.new("TextLabel")
+				nameLbl.BackgroundTransparency = 1
+				nameLbl.TextColor3 = if it.ok then Color3.fromRGB(220, 222, 232) else Color3.fromRGB(120, 120, 130)
+				nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 11
+				nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+				nameLbl.Text = it.name
+				nameLbl.Size = UDim2.new(1, -12, 0, 16)
+				nameLbl.Position = UDim2.new(0, 6, 0, THUMB - 10)
+				nameLbl.Parent = card
+
+				local check = Instance.new("TextLabel")
+				check.BackgroundTransparency = 1
+				check.Font = Enum.Font.GothamBold; check.TextSize = 13
+				check.TextXAlignment = Enum.TextXAlignment.Right
+				check.Size = UDim2.new(1, -12, 0, 16)
+				check.Position = UDim2.new(0, 6, 1, -18)
+				check.Parent = card
+
+				local function refresh()
+					if not it.ok then
+						cardStroke.Color = Color3.fromRGB(80, 55, 55)
+						check.Text = ""; check.TextColor3 = Color3.fromRGB(100, 100, 110)
+						if thumbImg then thumbImg.ImageTransparency = 0.7 end
+					elseif it.keep then
+						cardStroke.Color = Color3.fromRGB(90, 170, 110)
+						check.Text = "✓ keep"
+						check.TextColor3 = Color3.fromRGB(120, 200, 140)
+						if thumbImg then thumbImg.ImageTransparency = 0 end
+					else
+						cardStroke.Color = Color3.fromRGB(70, 73, 88)
+						check.Text = "skip"
+						check.TextColor3 = Color3.fromRGB(140, 142, 155)
+						if thumbImg then thumbImg.ImageTransparency = 0.55 end
+					end
+				end
+				refresh()
+				cardRefreshers[idx] = refresh
+
+				card.MouseButton1Click:Connect(function()
+					if not it.ok then return end
+					it.keep = not it.keep
+					refresh(); refreshIntro()
+				end)
+			end
+
+			allBtn.MouseButton1Click:Connect(function()
+				for _, it in items do if it.ok then it.keep = true end end
+				for _, r in cardRefreshers do r() end
+				refreshIntro()
+			end)
+			noneBtn.MouseButton1Click:Connect(function()
+				for _, it in items do it.keep = false end
+				for _, r in cardRefreshers do r() end
+				refreshIntro()
+			end)
+
+			local actSec = bui.makeSection("Export", cnt, 2)
+			local go = bui.makeButton("Export kept", actSec, Color3.fromRGB(140, 100, 60))
+			go.Size = UDim2.new(1, 0, 0, 38); go.TextSize = 15
+			go.MouseButton1Click:Connect(function()
+				if batchRunning then return end
+				local kept = {}
+				for _, it in items do
+					if it.keep and it.ok then table.insert(kept, it) end
+				end
+				if #kept == 0 then setStatus("Nothing kept.", true); return end
+				for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
+				if checkerImg then pcall(function() checkerImg:Destroy() end) end
+				buildDone(kept, items, v, doSave, doUpload)
+			end)
+
+			local backBtn = bui.makeButton("Back to setup", actSec, Color3.fromRGB(60, 60, 70))
+			backBtn.MouseButton1Click:Connect(function()
+				for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
+				if checkerImg then pcall(function() checkerImg:Destroy() end) end
+				buildSetup()
+			end)
+
+			setStatus(string.format("%d / %d kept. Click icons to skip, then Export.", countKept(), #items))
+		end
+
+		buildDone = function(kept, allItems, v, doSave, doUpload)
+			batchRunning = true; batchCancel = false
+			clearCnt()
+			local sec = bui.makeSection("Publishing", cnt, 1)
+			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
+			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
+			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
+
+			task.spawn(function()
+				local stepsPerItem = (if doSave then 1 else 0) + (if doUpload then 1 else 0)
+				local batchTotal = #kept * stepsPerItem
+				batchSignal("/batch-start?total=" .. tostring(batchTotal), {
+					["x-pf-total"] = tostring(batchTotal),
+					["x-pf-name"] = exportName,
+				})
+
+				local results = {}
+				local folderId = nil
+				if doUpload then
+					pcall(function()
+						local f = library.addFolder(exportName)
+						folderId = f.id
+					end)
+				end
+				local pubT0 = os.clock()
+				for i, it in kept do
+					if batchCancel then break end
+					big.Text = string.format("Publishing %d / %d:  %s", i, #kept, it.name)
+					if i > 1 then
+						local rem = (os.clock() - pubT0) / (i - 1) * (#kept - i + 1)
+						eta.Text = string.format("About %ds left", math.ceil(rem))
+					end
+					local r = { name = it.name, model = it.model, saved = false, uploaded = false, imageId = nil, error = nil }
+					if doSave then
+						local sok, sp = uploader.save(it.buf, {
+							width = v.iconWidth, height = v.iconHeight,
+							name = it.name, subdir = exportName,
+						})
+						if sok then r.saved = true; r.path = sp
+						else r.error = sp end
+					end
+					if doUpload and not r.error then
+						local uok, uid = uploader.upload(it.buf, {
+							width = v.iconWidth, height = v.iconHeight,
+							name = it.name,
+						})
+						if uok then
+							r.uploaded = true; r.imageId = uid
+							pcall(function() library.addItem(uid, it.name, folderId) end)
+						else
+							r.error = uid
+						end
+					end
+					table.insert(results, r)
+					task.wait(0.15)
+				end
+				eta.Text = ""
+				batchSignal("/batch-end")
+
+				batchRunning = false
+				clearCnt()
+
+				local savedN, uploadedN, failedN = 0, 0, 0
+				local failedItems = {}
+				local skipped = {}
+				local capFailed = {}
+				for _, r in results do
+					if r.saved then savedN += 1 end
+					if r.uploaded then uploadedN += 1 end
+					if r.error then failedN += 1; table.insert(failedItems, r) end
+				end
+				for _, it in allItems do
+					if it.ok and not it.keep then table.insert(skipped, it) end
+					if not it.ok then table.insert(capFailed, it) end
+				end
+
+				local doneSec = bui.makeSection("Done", cnt, 1)
+				local parts = {}
+				if savedN > 0 then table.insert(parts, string.format("%d saved", savedN)) end
+				if uploadedN > 0 then table.insert(parts, string.format("%d uploaded", uploadedN)) end
+				if failedN > 0 then table.insert(parts, string.format("%d failed", failedN)) end
+				if #skipped > 0 then table.insert(parts, string.format("%d skipped", #skipped)) end
+				if #capFailed > 0 then table.insert(parts, string.format("%d capture failed", #capFailed)) end
+				local sumText = table.concat(parts, ", ") .. "."
+				local sumLbl = bui.makeLabel(sumText, doneSec)
+				sumLbl.TextWrapped = true; sumLbl.Size = UDim2.new(1, 0, 0, 32)
+				sumLbl.TextColor3 = if failedN == 0 and #capFailed == 0
+					then Color3.fromRGB(200, 220, 200)
+					else Color3.fromRGB(255, 210, 140)
+
+				if doSave and savedN > 0 then
+					local saveLbl = bui.makeLabel("PNGs saved to the Uploader's save folder.", doneSec)
+					saveLbl.TextWrapped = true; saveLbl.TextSize = 12
+					saveLbl.TextColor3 = Color3.fromRGB(150, 160, 180); saveLbl.Size = UDim2.new(1, 0, 0, 22)
+				end
+
+				if doUpload and uploadedN > 0 then
+					local libLbl = bui.makeLabel(
+						string.format("Added to Library folder \"%s\".", exportName), doneSec
+					)
+					libLbl.TextWrapped = true; libLbl.TextSize = 12
+					libLbl.TextColor3 = Color3.fromRGB(150, 180, 160); libLbl.Size = UDim2.new(1, 0, 0, 22)
+				end
+
+				-- ID table
+				if showIdTable and uploadedN > 0 then
+					local idSec = bui.makeSection("ID table", cnt, 2)
+					local lines = { "return {" }
+					for _, r in results do
+						if r.imageId then
+							table.insert(lines, string.format('\t["%s"] = "rbxassetid://%s",', r.name, r.imageId))
+						end
+					end
+					table.insert(lines, "}")
+					local idBox = Instance.new("TextBox")
+					idBox.BackgroundColor3 = Color3.fromRGB(30, 32, 40); idBox.BorderSizePixel = 0
+					idBox.TextColor3 = Color3.fromRGB(200, 210, 230); idBox.Font = Enum.Font.Code
+					idBox.TextSize = 12; idBox.ClearTextOnFocus = false; idBox.TextEditable = false
+					idBox.TextXAlignment = Enum.TextXAlignment.Left; idBox.TextYAlignment = Enum.TextYAlignment.Top
+					idBox.TextWrapped = true; idBox.Text = table.concat(lines, "\n")
+					local lineH = 15
+					idBox.Size = UDim2.new(1, 0, 0, math.max(60, (#lines) * lineH + 16))
+					local idp = Instance.new("UIPadding"); idp.PaddingTop = UDim.new(0, 6); idp.PaddingBottom = UDim.new(0, 6)
+					idp.PaddingLeft = UDim.new(0, 8); idp.PaddingRight = UDim.new(0, 8); idp.Parent = idBox
+					bui.corner(idBox, 4); idBox.Parent = idSec
+					local hint = bui.makeLabel("Click the box, Ctrl+A, Ctrl+C to copy.", idSec)
+					hint.TextSize = 11; hint.TextColor3 = Color3.fromRGB(120, 122, 135); hint.Size = UDim2.new(1, 0, 0, 18)
+				end
+
+				-- Failed items with Select in Explorer
+				if failedN > 0 then
+					local fSec = bui.makeSection("Failed", cnt, 3)
+					for _, r in failedItems do
+						local row = Instance.new("Frame")
+						row.BackgroundTransparency = 1; row.Size = UDim2.new(1, 0, 0, 22); row.Parent = fSec
+						local fl = Instance.new("TextLabel")
+						fl.BackgroundTransparency = 1; fl.TextColor3 = Color3.fromRGB(255, 140, 140)
+						fl.Font = Enum.Font.Gotham; fl.TextSize = 12; fl.TextXAlignment = Enum.TextXAlignment.Left
+						fl.Text = r.name; fl.Size = UDim2.new(1, -60, 1, 0); fl.Parent = row
+						if r.model and r.model.Parent then
+							local sb = Instance.new("TextButton")
+							sb.BackgroundColor3 = Color3.fromRGB(50, 55, 65); sb.BorderSizePixel = 0
+							sb.TextColor3 = Color3.fromRGB(160, 170, 200); sb.Font = Enum.Font.Gotham
+							sb.TextSize = 11; sb.Text = "Select"; sb.Size = UDim2.new(0, 50, 0, 18)
+							sb.Position = UDim2.new(1, -50, 0, 2)
+							bui.corner(sb, 3); sb.Parent = row
+							sb.MouseButton1Click:Connect(function()
+								pcall(function() Selection:Set({ r.model }) end)
+							end)
+						end
+					end
+					local fHint = bui.makeLabel("Check the Uploader terminal for details.", fSec)
+					fHint.TextWrapped = true; fHint.TextSize = 11
+					fHint.TextColor3 = Color3.fromRGB(150, 130, 120); fHint.Size = UDim2.new(1, 0, 0, 22)
+				end
+
+				-- Capture failed with Select in Explorer
+				if #capFailed > 0 then
+					local cSec = bui.makeSection("Capture failed", cnt, 4)
+					for _, it in capFailed do
+						local row = Instance.new("Frame")
+						row.BackgroundTransparency = 1; row.Size = UDim2.new(1, 0, 0, 22); row.Parent = cSec
+						local cl = Instance.new("TextLabel")
+						cl.BackgroundTransparency = 1; cl.TextColor3 = Color3.fromRGB(255, 170, 130)
+						cl.Font = Enum.Font.Gotham; cl.TextSize = 12; cl.TextXAlignment = Enum.TextXAlignment.Left
+						cl.Text = it.name; cl.Size = UDim2.new(1, -60, 1, 0); cl.Parent = row
+						if it.model and it.model.Parent then
+							local sb = Instance.new("TextButton")
+							sb.BackgroundColor3 = Color3.fromRGB(50, 55, 65); sb.BorderSizePixel = 0
+							sb.TextColor3 = Color3.fromRGB(160, 170, 200); sb.Font = Enum.Font.Gotham
+							sb.TextSize = 11; sb.Text = "Select"; sb.Size = UDim2.new(0, 50, 0, 18)
+							sb.Position = UDim2.new(1, -50, 0, 2)
+							bui.corner(sb, 3); sb.Parent = row
+							sb.MouseButton1Click:Connect(function()
+								pcall(function() Selection:Set({ it.model }) end)
+							end)
+						end
+					end
+				end
+
+				-- Actions
+				local actSec = bui.makeSection("", cnt, 5)
+				if failedN > 0 then
+					local retryBtn = bui.makeButton("Retry failed", actSec, Color3.fromRGB(140, 100, 60))
+					retryBtn.MouseButton1Click:Connect(function()
+						if batchRunning then return end
+						local retryItems = {}
+						for _, r in failedItems do
+							for _, it in allItems do
+								if it.model == r.model and it.buf then
+									table.insert(retryItems, { name = r.name, model = it.model, buf = it.buf, ok = true, keep = true })
+									break
+								end
+							end
+						end
+						if #retryItems == 0 then setStatus("Nothing to retry.", true); return end
+						buildDone(retryItems, allItems, v, doSave, doUpload)
+					end)
+				end
+				if #skipped > 0 then
+					local recapBtn = bui.makeButton("Re-capture skipped", actSec, Color3.fromRGB(90, 100, 130))
+					recapBtn.MouseButton1Click:Connect(function()
+						if batchRunning then return end
+						sources = {}
+						for _, it in skipped do
+							if it.model and it.model.Parent then table.insert(sources, it.model) end
+						end
+						if #sources == 0 then setStatus("Skipped models no longer exist.", true); return end
+						runBatch()
+					end)
+				end
+				local newBtn = bui.makeButton("New export", actSec, Color3.fromRGB(70, 130, 90))
+				newBtn.MouseButton1Click:Connect(function()
+					sources = {}; exportName = ""; presetName = nil
+					namingMode = "Model name"; customFormat = "{name}"; showIdTable = true
+					buildSetup()
+				end)
+				setStatus(if failedN == 0 then "Finished." else string.format("Finished with %d error%s.", failedN, if failedN == 1 then "" else "s"), failedN > 0)
+			end)
+		end
+
+		buildSetup = function()
+			clearCnt(); batchCancel = false
+			if not uploader.isRunning() then
+				local sec = bui.makeSection("Uploader required", cnt, 0)
+				local w = bui.makeLabel("Batch Export needs the PixelForge Uploader running.", sec)
+				w.TextWrapped = true; w.TextColor3 = Color3.fromRGB(235, 200, 140); w.Size = UDim2.new(1, 0, 0, 30)
+				local ob = bui.makeButton("How to start it", sec, Color3.fromRGB(120, 100, 60))
+				ob.MouseButton1Click:Connect(openConfigureUpload)
+				local rc = bui.makeButton("I started it, re-check", sec, Color3.fromRGB(70, 100, 130))
+				rc.MouseButton1Click:Connect(buildSetup)
+			end
+			local refreshNaming = nil
+			local srcSec = bui.makeSection("Models", cnt, 1)
+			local srcLbl = bui.makeLabel("Select a folder or models in Explorer, then click below.", srcSec)
+			srcLbl.TextWrapped = true; srcLbl.Size = UDim2.new(1, 0, 0, 32)
+			local function refreshSrc()
+				if #sources == 0 then
+					srcLbl.Text = "Select a folder or models in Explorer, then click below."
+					srcLbl.TextColor3 = Color3.fromRGB(180, 180, 190)
+				else
+					srcLbl.Text = string.format("%d model%s ready.", #sources, if #sources == 1 then "" else "s")
+					srcLbl.TextColor3 = Color3.fromRGB(190, 220, 190)
+				end
+				if refreshNaming then refreshNaming() end
+			end
+			local rb = bui.makeButton("Use Explorer selection", srcSec, Color3.fromRGB(70, 100, 130))
+			rb.MouseButton1Click:Connect(function()
+				sources = gatherTargets(Selection:Get()); refreshSrc()
+			end)
+			refreshSrc()
+
+			local nmSec = bui.makeSection("Export name", cnt, 2)
+			local nmBox = Instance.new("TextBox")
+			nmBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45); nmBox.BorderSizePixel = 0
+			nmBox.TextColor3 = Color3.fromRGB(240, 240, 240); nmBox.PlaceholderText = "e.g. World 1 Pets"
+			nmBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135); nmBox.Font = Enum.Font.Gotham
+			nmBox.TextSize = 13; nmBox.Text = exportName; nmBox.ClearTextOnFocus = false
+			nmBox.TextXAlignment = Enum.TextXAlignment.Left; nmBox.Size = UDim2.new(1, 0, 0, 28)
+			local np = Instance.new("UIPadding"); np.PaddingLeft = UDim.new(0, 8); np.PaddingRight = UDim.new(0, 8); np.Parent = nmBox
+			bui.corner(nmBox, 4); nmBox.Parent = nmSec
+			nmBox.FocusLost:Connect(function() exportName = nmBox.Text:gsub("^%s+", ""):gsub("%s+$", "") end)
+
+			local nameSec = bui.makeSection("Icon naming", cnt, 3)
+			local previewLbl = bui.makeLabel("", nameSec)
+			previewLbl.TextSize = 11; previewLbl.TextColor3 = Color3.fromRGB(150, 180, 160)
+			previewLbl.TextWrapped = true; previewLbl.Size = UDim2.new(1, 0, 0, 16)
+			previewLbl.LayoutOrder = 5
+			local cfLabel = bui.makeLabel("Format: {name} {parent} {index} {date}", nameSec)
+			cfLabel.TextSize = 11; cfLabel.TextColor3 = Color3.fromRGB(120, 122, 135); cfLabel.Size = UDim2.new(1, 0, 0, 16)
+			cfLabel.LayoutOrder = 10
+			local cfBox = Instance.new("TextBox")
+			cfBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45); cfBox.BorderSizePixel = 0
+			cfBox.TextColor3 = Color3.fromRGB(240, 240, 240); cfBox.PlaceholderText = "{name}"
+			cfBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135); cfBox.Font = Enum.Font.Code
+			cfBox.TextSize = 12; cfBox.Text = customFormat; cfBox.ClearTextOnFocus = false
+			cfBox.TextXAlignment = Enum.TextXAlignment.Left; cfBox.Size = UDim2.new(1, 0, 0, 26)
+			cfBox.LayoutOrder = 11
+			local cfp = Instance.new("UIPadding"); cfp.PaddingLeft = UDim.new(0, 8); cfp.PaddingRight = UDim.new(0, 8); cfp.Parent = cfBox
+			bui.corner(cfBox, 4); cfBox.Parent = nameSec
+			cfBox:GetPropertyChangedSignal("Text"):Connect(function()
+				customFormat = cfBox.Text
+				if refreshNaming then refreshNaming() end
+			end)
+			cfBox.FocusLost:Connect(function()
+				local t = cfBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+				if t == "" then t = "{name}" end
+				customFormat = t; cfBox.Text = t
+			end)
+			refreshNaming = function()
+				local isCustom = namingMode == "Custom"
+				cfLabel.Visible = isCustom
+				cfBox.Visible = isCustom
+				local sample = if #sources > 0 then sources[1] else nil
+				if sample then
+					previewLbl.Text = "Preview: " .. resolveName(sample, 1)
+					previewLbl.Visible = true
+				else
+					previewLbl.Text = ""
+					previewLbl.Visible = false
+				end
+			end
+			bui.makeCycle(nameSec, { label = "Naming", options = NAMING_OPTS, default = namingMode, onChange = function(val)
+				namingMode = val
+				refreshNaming()
+			end })
+			refreshNaming()
+
+			local pSec = bui.makeSection("Preset", cnt, 4)
+			local pl = presets
+			if #pl == 0 then
+				local n = bui.makeLabel("No presets yet. Save one in the main window.", pSec)
+				n.TextWrapped = true; n.TextColor3 = Color3.fromRGB(235, 200, 140); n.Size = UDim2.new(1, 0, 0, 36)
+			else
+				local pn = {}; for _, p in pl do table.insert(pn, p.name) end
+				if not presetName or not findPreset(presetName) then presetName = pn[1] end
+				bui.makeCycle(pSec, { label = "Use preset", options = pn, default = presetName, onChange = function(val) presetName = val end })
+			end
+
+			local oSec = bui.makeSection("Output", cnt, 5)
+			bui.makeCycle(oSec, { label = "Save / upload", options = OUTPUT_OPTS, default = outputMode, onChange = function(val) outputMode = val end })
+			local idRow = Instance.new("Frame")
+			idRow.BackgroundTransparency = 1; idRow.Size = UDim2.new(1, 0, 0, 24); idRow.Parent = oSec
+			local idCheck = Instance.new("TextButton")
+			idCheck.BackgroundColor3 = Color3.fromRGB(45, 47, 55); idCheck.BorderSizePixel = 0
+			idCheck.Size = UDim2.new(0, 20, 0, 20); idCheck.Position = UDim2.new(0, 0, 0, 2)
+			idCheck.Font = Enum.Font.GothamBold; idCheck.TextSize = 14
+			idCheck.TextColor3 = Color3.fromRGB(120, 200, 140)
+			idCheck.Text = if showIdTable then "✓" else ""
+			bui.corner(idCheck, 3); idCheck.Parent = idRow
+			local idLbl = Instance.new("TextLabel")
+			idLbl.BackgroundTransparency = 1; idLbl.TextColor3 = Color3.fromRGB(190, 192, 205)
+			idLbl.Font = Enum.Font.Gotham; idLbl.TextSize = 12
+			idLbl.TextXAlignment = Enum.TextXAlignment.Left
+			idLbl.Text = "Show name = image id table"; idLbl.Size = UDim2.new(1, -28, 1, 0)
+			idLbl.Position = UDim2.new(0, 28, 0, 0); idLbl.Parent = idRow
+			idCheck.MouseButton1Click:Connect(function()
+				showIdTable = not showIdTable
+				idCheck.Text = if showIdTable then "✓" else ""
+			end)
+
+			local rSec = Instance.new("Frame")
+			rSec.BackgroundTransparency = 1
+			rSec.AutomaticSize = Enum.AutomaticSize.Y
+			rSec.Size = UDim2.new(1, 0, 0, 0)
+			rSec.LayoutOrder = 6
+			rSec.Parent = cnt
+			local go = bui.makeButton("Capture all", rSec, Color3.fromRGB(80, 140, 90))
+			go.Size = UDim2.new(1, 0, 0, 40); go.TextSize = 16
+			go.MouseButton1Click:Connect(function()
+				if batchRunning then return end
+				exportName = nmBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+				local t = cfBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+				if t == "" then t = "{name}" end
+				customFormat = t
+				refreshNaming()
+				runBatch()
+			end)
+			setStatus("Pick models, name the export, choose a preset, then Capture all.")
+		end
+
+		batchHandle.onClose = function() batchCancel = true end
+		batchHandle.rebuild = buildSetup
+		buildSetup()
+	end
+
+	batchWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if not batchWidget.Enabled then return end
+		if not batchHandle then batchBuild(); return end
+		if not batchRunning and batchHandle.rebuild then batchHandle.rebuild() end
+	end)
+
+	plugin.Unloading:Connect(function()
+		if batchHandle and batchHandle.onClose then pcall(batchHandle.onClose) end
+	end)
+end
+
 -- One-time warning before the first capture: viewport overlays (other plugin
 -- widgets, gizmos from non-PixelForge tools, Studio chrome) end up in the
 -- screenshot, and PixelForge can't hide those automatically. Dialog UI lives
@@ -1894,21 +2919,11 @@ end)
 -- =====================================================================
 -- Upload to Roblox
 --
--- Two paths:
---
---   1. Local Uploader (preferred, required for Creator-Store installs):
---      POST the raw full-res RGBA buffer to the PixelForge Uploader on
---      localhost; the app encodes the PNG and uploads via Open Cloud. Used
---      whenever the app is running (uploader.isRunning()).
---
---   2. CreateAssetAsync (legacy, local-installed dev only): the original
---      EditableImage wrapper-juggling path. Still around because users on
---      a locally installed plugin with the Studio Beta enabled can keep
---      uploading without the app.
---
--- If CreateAssetAsync is unavailable (store-plugin block, or local install
--- without the Studio Beta), the status bar nudges the user toward Upload
--- settings instead of echoing the raw Roblox error.
+-- The plugin never uploads assets itself; it only POSTs the captured pixels to
+-- the local PixelForge Uploader on localhost, which encodes the PNG and performs
+-- the Open Cloud upload from the user's own machine. If the Uploader isn't
+-- running, point the user at Upload settings. (There is deliberately no
+-- in-plugin asset-creation call.)
 -- =====================================================================
 
 uploadButton.MouseButton1Click:Connect(function()
@@ -1933,7 +2948,7 @@ uploadButton.MouseButton1Click:Connect(function()
 		end
 
 		local model = getSelectedModel()
-		local assetName = if model then "Icon_" .. model.Name else "Icon"
+		local assetName = if model then model.Name else "Icon"
 
 		local function finishUI()
 			uploadButton.AutoButtonColor = true
@@ -1941,8 +2956,7 @@ uploadButton.MouseButton1Click:Connect(function()
 		end
 
 		-- assetId is what the user copies into ImageLabel.Image (the Image
-		-- asset id). Both upload paths now yield the Image id directly (Open
-		-- Cloud uploads as assetType="Image"; CreateAssetAsync returns it too),
+		-- asset id). The upload yields the Image id directly (assetType="Image"),
 		-- so decalId is always nil here -- the param is kept only so older
 		-- Library entries that stored a separate Decal id still round-trip.
 		local function onSuccess(assetId: string, viaLabel: string, decalId: string?)
@@ -1974,127 +2988,68 @@ uploadButton.MouseButton1Click:Connect(function()
 			return
 		end
 
-		-- Path 2: CreateAssetAsync (local-installed plugin with the Studio
-		-- Beta enabled). Wrapped in an EditableImage with several candidate
-		-- container classes because Roblox accepts only specific Instance
-		-- types per asset type and rejects Decal for Image uploads.
-		local img = AssetService:CreateEditableImage({ Size = Vector2.new(fullW, fullH) })
-		img:WritePixelsBuffer(Vector2.zero, Vector2.new(fullW, fullH), finalBuf)
-		setStatus("Uploading via CreateAssetAsync…")
+		-- Not running: the plugin can't upload on its own, so it only ever goes
+		-- through the local Uploader. Direct the user to start it (Upload
+		-- settings has the one-line command + a live "is it running?" check).
+		finishUI()
+		setStatus("Start the PixelForge Uploader to upload (see Upload settings below), then try again.", true)
+	end)
+end)
 
-		local attempts = {
-			{ label = "EditableImage", make = function() return img end },
-			{ label = "ImageLabel", make = function()
-				local w = Instance.new("ImageLabel")
-				w.ImageContent = Content.fromObject(img)
-				return w
-			end },
-			{ label = "ImageButton", make = function()
-				local w = Instance.new("ImageButton")
-				w.ImageContent = Content.fromObject(img)
-				return w
-			end },
-			{ label = "Texture", make = function()
-				local w = Instance.new("Texture")
-				w.TextureContent = Content.fromObject(img)
-				return w
-			end },
-		}
+-- =====================================================================
+-- Save PNG (the small icon button beside Upload)
+--
+-- Saving writes a file, which a plugin cannot do on its own, so this always
+-- goes through the Uploader: POST the pixels to /save and the server writes a
+-- clean PNG. If the Uploader isn't running we point the user at Upload settings
+-- (same as the Upload button); there is no in-Studio fallback.
+-- =====================================================================
 
-		-- Try to extract a usable asset id from arbitrary return shapes.
-		local function findAssetId(value): string?
-			if value == nil then return nil end
-			local t = typeof(value)
-			if t == "number" or t == "string" then
-				local s = tostring(value)
-				if s ~= "" and s ~= "0" then return s end
-				return nil
-			end
-			if t == "Instance" or t == "table" then
-				for _, key in { "AssetId", "Id", "assetId", "id", "ContentId", "ContentID" } do
-					local okp, v = pcall(function() return (value :: any)[key] end)
-					if okp then
-						local id = findAssetId(v)
-						if id then return id end
-					end
-				end
-			end
-			return nil
+savePngButton.MouseButton1Click:Connect(function()
+	if not state.originalBuffer then
+		setStatus("Nothing to save. Capture first.", true)
+		return
+	end
+
+	savePngButton.AutoButtonColor = false
+	setStatus("Rendering final…")
+
+	task.spawn(function()
+		local function finishUI()
+			savePngButton.AutoButtonColor = true
 		end
 
-		local ok, lastLabel, returns, assetId
-		local errors = {}
-		for _, a in attempts do
-			local wrapper = a.make()
-			local r = table.pack(pcall(function()
-				return AssetService:CreateAssetAsync(wrapper, Enum.AssetType.Image, {
-					Name = assetName,
-					Description = "Created with PixelForge",
-				})
-			end))
-			if wrapper ~= img and wrapper.Destroy then wrapper:Destroy() end
-			ok = r[1]
-			lastLabel = a.label
-			if ok then
-				returns = { table.unpack(r, 2, r.n) }
-				for _, ret in returns do
-					assetId = findAssetId(ret)
-					if assetId then break end
-				end
-				break
-			end
-			table.insert(errors, ("%s: %s"):format(a.label, tostring(r[2])))
-		end
-
-		-- Free the temporary EditableImage regardless of outcome.
-		pcall(function() img:Destroy() end)
-
-		if not ok then
+		local finalBuf, fullW, fullH = editor.buildFullResBuffer()
+		if not finalBuf then
 			finishUI()
-			local errStr = table.concat(errors, " | ")
-			-- The direct path fails in two distinct ways, with different fixes:
-			--   * Store installs get "...from store plugins yet" -- the Beta
-			--     toggle does nothing for them, so point only at the Uploader.
-			--   * Local installs without the Studio Beta get "...are not
-			--     available yet" -- enabling the Beta fixes the direct path, so
-			--     offer that first, then the Uploader as the no-Beta route.
-			-- Anything else falls through to the raw error for diagnosis.
-			if string.find(errStr, "store plugins", 1, true)
-				or string.find(errStr, "not be used from store", 1, true)
-			then
-				setStatus("Couldn't upload directly. Open \"Upload settings\" and run the PixelForge Uploader app, then try again.", true)
-			elseif string.find(errStr, "not available", 1, true) then
-				setStatus("Direct upload is off. Enable File → Beta Features → \"Allow CreateAssetAsync to be used in Studio\" and restart Studio, or run the PixelForge Uploader app (Upload settings).", true)
-			else
-				setStatus("Upload failed: " .. errStr, true)
-			end
+			setStatus("Nothing to save (no captured pixels).", true)
 			return
 		end
 
-		finishUI()
-		if assetId then
-			onSuccess(assetId, lastLabel or "CreateAssetAsync")
-		else
-			-- Diagnostic: only print the raw return shape when extraction
-			-- failed, so we can refine the AssetId lookup in a future build.
-			-- Success path stays silent to keep Output uncluttered.
-			print("[PixelForge] CreateAssetAsync via " .. tostring(lastLabel) .. " returned:")
-			if returns then
-				for i, ret in returns do
-					print(("  [%d] type=%s value=%s"):format(i, typeof(ret), tostring(ret)))
-					if typeof(ret) == "Instance" then
-						for _, key in { "AssetId", "Id", "ContentId", "Name" } do
-							local okp, v = pcall(function() return (ret :: any)[key] end)
-							if okp and v ~= nil then
-								print(("      .%s = %s"):format(key, tostring(v)))
-							end
-						end
-					end
-				end
+		local model = getSelectedModel()
+		local assetName = if model then model.Name else "Icon"
+
+		-- Path 1: Uploader running -> save a clean PNG via the server.
+		if uploader.isRunning() then
+			local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
+				width = fullW,
+				height = fullH,
+				name = assetName,
+			})
+			finishUI()
+			if not ok then
+				setStatus("Save failed: " .. tostring(pathOrErr), true)
+				return
 			end
-			setResult(nil)
-			setStatus(("Uploaded via %s but no ID found in return. Full return printed in Output."):format(lastLabel or "?"), true)
+			setStatus("Saved PNG to " .. tostring(pathOrErr))
+			return
 		end
+
+		-- No Uploader: a plugin can't write files itself, so saving needs it.
+		-- Point the user at Upload settings, exactly like the Upload button.
+		finishUI()
+		setStatus("Saving a PNG needs the PixelForge Uploader. Open Upload settings to start it.", true)
+		if openConfigureUpload then openConfigureUpload() end
 	end)
 end)
 

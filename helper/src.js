@@ -4,11 +4,12 @@
 // A Creator-Store plugin can't upload an asset itself (no CreateAssetAsync, and
 // HttpService can't reach apis.roblox.com), and routing through a REMOTE proxy
 // gets it disabled for "Misusing Roblox Systems". But a plugin CAN talk to
-// localhost. So the plugin sends the captured image here and this app does
+// localhost. So the plugin sends the captured image here and this server does
 // everything Roblox-related:
 // it holds the API key, encodes the PNG, and uploads via Open Cloud from the
 // user's own machine. The plugin itself stores no key and references no Roblox
-// API - it only POSTs raw pixels to localhost.
+// API - it only POSTs raw pixels to localhost. It can also write the encoded
+// PNG straight to a folder on disk (the /save route) for offline use.
 //
 // Zero dependencies: plain Node http/https/zlib (+ readline/child_process for
 // the friendly terminal UI). The UI is hand-rolled ANSI so there's nothing to
@@ -17,16 +18,20 @@
 // Config (API key + creator) is collected once, interactively, and saved to
 //   ~/.pixelforge-uploader/config.json
 // (override with env PIXELFORGE_API_KEY / PIXELFORGE_CREATOR_TYPE /
-// PIXELFORGE_CREATOR_ID; re-run setup with `node src.js reconfigure`). When
-// running in a real terminal it shows a live dashboard with single-key commands
-// to change the key, switch creator, test the key, etc. without restarting.
+// PIXELFORGE_CREATOR_ID; re-run setup with `node src.js reconfigure`). The setup
+// is optional: skip it to run "save-only" (the /save route needs no key), and
+// add uploading later from the dashboard. When running in a real terminal it
+// shows a live dashboard with single-key commands to change the key, switch
+// creator, test the key, etc. without restarting.
 //
-// Transport from the plugin (UNCHANGED - the plugin depends on this exactly):
+// Transport from the plugin (the plugin depends on this exactly):
 //   POST http://127.0.0.1:<PORT>/upload
 //     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
 //     body:    raw RGBA bytes (width*height*4)
 //   -> 200 { imageId } | { error }
-//   GET /ping -> { ok, app, version, configured }
+//   POST http://127.0.0.1:<PORT>/save  (same headers + body)
+//   -> 200 { path }    | { error }    -- writes the PNG to disk instead
+//   GET /ping -> { ok, app, version, configured, saveDir }
 
 const http = require("http");
 const https = require("https");
@@ -40,6 +45,8 @@ const PORT = Number(process.env.PIXELFORGE_PORT || process.argv[3] || 34890);
 const HOST = "127.0.0.1";
 const CONFIG_DIR = path.join(os.homedir(), ".pixelforge-uploader");
 const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
+// Where "Save PNG" writes files. Overridable from the dashboard (saved on cfg).
+const DEFAULT_SAVE_DIR = path.join(os.homedir(), "Pictures", "PixelForge");
 
 const ASSETS_URL = "https://apis.roblox.com/assets/v1/assets";
 const OPERATION_URL = "https://apis.roblox.com/assets/v1/operations/";
@@ -76,8 +83,14 @@ function maskKey(k) {
 }
 
 function creatorPhrase(cfg) {
-	if (!cfg) return "(not set)";
+	if (!cfg || !cfg.creatorId) return "(not set up)";
 	return (cfg.creatorType === "group" ? "group " : "your account ") + cfg.creatorId;
+}
+
+// Uploading needs both a key and a creator. Saving PNGs needs neither, so the
+// server happily runs "save-only" with cfg lacking these (or no cfg at all).
+function canUpload() {
+	return !!(cfg && cfg.apiKey && cfg.creatorId);
 }
 
 // ---------- runtime state ----------
@@ -87,7 +100,11 @@ let server = null;
 let interactive = false;   // true only when both stdin and stdout are a TTY
 let uiMode = "plain";      // "plain" | "menu" | "busy" | "prompt"
 let uploadCount = 0;
+let saveCount = 0;
 const logLines = [];       // recent activity shown in the dashboard
+
+// Batch progress (set by /batch-start, cleared by /batch-end or timeout)
+let batch = null; // { name, total, done, saved, uploaded, failed, t0, timer }
 
 function log(msg) {
 	const ts = new Date().toTimeString().slice(0, 5);
@@ -96,6 +113,28 @@ function log(msg) {
 	if (uiMode === "menu" || uiMode === "busy") renderDashboard();
 	else if (!interactive) console.log(stripAnsi(ts + "  " + msg));
 	// uiMode === "prompt": hold off, the prompt owns the screen; it renders after.
+}
+
+function batchTick(kind) {
+	if (!batch) return;
+	batch.done++;
+	if (kind === "save") batch.saved++;
+	else if (kind === "upload") batch.uploaded++;
+	else if (kind === "fail") batch.failed++;
+	if (interactive) renderDashboard();
+}
+
+function batchEnd() {
+	if (!batch) return;
+	if (batch.timer) clearTimeout(batch.timer);
+	const b = batch;
+	batch = null;
+	const elapsed = ((Date.now() - b.t0) / 1000).toFixed(1);
+	const parts = [];
+	if (b.saved) parts.push(b.saved + " saved");
+	if (b.uploaded) parts.push(b.uploaded + " uploaded");
+	if (b.failed) parts.push(b.failed + " failed");
+	log(col("green", "✓ ") + bold("Batch \"" + b.name + "\"") + col("gray", ": " + parts.join(", ") + " in " + elapsed + "s"));
 }
 
 // ---------- config ----------
@@ -110,8 +149,10 @@ function loadConfig() {
 	}
 	try {
 		const c = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
-		if (c && c.apiKey && c.creatorId) {
-			c.creatorType = c.creatorType === "group" ? "group" : "user";
+		// Any saved object counts as "set up" so we don't re-run the wizard --
+		// including a save-only config that has no apiKey/creator yet.
+		if (c && typeof c === "object") {
+			if (c.creatorType !== undefined) c.creatorType = c.creatorType === "group" ? "group" : "user";
 			return c;
 		}
 	} catch (_) {}
@@ -123,6 +164,12 @@ function saveConfig(c) {
 	fs.writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
 }
 
+// The folder "Save PNG" writes to. Env var wins (matches the API-key/creator
+// overrides), then the dashboard-set cfg value, then the default.
+function saveDir() {
+	return process.env.PIXELFORGE_SAVE_DIR || (cfg && cfg.saveDir) || DEFAULT_SAVE_DIR;
+}
+
 // ---------- the dashboard ----------
 
 function renderDashboard() {
@@ -130,34 +177,66 @@ function renderDashboard() {
 	const W = termWidth();
 	const rule = col("gray", "─".repeat(W));
 	const row = (label, value) => "  " + col("gray", label.padEnd(11)) + value;
-	const key = (k, label) => "    " + col("orange", k) + col("gray", "  ") + label;
 
 	const out = [CLEAR + HIDE_CURSOR, ""];
 	out.push("  " + col("orange", "◆ ") + bold("PixelForge Uploader"));
 	out.push("  " + rule);
-	out.push("");
-	out.push(row("Status", col("green", "● running")));
-	out.push(row("Address", col("cyan", "http://localhost:" + PORT)));
-	out.push(row("Upload to", creatorPhrase(cfg)));
-	out.push(row("API key", col("gray", maskKey(cfg && cfg.apiKey))));
-	out.push(row("Uploads", uploadCount + " this session"));
-	out.push("");
-	out.push("  " + rule);
-	out.push("  " + bold("What now?") + col("gray", "   (press a key)"));
-	out.push(key("k", "Change API key"));
-	out.push(key("c", "Change account / group"));
-	out.push(key("t", "Test my API key"));
-	out.push(key("o", "Open settings folder"));
-	out.push(key("r", "Redo setup"));
-	out.push(key("q", "Quit"));
-	out.push("  " + rule);
-	if (logLines.length) {
-		out.push("  " + bold("Recent"));
-		for (const l of logLines) out.push("    " + l);
+
+	if (batch) {
+		// Dedicated batch view: progress only, no menu
+		out.push("");
+		out.push("  " + bold("Batch Export") + col("gray", ":  ") + col("cyan", batch.name));
+		out.push("");
+		const pct = batch.total > 0 ? batch.done / batch.total : 0;
+		const barW = Math.max(10, W - 4);
+		const filled = Math.round(pct * barW);
+		const bar = col("green", "█".repeat(filled)) + col("gray", "░".repeat(barW - filled));
+		out.push("  " + bar);
+		out.push("");
+		const countStr = batch.done + " / " + batch.total + " steps";
+		const parts = [countStr];
+		if (batch.saved) parts.push(col("cyan", batch.saved + " saved"));
+		if (batch.uploaded) parts.push(col("green", batch.uploaded + " uploaded"));
+		if (batch.failed) parts.push(col("red", batch.failed + " failed"));
+		if (batch.done > 0 && batch.done < batch.total) {
+			const elapsed = (Date.now() - batch.t0) / 1000;
+			const eta = Math.ceil(elapsed / batch.done * (batch.total - batch.done));
+			parts.push(col("gray", "~" + eta + "s left"));
+		}
+		out.push("  " + parts.join(col("gray", "  ·  ")));
+		out.push("");
+		out.push("  " + rule);
+		if (logLines.length) {
+			for (const l of logLines) out.push("    " + l);
+		}
+		out.push("");
 	} else {
-		out.push("  " + col("gray", "Waiting for icons from Studio. Leave this window open."));
+		// Normal dashboard with status + menu
+		out.push("");
+		out.push(row("Status", col("green", "● running") + (canUpload() ? "" : col("gray", "  (save-only)"))));
+		out.push(row("Address", col("cyan", "http://localhost:" + PORT)));
+		if (canUpload()) {
+			out.push(row("Upload to", creatorPhrase(cfg)));
+			out.push(row("API key", col("gray", maskKey(cfg && cfg.apiKey))));
+		}
+		out.push(row("Save to", col("gray", saveDir())));
+		out.push(row("Session", uploadCount + " uploaded · " + saveCount + " saved"));
+		out.push("");
+		out.push("  " + rule);
+		out.push("  " + bold("What would you like to do?"));
+		out.push("");
+		for (const it of menuItems()) {
+			out.push("    " + col("orange", it.k) + col("gray", "  ") + it.label);
+		}
+		out.push("  " + rule);
+		if (logLines.length) {
+			out.push("  " + bold("Recent"));
+			for (const l of logLines) out.push("    " + l);
+		} else {
+			out.push("  " + col("gray", "Waiting for icons from Studio. Leave this window open."));
+		}
+		out.push("");
 	}
-	out.push("");
 	process.stdout.write(out.join("\n") + "\n");
 }
 
@@ -215,20 +294,36 @@ async function runSetup() {
 	process.stdout.write("\n");
 	process.stdout.write("  " + col("orange", "◆ ") + bold("Welcome to the PixelForge Uploader") + "\n");
 	process.stdout.write("  " + col("gray", "─".repeat(W)) + "\n\n");
-	process.stdout.write("  This little app sends the icons you capture in Studio up to Roblox.\n");
-	process.stdout.write("  Let's set it up once. It takes about a minute.\n\n");
-	process.stdout.write("  " + bold("1.") + " Create an Open Cloud API key here:\n");
-	process.stdout.write("     " + col("cyan", CREDENTIALS_URL) + "\n");
-	process.stdout.write("     " + col("gray", 'Add the "Assets" API, tick asset:write, set IP to 0.0.0.0/0.') + "\n\n");
+	process.stdout.write("  This little server takes the icons you capture in Studio and either\n");
+	process.stdout.write("  saves them as PNG files on your computer or uploads them to Roblox.\n\n");
+	process.stdout.write("  " + col("gray", "Saving works right away. Uploading needs a free Open Cloud key.") + "\n\n");
 
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	const ask = (q) => new Promise((r) => rl.question(q, (a) => r(a.trim())));
 
-	let key;
-	while (true) {
-		key = await askApiKey(ask);
-		if (key) break;
-		process.stdout.write("  " + col("gray", "(An API key is needed to upload.)") + "\n");
+	// Persist + announce save-only mode (an empty config, no key/creator). The
+	// user can add uploading later from the dashboard with `k`/`c`.
+	const saveOnly = (note) => {
+		const next = {};
+		saveConfig(next);
+		process.stdout.write("\n  " + col("green", "✓ Ready to save PNGs.") + " " + col("gray", note) + "\n");
+		return next;
+	};
+
+	const wantUpload = (await ask("  Set up uploading to Roblox now? You can skip and just save PNGs. [Y/n]: ")).toLowerCase();
+	if (wantUpload === "n" || wantUpload === "no") {
+		rl.close();
+		return saveOnly("Choose \"Set up uploading\" in the window to add it anytime.");
+	}
+
+	process.stdout.write("\n  " + bold("1.") + " Create an Open Cloud API key here:\n");
+	process.stdout.write("     " + col("cyan", CREDENTIALS_URL) + "\n");
+	process.stdout.write("     " + col("gray", 'Add the "Assets" API, tick asset:write, set IP to 0.0.0.0/0.') + "\n\n");
+
+	const key = await askApiKey(ask);
+	if (!key) {
+		rl.close();
+		return saveOnly("Skipped the key. Choose \"Set up uploading\" to add it later.");
 	}
 
 	process.stdout.write("\n  " + bold("2.") + " Where should your icons be uploaded?\n");
@@ -281,34 +376,98 @@ function changeCreator() {
 	});
 }
 
-function redoSetup() {
+// Turn save-only into upload mode: ask for the key + creator in one go.
+function setupUploading() {
 	return lineSession(async (ask) => {
-		process.stdout.write("\n  " + bold("Redo setup") + "\n");
+		process.stdout.write("\n  " + bold("Set up uploading to Roblox") + "\n");
+		process.stdout.write("  " + col("gray", "Create an asset:write key at " + CREDENTIALS_URL + ".") + "\n");
 		const key = await askApiKey(ask);
-		if (!key) { log(col("yellow", "Cancelled. Nothing changed.")); return; }
+		if (!key) { log(col("yellow", "Cancelled. Still in save-only mode.")); return; }
 		const cr = await askCreator(ask);
-		if (!cr) { log(col("yellow", "Cancelled. Nothing changed.")); return; }
-		cfg = { apiKey: key, creatorType: cr.creatorType, creatorId: cr.creatorId };
+		if (!cr) { log(col("yellow", "Cancelled. Still in save-only mode.")); return; }
+		cfg = Object.assign({}, cfg, { apiKey: key, creatorType: cr.creatorType, creatorId: cr.creatorId });
 		saveConfig(cfg);
-		log(col("green", "✓ Setup saved. Uploading to " + creatorPhrase(cfg) + "."));
+		log(col("green", "✓ Uploading is on. Sending to " + creatorPhrase(cfg) + "."));
 	});
 }
 
-function openConfigFolder() {
-	try { fs.mkdirSync(CONFIG_DIR, { recursive: true }); } catch (_) {}
-	const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
-	try {
-		require("child_process").spawn(opener, [CONFIG_DIR], { detached: true, stdio: "ignore" }).unref();
-		log(col("green", "✓ Opened ") + col("gray", CONFIG_DIR));
-	} catch (_) {
-		log(col("yellow", "Settings are in ") + col("gray", CONFIG_DIR));
-	}
+function applySaveDir(dir) {
+	dir = dir.replace(/[\/\\]+$/, "") || dir; // drop any trailing slash
+	cfg = Object.assign({}, cfg, { saveDir: dir });
+	saveConfig(cfg);
+	log(col("green", "✓ Saving PNGs to " + dir));
+}
+
+// Open the OS native folder chooser (Finder/Explorer) so the user clicks a
+// folder instead of typing a path. Resolves { path } on pick, { cancelled } if
+// they closed it, or { unavailable } if the platform has no chooser available.
+function pickFolderNative() {
+	return new Promise((resolve) => {
+		const cp = require("child_process");
+		const current = saveDir();
+		const prompt = "Choose where PixelForge saves PNGs";
+		let cmd, args;
+		if (process.platform === "darwin") {
+			const def = fs.existsSync(current) ? ' default location (POSIX file "' + current.replace(/"/g, '\\"') + '")' : "";
+			cmd = "osascript";
+			args = ["-e", 'POSIX path of (choose folder with prompt "' + prompt + '"' + def + ")"];
+		} else if (process.platform === "win32") {
+			// Shell.Application COM picker: works without WinForms/STA quirks.
+			cmd = "powershell";
+			args = ["-NoProfile", "-Command",
+				"$s=New-Object -ComObject Shell.Application; $f=$s.BrowseForFolder(0,'" + prompt + "',0); if($f -ne $null){[Console]::Out.Write($f.Self.Path)}"];
+		} else {
+			cmd = "zenity"; // best-effort on Linux; ENOENT below falls back to typing
+			args = ["--file-selection", "--directory", "--title=" + prompt];
+		}
+		let out = "";
+		let child;
+		try {
+			child = cp.spawn(cmd, args);
+		} catch (_) {
+			return resolve({ unavailable: true });
+		}
+		child.on("error", () => resolve({ unavailable: true })); // command not found
+		if (child.stdout) child.stdout.on("data", (d) => (out += d));
+		child.on("close", () => {
+			const picked = out.trim();
+			resolve(picked ? { path: picked } : { cancelled: true });
+		});
+	});
+}
+
+async function changeSaveFolder() {
+	uiMode = "busy";
+	log(col("cyan", "→ Opening a folder chooser…") + col("gray", " (a window should appear)"));
+	const res = await pickFolderNative();
+	uiMode = "menu";
+	if (res.path) { applySaveDir(res.path); return; }
+	if (res.unavailable) return changeSaveFolderTyped(); // no native chooser here
+	log(col("yellow", "Cancelled. Save folder unchanged."));
+}
+
+// Fallback for systems without a native chooser: type/paste an absolute path.
+function changeSaveFolderTyped() {
+	return lineSession(async (ask) => {
+		process.stdout.write("\n  " + bold("Change save folder") + "\n");
+		process.stdout.write("  " + col("gray", "Current: " + saveDir()) + "\n");
+		const v = await ask("  New folder (absolute path, or Enter to cancel): ");
+		if (!v) { log(col("yellow", "Cancelled. Save folder unchanged.")); return; }
+		// Expand a leading ~ to the home directory; require an absolute path.
+		const dir = v.replace(/^~(?=$|[\/\\])/, os.homedir());
+		if (!path.isAbsolute(dir)) { log(col("yellow", "Please enter an absolute path.")); return; }
+		applySaveDir(dir);
+	});
 }
 
 // Non-destructive key check: Open Cloud authenticates before it validates the
 // request body, so a junk request reveals whether the key is accepted without
 // ever creating an asset. 401/403 => bad key; anything else => key recognised.
 async function testKey() {
+	if (!cfg || !cfg.apiKey) {
+		log(col("yellow", "No API key set yet."));
+		return;
+	}
 	uiMode = "busy";
 	log(col("cyan", "→ Checking your API key with Roblox..."));
 	try {
@@ -341,13 +500,26 @@ function quit() {
 	process.exit(0);
 }
 
+// The live menu, numbered and adapted to the mode. Upload-only actions are
+// hidden in save-only so the screen only ever shows what's relevant.
+function menuItems() {
+	const items = [];
+	if (canUpload()) {
+		items.push({ k: "1", label: "Change API key", run: changeApiKey });
+		items.push({ k: "2", label: "Change creator (account or group)", run: changeCreator });
+		items.push({ k: "3", label: "Change save folder", run: changeSaveFolder });
+		items.push({ k: "4", label: "Test API key", run: testKey });
+	} else {
+		items.push({ k: "1", label: "Set up uploading to Roblox", run: setupUploading });
+		items.push({ k: "2", label: "Change save folder", run: changeSaveFolder });
+	}
+	items.push({ k: "q", label: "Quit", run: quit });
+	return items;
+}
+
 function handleMenuKey(name) {
-	if (name === "q") return quit();
-	if (name === "k") return changeApiKey();
-	if (name === "c") return changeCreator();
-	if (name === "t") return testKey();
-	if (name === "o") return openConfigFolder();
-	if (name === "r") return redoSetup();
+	const item = menuItems().find((it) => it.k === name);
+	if (item) return item.run();
 	// anything else: ignore
 }
 
@@ -427,7 +599,7 @@ function robloxRequest(method, url, headers, bodyBuffer) {
 				const raw = Buffer.concat(chunks).toString("utf8");
 				let json = null;
 				try { json = JSON.parse(raw); } catch (_) {}
-				resolve({ status: resp.statusCode, json, raw });
+				resolve({ status: resp.statusCode, json, raw, headers: resp.headers });
 			});
 		});
 		req.on("error", reject);
@@ -437,6 +609,31 @@ function robloxRequest(method, url, headers, bodyBuffer) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Open Cloud rate-limits (429), and occasionally returns a transient 5xx. A
+// batch upload can hit those fast, so retry with backoff instead of hammering:
+// honour Retry-After when Roblox sends it, otherwise grow the wait
+// exponentially (with a little jitter) up to a cap. Gives up after maxAttempts
+// and returns the last response so the caller can surface the real error.
+async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
+	opts = opts || {};
+	const maxAttempts = opts.maxAttempts || 5;
+	for (let attempt = 1; ; attempt++) {
+		const resp = await robloxRequest(method, url, headers, bodyBuffer);
+		const retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
+		if (!retryable || attempt >= maxAttempts) return resp;
+		const retryAfter = Number(resp.headers && resp.headers["retry-after"]);
+		let waitMs;
+		if (Number.isFinite(retryAfter) && retryAfter > 0) {
+			waitMs = Math.min(retryAfter * 1000, 60000);
+		} else {
+			waitMs = Math.min(1000 * 2 ** (attempt - 1), 30000) + Math.floor(Math.random() * 400);
+		}
+		const why = resp.status === 429 ? "Rate limited by Roblox" : "Roblox returned " + resp.status;
+		log(col("yellow", "⏳ " + why + "; waiting " + Math.round(waitMs / 1000) + "s (" + attempt + "/" + (maxAttempts - 1) + ")…"));
+		await sleep(waitMs);
+	}
+}
 
 async function uploadImage(c, name, pngBuffer) {
 	const creator = c.creatorType === "group" ? { groupId: Number(c.creatorId) } : { userId: Number(c.creatorId) };
@@ -448,7 +645,7 @@ async function uploadImage(c, name, pngBuffer) {
 		`--${boundary}${CRLF}Content-Disposition: form-data; name="fileContent"; filename="icon.png"${CRLF}Content-Type: image/png${CRLF}${CRLF}`, "utf8");
 	const body = Buffer.concat([pre, pngBuffer, Buffer.from(`${CRLF}--${boundary}--${CRLF}`, "utf8")]);
 
-	const post = await robloxRequest("POST", ASSETS_URL, {
+	const post = await robloxRequestRetry("POST", ASSETS_URL, {
 		"x-api-key": c.apiKey,
 		"Content-Type": "multipart/form-data; boundary=" + boundary,
 		"Content-Length": body.length,
@@ -499,15 +696,158 @@ function json(res, status, obj) {
 	res.end(b);
 }
 
+// Turn an icon name into a safe single-segment filename. Strips path separators,
+// reserved characters and control bytes so /save can never escape saveDir().
+function safeFileName(name) {
+	let s = String(name || "Icon").trim();
+	s = s.replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+	return s || "Icon";
+}
+
+// Like safeFileName but for an optional single subfolder segment (mass exports
+// drop their PNGs in a folder named after the export). Returns "" for missing
+// or unusable input so /save just writes straight to saveDir(). Strips path
+// separators so it can never escape saveDir().
+function safeSubdir(name) {
+	if (!name) return "";
+	let s = String(name).replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
+	return s;
+}
+
+// First free "<base>.png", then "<base> (2).png", ... so saves never overwrite.
+function uniquePngPath(dir, base) {
+	let p = path.join(dir, base + ".png");
+	for (let i = 2; fs.existsSync(p); i++) p = path.join(dir, base + " (" + i + ").png");
+	return p;
+}
+
+// Open the OS file browser with the saved PNG highlighted (best effort).
+function revealFile(filePath) {
+	try {
+		const cp = require("child_process");
+		if (process.platform === "darwin") {
+			cp.spawn("open", ["-R", filePath], { detached: true, stdio: "ignore" }).unref();
+		} else if (process.platform === "win32") {
+			cp.spawn("explorer", ["/select,", filePath], { detached: true, stdio: "ignore" }).unref();
+		} else {
+			cp.spawn("xdg-open", [path.dirname(filePath)], { detached: true, stdio: "ignore" }).unref();
+		}
+	} catch (_) {}
+}
+
 function startServer() {
 	server = http.createServer(async (req, res) => {
 		if (req.method === "GET" && req.url === "/ping") {
-			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "3", configured: !!cfg });
+			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "5", configured: canUpload(), saveDir: saveDir() });
+		}
+		if (req.method === "POST" && req.url.startsWith("/batch-start")) {
+			await readBody(req);
+			const urlParams = new URL(req.url, "http://localhost").searchParams;
+			const total = Number(req.headers["x-pf-total"] || urlParams.get("total") || 0);
+			const name = req.headers["x-pf-name"] || urlParams.get("name") || "Export";
+			if (batch && batch.timer) clearTimeout(batch.timer);
+			batch = { name, total, done: 0, saved: 0, uploaded: 0, failed: 0, t0: Date.now() };
+			batch.timer = setTimeout(batchEnd, 10 * 60 * 1000);
+			log(col("cyan", "▶ ") + bold("Batch \"" + name + "\"") + col("gray", ": " + total + " icons"));
+			// Bring terminal window to foreground
+			try {
+				const cp = require("child_process");
+				if (process.platform === "darwin") {
+					const tp = process.env.TERM_PROGRAM || "";
+					const app = tp === "iTerm.app" ? "iTerm" : "Terminal";
+					cp.exec("osascript -e 'tell application \"" + app + "\" to activate'");
+				} else if (process.platform === "win32") {
+					// BEL flashes the taskbar on Windows
+					process.stdout.write("\x07");
+				}
+			} catch (_) {}
+			return json(res, 200, { ok: true });
+		}
+		if (req.method === "POST" && req.url === "/batch-end") {
+			await readBody(req);
+			batchEnd();
+			return json(res, 200, { ok: true });
+		}
+		if (req.method === "POST" && req.url.startsWith("/save")) {
+			const rawName = req.headers["x-pf-name"] || "Icon";
+			try {
+				const width = Number(req.headers["x-pf-width"]);
+				const height = Number(req.headers["x-pf-height"]);
+				const rgba = await readBody(req);
+				if (!width || !height) return json(res, 400, { error: "Missing image dimensions." });
+				const chunkSize = width * height * 4;
+				const sub = safeSubdir(req.headers["x-pf-subdir"]);
+				// Batch mode: body contains multiple images (each w*h*4 bytes).
+				// Name header format: "mode:Name1|Name2|Name3"
+				// mode = save | upload | both
+				if (rgba.length > chunkSize) {
+					let mode = "save";
+					let nameStr = rawName;
+					const colonIdx = rawName.indexOf(":");
+					if (colonIdx > 0) {
+						const prefix = rawName.slice(0, colonIdx);
+						if (prefix === "save" || prefix === "upload" || prefix === "both") {
+							mode = prefix;
+							nameStr = rawName.slice(colonIdx + 1);
+						}
+					}
+					const names = nameStr.split(",");
+					const count = Math.floor(rgba.length / chunkSize);
+					const dir = sub ? path.join(saveDir(), sub) : saveDir();
+					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+					const results = [];
+					for (let i = 0; i < count; i++) {
+						const n = safeFileName(names[i] || `Icon_${i + 1}`);
+						const chunk = rgba.slice(i * chunkSize, (i + 1) * chunkSize);
+						const png = encodePng(chunk, width, height);
+						let savedPath = null;
+						let imageId = null;
+						if (mode === "save" || mode === "both") {
+							const outPath = uniquePngPath(dir, n);
+							fs.writeFileSync(outPath, png);
+							savedPath = outPath;
+							saveCount++;
+							log(col("cyan", "↓ ") + n + col("gray", " → " + outPath));
+						}
+						if ((mode === "upload" || mode === "both") && canUpload()) {
+							try {
+								imageId = await uploadImage(cfg, n, png);
+								uploadCount++;
+								log(col("green", "✓ ") + n + col("gray", " → Image ") + col("cyan", imageId));
+							} catch (upErr) {
+								results.push({ name: n, savedPath, error: upErr.message || String(upErr) });
+								continue;
+							}
+						}
+						results.push({ name: n, savedPath, imageId });
+					}
+					if ((mode === "save" || mode === "both") && sub) revealFile(dir);
+					return json(res, 200, { path: dir, results, count });
+				}
+				if (rgba.length !== chunkSize) {
+					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${chunkSize}.` });
+				}
+				const dir = sub ? path.join(saveDir(), sub) : saveDir();
+				fs.mkdirSync(dir, { recursive: true });
+				const png = encodePng(rgba, width, height);
+				const outPath = uniquePngPath(dir, safeFileName(rawName));
+				fs.writeFileSync(outPath, png);
+				saveCount++;
+				batchTick("save");
+				if (!sub) revealFile(outPath);
+				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
+				return json(res, 200, { path: outPath });
+			} catch (err) {
+				batchTick("fail");
+				const msg = err && err.message ? err.message : String(err);
+				log(col("red", "✗ " + rawName + ": " + msg));
+				return json(res, 502, { error: msg });
+			}
 		}
 		if (req.method === "POST" && req.url.startsWith("/upload")) {
 			const name = req.headers["x-pf-name"] || "Icon";
 			try {
-				if (!cfg) return json(res, 400, { error: "Uploader not configured. Restart it and complete setup." });
+				if (!canUpload()) return json(res, 400, { error: "Uploading isn't set up. In the Uploader window, choose \"Set up uploading to Roblox\" (press 1)." });
 				const width = Number(req.headers["x-pf-width"]);
 				const height = Number(req.headers["x-pf-height"]);
 				const rgba = await readBody(req);
@@ -519,15 +859,71 @@ function startServer() {
 				const png = encodePng(rgba, width, height);
 				const imageId = await uploadImage(cfg, name, png);
 				uploadCount++;
+				batchTick("upload");
 				log(col("green", "✓ " + name) + col("gray", " → Image ") + col("cyan", imageId));
 				return json(res, 200, { imageId });
 			} catch (err) {
+				batchTick("fail");
 				const msg = err && err.message ? err.message : String(err);
 				log(col("red", "✗ " + name + ": " + msg));
 				return json(res, 502, { error: msg });
 			}
 		}
-		json(res, 404, { error: "Not found" });
+		if (req.method === "POST" && req.url.startsWith("/batch")) {
+				try {
+					const manifest = JSON.parse(req.headers["x-pf-manifest"] || "[]");
+					const mode = req.headers["x-pf-mode"] || "save";
+					const sub = safeSubdir(req.headers["x-pf-subdir"]);
+					const body = await readBody(req);
+					if (!Array.isArray(manifest) || manifest.length === 0) {
+						return json(res, 400, { error: "Empty manifest." });
+					}
+					const results = [];
+					let offset = 0;
+					const dir = sub ? path.join(saveDir(), sub) : saveDir();
+					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+					let folderId = null;
+					for (const item of manifest) {
+						const w = Number(item.w);
+						const h = Number(item.h);
+						const name = safeFileName(item.name);
+						const size = w * h * 4;
+						if (!w || !h || offset + size > body.length) {
+							results.push({ name, error: "Invalid dimensions or truncated data." });
+							offset += size;
+							continue;
+						}
+						const rgba = body.slice(offset, offset + size);
+						offset += size;
+						const png = encodePng(rgba, w, h);
+						let savedPath = null;
+						let imageId = null;
+						if (mode === "save" || mode === "both") {
+							const outPath = uniquePngPath(dir, name);
+							fs.writeFileSync(outPath, png);
+							savedPath = outPath;
+							saveCount++;
+							log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
+						}
+						if ((mode === "upload" || mode === "both") && canUpload()) {
+							try {
+								imageId = await uploadImage(cfg, name, png);
+								uploadCount++;
+								log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", imageId));
+							} catch (upErr) {
+								results.push({ name, savedPath, error: upErr.message || String(upErr) });
+								continue;
+							}
+						}
+						results.push({ name, savedPath, imageId });
+					}
+					if (sub) revealFile(dir);
+					return json(res, 200, { results });
+				} catch (err) {
+					return json(res, 502, { error: err.message || String(err) });
+				}
+			}
+			json(res, 404, { error: "Not found" });
 	});
 
 	server.listen(PORT, HOST, () => {
@@ -535,7 +931,11 @@ function startServer() {
 			renderDashboard();
 		} else {
 			console.log("PixelForge Uploader running on http://localhost:" + PORT);
-			console.log("Uploading to " + creatorPhrase(cfg) + ". Leave this window open.");
+			if (canUpload()) {
+				console.log("Uploading to " + creatorPhrase(cfg) + ". Leave this window open.");
+			} else {
+				console.log("Save-only mode (uploading not set up). Saving PNGs to " + saveDir() + ". Leave this window open.");
+			}
 		}
 	});
 	server.on("error", (err) => {
@@ -565,12 +965,15 @@ process.on("SIGTERM", quit);
 	if (wantReconfigure) cfg = null;
 
 	if (!cfg) {
-		if (!interactive) {
-			console.error("PixelForge Uploader isn't set up yet.");
-			console.error("Run it in a terminal to set it up, or pass PIXELFORGE_API_KEY and PIXELFORGE_CREATOR_ID.");
-			process.exit(1);
+		if (interactive) {
+			cfg = await runSetup();
+		} else {
+			// No terminal to run the wizard in: still start, in save-only mode,
+			// rather than exiting. Uploading stays off until a key is provided.
+			console.log("Uploading isn't set up (no API key) -- running in save-only mode.");
+			console.log("To enable uploading, run this in a terminal, or set PIXELFORGE_API_KEY and PIXELFORGE_CREATOR_ID.");
+			cfg = {};
 		}
-		cfg = await runSetup();
 	}
 
 	startServer();

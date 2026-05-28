@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.2.1"
+Changelog.VERSION = "1.5.0"
 
 export type Entry = {
 	version: string,
@@ -17,10 +17,64 @@ export type Entry = {
 
 Changelog.ENTRIES = {
 	{
+		version = "1.5.0",
+		date = "2026-05-25",
+		changes = {
+			"Batch Export: select multiple models in Explorer, pick a saved preset, and export them all at once. Save as PNGs, upload to Roblox, or both.",
+			"Review before exporting: every model is captured first, then you get a list to uncheck the ones that didn't turn out right. Only the keepers are saved or uploaded.",
+			"Preset Adjust settings (hue, saturation, brightness, contrast, outline) are applied to every icon in the batch, matching exactly what you see in the main window.",
+		},
+	},
+	{
+		version = "1.4.3",
+		date = "2026-05-24",
+		changes = {
+			"Save PNG now always goes through the PixelForge Uploader. If it isn't running, the plugin shows you how to start it.",
+		},
+	},
+	{
+		version = "1.4.2",
+		date = "2026-05-24",
+		changes = {
+			"Packaging and compatibility improvements for the Creator Store.",
+		},
+	},
+	{
+		version = "1.4.1",
+		date = "2026-05-24",
+		changes = {
+			"Uploading now always goes through the PixelForge Uploader. If it isn't running, the plugin shows you how to start it (Upload settings).",
+		},
+	},
+	{
+		version = "1.4.0",
+		date = "2026-05-24",
+		changes = {
+			"Batch Export: a new toolbar button captures a whole folder of models at once. Pick a saved preset, name the export, and choose to save the PNGs, upload them, or both. Needs the PixelForge Uploader running.",
+			"Review before publishing: every model is captured first, then you get a grid to uncheck the ones that didn't turn out. Only the keepers are saved or uploaded.",
+			"Tidy results: local PNGs go into a folder named after your export, and uploads land in a matching Library folder. Big batches are spaced out and retried gently if Roblox rate-limits, and uploads can still be held by moderation.",
+			"Name your icons your way: use the model name, the parent's name, or a custom format with {name} {parent} {index} {date}, with a live preview. Names are automatically cleaned so they always save as files. A progress estimate shows how long a big batch has left.",
+			"Optional id table: tick a box and Batch Export shows a copyable table of model name to image id at the end, ready to paste into your own ModuleScript so you can reference icons by name in code.",
+			"Fix the stragglers: at the end you see which icons failed or were set aside, with one-click retry or re-capture, or jump to the model in Explorer to do it by hand.",
+			"Presets get their own tab, with an Update button to overwrite a preset with your current setup. Presets include the Adjust settings too.",
+			"Deleting a Library folder now also removes the icons inside it (it asks first). Your uploaded images on Roblox are not affected.",
+		},
+	},
+	{
+		version = "1.3.0",
+		date = "2026-05-24",
+		changes = {
+			"Save your icon as a PNG: a new button next to Upload saves the captured icon as a transparent PNG. With the free PixelForge Uploader running it lands straight in a folder on your computer (Pictures/PixelForge by default) and opens it for you; saving needs no Open Cloud key.",
+			"No Uploader? Save still works: if the Uploader isn't running, the same button automatically exports your icon through Studio itself, so you still get a transparent PNG with no extra tools. The Uploader stays the recommended one-click way, with nothing left behind.",
+			"Capture a single part: point PixelForge at one Part or MeshPart, not just a Model, and it frames and captures it the same way.",
+			"Cleaner names: uploaded and saved icons are now named after your Model (or part) directly, without the old \"Icon_\" prefix.",
+		},
+	},
+	{
 		version = "1.2.1",
 		date = "2026-05-24",
 		changes = {
-			"Clearer upload errors: if a direct upload can't run, the status bar now tells you how to fix it (turn on the Studio Beta setting, or start the PixelForge Uploader app) instead of showing a raw error message.",
+			"Clearer upload errors: if a direct upload can't run, the status bar now tells you how to fix it (turn on the Studio Beta setting, or start the PixelForge Uploader) instead of showing a raw error message.",
 		},
 	},
 	{
@@ -31,7 +85,6 @@ Changelog.ENTRIES = {
 			"Your Open Cloud API key now lives in the Uploader (it asks once, the first time you run it) instead of in the plugin - so nothing sensitive is stored in Studio. Upload settings shows the command and whether it's running.",
 			"Uploaded icons go to the Library with the Image id you paste straight into ImageLabel.Image.",
 			"Smaller, leaner plugin: PNG encoding moved into the Uploader, so captures upload faster with no in-Studio freeze.",
-			"Locally-installed copies with the CreateAssetAsync Studio Beta enabled can still upload without the Uploader, as a fallback.",
 		},
 	},
 	{

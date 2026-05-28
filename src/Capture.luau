@@ -204,22 +204,25 @@ function Capture.create(deps)
 	local readKeyB = deps.readKeyB
 	local readSolid = deps.readSolid
 
-	local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
-		return CaptureMath.computeCrop(srcW, srcH, state.iconWidth, state.iconHeight)
-	end
-
-	local function run()
-		local model = getSelectedModel()
-		if not model then
-			setStatus("Select a Model first.", true)
-			return
+	-- Headless capture core. Assumes the camera is ALREADY framed on `target`
+	-- (the single flow lets the user aim; the batch flow frames each model
+	-- first). Runs the lighting/backdrop/two-pass-chroma pipeline and returns the
+	-- cropped RGBA buffer at opts.iconWidth × opts.iconHeight, or (nil, error).
+	-- Writes no UI and mutates no shared state, so the single-capture flow and
+	-- the batch flow both call it.
+	-- opts: { iconWidth, iconHeight, backgroundMode, keyA, keyB, solidBg, frameValues? }
+	-- `frameValues` (the batch flow's preset values) decides where the backdrop
+	-- sits, matching how the camera was framed. nil falls back to the live state
+	-- (the single-capture flow), preserving its behaviour exactly.
+	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
+		local iconWidth, iconHeight = opts.iconWidth, opts.iconHeight
+		local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
+			return CaptureMath.computeCrop(srcW, srcH, iconWidth, iconHeight)
 		end
-		captureButton.AutoButtonColor = false
-		captureButton.Text = "Capturing..."
-
-		state.keyA = readKeyA()
-		state.keyB = readKeyB()
-		state.solidBg = readSolid()
+		-- Backdrop is centred on the same target the camera was framed on.
+		local function framing(m: Instance)
+			return getFramingTarget(m, opts.frameValues)
+		end
 
 		local hadOverlay = overlayGui.Enabled
 		overlayGui.Enabled = false
@@ -236,14 +239,13 @@ function Capture.create(deps)
 
 		local snap = neutralizeLighting()
 		local backdrop: Part? = nil
-		local backdrop2: Part? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
 
 		local ok, err = pcall(function()
-			if state.backgroundMode == "Solid" then
-				backdrop = spawnBackdrop(model, state.solidBg, getFramingTarget, modelBoundingSphere)
-				geomSnap = hideOtherGeometry(model, backdrop, modelBoundingSphere)
+			if opts.backgroundMode == "Solid" then
+				backdrop = spawnBackdrop(target, opts.solidBg, framing, modelBoundingSphere)
+				geomSnap = hideOtherGeometry(target, backdrop, modelBoundingSphere)
 				task.wait(0.1)
 				local contentId = captureScreenshotSync()
 				if not contentId then error("CaptureScreenshot returned nil") end
@@ -253,18 +255,18 @@ function Capture.create(deps)
 				local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
 				srcEdit:Destroy()
 				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-				local outBuf = CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, state.iconWidth, state.iconHeight)
-				for i = 0, state.iconWidth * state.iconHeight - 1 do
+				local outBuf = CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
+				for i = 0, iconWidth * iconHeight - 1 do
 					buffer.writeu8(outBuf, i * 4 + 3, 255)
 				end
 				capturedBuf = outBuf
 			else
-				backdrop = spawnBackdrop(model, state.keyA, getFramingTarget, modelBoundingSphere)
-				geomSnap = hideOtherGeometry(model, backdrop, modelBoundingSphere)
+				backdrop = spawnBackdrop(target, opts.keyA, framing, modelBoundingSphere)
+				geomSnap = hideOtherGeometry(target, backdrop, modelBoundingSphere)
 				task.wait(0.1)
 				local idA = captureScreenshotSync()
 				if not idA then error("CaptureScreenshot A returned nil") end
-				backdrop.Color = state.keyB
+				backdrop.Color = opts.keyB
 				task.wait(0.05)
 				local idB = captureScreenshotSync()
 				if not idB then error("CaptureScreenshot B returned nil") end
@@ -284,12 +286,11 @@ function Capture.create(deps)
 				local sampledB = CaptureMath.sampleBackdropColor(bufB, sz.X, sz.Y)
 				local combined = CaptureMath.extractAlpha(bufA, bufB, sz.X, sz.Y, sampledA, sampledB)
 				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-				capturedBuf = CaptureMath.resizeAndCrop(combined, sz.X, sz.Y, cropX, cropY, cropW, cropH, state.iconWidth, state.iconHeight)
+				capturedBuf = CaptureMath.resizeAndCrop(combined, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
 			end
 		end)
 
 		if backdrop then backdrop:Destroy() end
-		if backdrop2 then backdrop2:Destroy() end
 		if geomSnap then restoreGeometry(geomSnap) end
 		restoreLighting(snap)
 		overlayGui.Enabled = hadOverlay
@@ -298,15 +299,42 @@ function Capture.create(deps)
 			pcall(function() starterGui.ShowDevelopmentGui = prevDevGui end)
 		end
 
+		if not ok then
+			return nil, tostring(err)
+		end
+		if not capturedBuf then
+			return nil, "no pixel buffer produced"
+		end
+		return capturedBuf, nil
+	end
+
+	local function run()
+		local model = getSelectedModel()
+		if not model then
+			setStatus("Select a Model or Part first.", true)
+			return
+		end
+		captureButton.AutoButtonColor = false
+		captureButton.Text = "Capturing..."
+
+		state.keyA = readKeyA()
+		state.keyB = readKeyB()
+		state.solidBg = readSolid()
+
+		local capturedBuf, err = captureTarget(model, {
+			iconWidth = state.iconWidth,
+			iconHeight = state.iconHeight,
+			backgroundMode = state.backgroundMode,
+			keyA = state.keyA,
+			keyB = state.keyB,
+			solidBg = state.solidBg,
+		})
+
 		captureButton.AutoButtonColor = true
 		captureButton.Text = "Capture"
 
-		if not ok then
-			setStatus("Capture failed: " .. tostring(err), true)
-			return
-		end
 		if not capturedBuf then
-			setStatus("Capture failed: no pixel buffer produced", true)
+			setStatus("Capture failed: " .. tostring(err), true)
 			return
 		end
 
@@ -359,7 +387,7 @@ function Capture.create(deps)
 		setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
 	end
 
-	return { run = run }
+	return { run = run, captureTarget = captureTarget }
 end
 
 return Capture

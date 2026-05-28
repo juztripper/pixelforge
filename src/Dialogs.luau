@@ -134,7 +134,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
 	-- resize, but min == initial prevents the user from shrinking it.
-	local W, H = 480, 290
+	local W, H = 480, 370
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
@@ -218,7 +218,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 	heading.TextXAlignment = Enum.TextXAlignment.Left
 	heading.TextWrapped = true
-	heading.Text = "One-time setup: connect Open Cloud"
+	heading.Text = "Optional, but highly recommended: the Uploader"
 	heading.Size = UDim2.new(1, 0, 0, 0)
 	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.Parent = card
@@ -231,7 +231,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Capturing and editing work right away.\n\nTo upload a finished icon to Roblox, you run a small free tool with one command (see Upload settings; it needs Node.js). The first time, it asks for your Open Cloud API key, then it handles uploads for you."
+	body.Text = "Capturing and editing work right away. You don't need anything else to use PixelForge.\n\nFor the best experience we strongly recommend the free PixelForge Uploader: one click sends a finished icon straight to Roblox, or saves a clean PNG, with nothing left behind. It runs with one command (see Upload settings; needs Node.js) and asks for your Open Cloud key just once.\n\nNo Uploader? You can still save icons as files with a couple of manual steps."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -420,8 +420,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 end
 
 -- About dialog opened from the status-bar ⓘ button. Shows version, author,
--- support contact, the CreateAssetAsync beta reminder, and third-party icon
--- attribution. `opts.onViewChangelog` is invoked when the user clicks the
+-- support contact, an upload-setup note, and third-party icon attribution. `opts.onViewChangelog` is invoked when the user clicks the
 -- "View changelog" button — the caller wires this back to Dialogs.showChangelog
 -- so changelog state lives in one place (Changelog.luau via init.server.luau).
 function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
@@ -686,7 +685,7 @@ end
 
 -- Terminal command that runs the PixelForge Uploader (published to npm;
 -- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
--- if you publish under a different npm name. The app's source is in helper/.
+-- if you publish under a different npm name. The server's source is in helper/.
 local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
 -- The single upload-setup dialog: explains the local Uploader, shows the
@@ -747,7 +746,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading uses a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload.\n\nYour API key stays on your computer and is sent only to Roblox."
+	intro.Text = "Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload or Save PNG to disk.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -785,7 +784,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	corner(urlBox, 4)
 	urlBox.Parent = bg
 
-	-- Live status: pings the app and reflects whether it's running.
+	-- Live status: pings the server and reflects whether it's running.
 	local helperStatus = Instance.new("TextLabel")
 	helperStatus.BackgroundTransparency = 1
 	helperStatus.Font = Enum.Font.Gotham
@@ -806,7 +805,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 			running = ok and res == true
 		end
 		if running then
-			helperStatus.Text = "Uploader is running. You're good to upload."
+			helperStatus.Text = "Uploader is running. You're good to upload or save PNGs."
 			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
 		else
 			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
@@ -865,6 +864,8 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	-- Defer the first ping so the dialog appears instantly.
 	task.defer(refreshStatus)
 end
+
+
 
 
 return Dialogs

@@ -1,6 +1,0 @@
-{
-	"generator": "retain_lines",
-	"rules": [
-		"remove_comments"
-	]
-}

@@ -1,6 +1,9 @@
 # PixelForge launch copy
 
-Store link: https://create.roblox.com/store/asset/103129928198990/PixelForge-Icon-Tool
+Links:
+- Creator Store: https://create.roblox.com/store/asset/103129928198990/PixelForge-Icon-Tool
+- itch.io (off-store buy, for people who can't transact on the Creator Store): https://juztripper.itch.io/pixelforge
+- DevForum (full feature writeup, good for researching before buying): https://devforum.roblox.com/t/pixelforge-turn-any-model-into-a-transparent-png-icon-inside-studio/4650354
 
 Reminder on mechanics:
 - Main post has the VIDEO and NO link (X downranks posts with external links).
@@ -10,7 +13,7 @@ Reminder on mechanics:
 - Post afternoon/evening US Eastern.
 - Pin the post to your profile.
 - Hashtags do little on X; skip them or use one #RobloxDev at the end of the reply.
-- No X Premium = cannot edit a posted tweet. To fix copy on a flopped post, delete and repost ONCE.
+- Account now has X Premium: can EDIT posts within ~1h (fix typos in place, no delete-and-repost). Premium also boosts reach + ranks your own replies higher, so the first-reply link gets more eyes. Still keep the link OUT of the main post (the external-link downrank still applies to Premium) and do NOT edit a link in later (re-triggers it).
 
 ---
 
@@ -49,10 +52,15 @@ Meet PixelForge 👇
 
 A small account replying to itself four times reads as try-hard. Post the one mandatory reply, then let everything else come out naturally when real people comment.
 
-**Post this one reply right after the main tweet (this is where the link lives):**
+**Post this one reply right after the main tweet (this is where the buy links live):**
 It's live on the Creator Store here: https://create.roblox.com/store/asset/103129928198990/PixelForge-Icon-Tool
 
+Also on itch.io if you can't buy on the Creator Store: https://juztripper.itch.io/pixelforge
+
 Happy to answer anything.
+
+**Optional second reply (for people researching before buying; skip it if self-replies start to feel stacked):**
+Want the full feature breakdown first, including how the clean transparency works? I wrote it all up here: https://devforum.roblox.com/t/pixelforge-turn-any-model-into-a-transparent-png-icon-inside-studio/4650354
 
 **Keep these ready, but only use them when someone actually asks (do not pre-post them):**
 
@@ -66,10 +74,8 @@ Skip the manufactured "what's the most tedious part for you?" bait. If you want 
 
 ---
 
-## Follow-up post (day 2-3, quote-tweet your own main post)
-Quick tip if you grabbed PixelForge: save a Preset once you've framed a model nicely. It stores the camera + outline settings so every icon in your game matches.
-
-[attach PixelForge_promo_square_remotion.mp4]
+## Follow-up post (SUPERSEDED)
+The planned day 2-3 "save a Preset" tip has been replaced by the v1.5.0 Batch Export push. See `.promo/copy/v1.5.0-batch-export.md` for the fresh post + same-day quote-tweet of the launch.
 
 ---
 
@@ -135,7 +141,7 @@ Servers to find (via the creators' YouTube/DevForum links or disboard.org search
 - [x] X main post (video, no link) with keyword-first Variant A
 - [x] First reply with store link, pin the post
 - [x] Discord: native post in 2-3 servers' allowed channels
-- [ ] DevForum thread in Community Resources + upload the devforum video
+- [x] DevForum thread in Community Resources + upload the devforum video
 - [ ] Reply to comments everywhere for a bit after each post
 - [ ] TikTok / Shorts / Reels: vertical video + a hook caption + a few hashtags
 - [ ] Ask 2-3 mid-size Roblox dev accounts to try a free copy and share
