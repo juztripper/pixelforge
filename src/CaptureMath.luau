@@ -6,6 +6,15 @@ local CaptureMath = {}
 
 -- Bilinear resample of a cropped rect from `srcBuf` (RGBA8, srcW × srcH) into
 -- a freshly allocated targetW × targetH RGBA8 buffer.
+--
+-- RGB is interpolated ALPHA-WEIGHTED (premultiplied): each of the four samples
+-- contributes its color in proportion to (spatial weight × its own alpha), and
+-- we divide by the summed alpha-weight. Transparent pixels therefore add no
+-- color. This matters because extractAlpha leaves transparent pixels as black,
+-- so a plain bilinear downscale would drag that black into anti-aliased edges
+-- and ring the silhouette with a dark halo. Alpha itself is plain bilinear, so
+-- for fully-opaque images (Solid mode, all alpha = 255) the result is identical
+-- to the old straight interpolation.
 function CaptureMath.resizeAndCrop(
 	srcBuf: buffer,
 	srcW: number,
@@ -36,16 +45,39 @@ function CaptureMath.resizeAndCrop(
 			local i10 = (y1 * srcW + x0) * 4
 			local i11 = (y1 * srcW + x1) * 4
 
-			for c = 0, 3 do
-				local a = buffer.readu8(srcBuf, i00 + c)
-				local b = buffer.readu8(srcBuf, i01 + c)
-				local d = buffer.readu8(srcBuf, i10 + c)
-				local e = buffer.readu8(srcBuf, i11 + c)
-				local top = a + (b - a) * tx
-				local bot = d + (e - d) * tx
-				local v = top + (bot - top) * ty
-				buffer.writeu8(out, (y * targetW + x) * 4 + c, math.clamp(math.floor(v + 0.5), 0, 255))
+			-- Spatial bilinear weights for the four taps.
+			local w00 = (1 - tx) * (1 - ty)
+			local w01 = tx * (1 - ty)
+			local w10 = (1 - tx) * ty
+			local w11 = tx * ty
+
+			local a00 = buffer.readu8(srcBuf, i00 + 3)
+			local a01 = buffer.readu8(srcBuf, i01 + 3)
+			local a10 = buffer.readu8(srcBuf, i10 + 3)
+			local a11 = buffer.readu8(srcBuf, i11 + 3)
+
+			-- Alpha-weighted contribution of each tap to the RGB result.
+			local cw00 = w00 * a00
+			local cw01 = w01 * a01
+			local cw10 = w10 * a10
+			local cw11 = w11 * a11
+			local cwSum = cw00 + cw01 + cw10 + cw11
+
+			local outOff = (y * targetW + x) * 4
+			if cwSum > 1e-6 then
+				for c = 0, 2 do
+					local v = (
+						buffer.readu8(srcBuf, i00 + c) * cw00
+						+ buffer.readu8(srcBuf, i01 + c) * cw01
+						+ buffer.readu8(srcBuf, i10 + c) * cw10
+						+ buffer.readu8(srcBuf, i11 + c) * cw11
+					) / cwSum
+					buffer.writeu8(out, outOff + c, math.clamp(math.floor(v + 0.5), 0, 255))
+				end
 			end
+			-- Alpha: plain bilinear (spatial weights only).
+			local av = a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11
+			buffer.writeu8(out, outOff + 3, math.clamp(math.floor(av + 0.5), 0, 255))
 		end
 	end
 	return out
@@ -156,6 +188,82 @@ function CaptureMath.extractAlpha(
 		buffer.writeu8(out, i * 4 + 3, math.clamp(math.floor(alpha * 255 + 0.5), 0, 255))
 	end
 	return out
+end
+
+-- Alpha bleed: flood the color of opaque pixels outward into transparent ones,
+-- leaving the alpha channel untouched. extractAlpha zeroes transparent pixels
+-- to black; when Roblox later downscales the uploaded icon to render it in a
+-- grid or button, that black bleeds into the edges and rings the silhouette
+-- with a dark halo. By filling the transparent border with the nearest visible
+-- color first, the engine's own bilinear shrink only ever blends real edge
+-- colors, so the halo disappears. (Our own resize is already alpha-weighted,
+-- but we cannot control the engine's render-time resize, hence this pass.)
+--
+-- Each iteration grows the filled region by one pixel ring: a still-empty pixel
+-- adopts the average color of its already-valid 8-neighbors. `iterations`
+-- therefore bounds how far color travels (default ~8px). Mutates `buf` in place
+-- and returns it. Cost is O(iterations × width × height); buf is at most the
+-- icon size (≤1024²) so this runs once per capture well within budget.
+function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number, iterations: number?): buffer
+	local n = width * height
+	if n == 0 then return buf end
+	local passes = iterations or 8
+
+	-- `valid` marks pixels whose color is usable as a bleed source. Seeded from
+	-- any pixel with non-zero alpha; grown each pass as we fill neighbors.
+	local valid = buffer.create(n)
+	for i = 0, n - 1 do
+		buffer.writeu8(valid, i, if buffer.readu8(buf, i * 4 + 3) > 0 then 1 else 0)
+	end
+
+	for _ = 1, passes do
+		-- Snapshot so the whole pass reads a stable previous state (no pixel
+		-- filled this pass feeds another fill until the next pass).
+		local prevValid = buffer.create(n)
+		buffer.copy(prevValid, 0, valid, 0, n)
+		local prevRGB = buffer.create(n * 4)
+		buffer.copy(prevRGB, 0, buf, 0, n * 4)
+
+		local changed = false
+		for y = 0, height - 1 do
+			for x = 0, width - 1 do
+				local i = y * width + x
+				if buffer.readu8(prevValid, i) == 0 then
+					local sr, sg, sb, cnt = 0, 0, 0, 0
+					for dy = -1, 1 do
+						local ny = y + dy
+						if ny >= 0 and ny < height then
+							for dx = -1, 1 do
+								if not (dx == 0 and dy == 0) then
+									local nx = x + dx
+									if nx >= 0 and nx < width then
+										local ni = ny * width + nx
+										if buffer.readu8(prevValid, ni) == 1 then
+											local noff = ni * 4
+											sr += buffer.readu8(prevRGB, noff + 0)
+											sg += buffer.readu8(prevRGB, noff + 1)
+											sb += buffer.readu8(prevRGB, noff + 2)
+											cnt += 1
+										end
+									end
+								end
+							end
+						end
+					end
+					if cnt > 0 then
+						local off = i * 4
+						buffer.writeu8(buf, off + 0, math.floor(sr / cnt + 0.5))
+						buffer.writeu8(buf, off + 1, math.floor(sg / cnt + 0.5))
+						buffer.writeu8(buf, off + 2, math.floor(sb / cnt + 0.5))
+						buffer.writeu8(valid, i, 1)
+						changed = true
+					end
+				end
+			end
+		end
+		if not changed then break end
+	end
+	return buf
 end
 
 -- HSV-style adjustments on an RGBA8 buffer.

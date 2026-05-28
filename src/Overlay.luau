@@ -5,19 +5,45 @@
 -- itself. Tracks viewport size every frame via RunService.RenderStepped, and
 -- is disabled during capture so it doesn't bleed into the screenshot.
 --
+-- It also carries direct-manipulation framing grips: four corner grips that
+-- zoom (orbit distance) and a centre grip that pans, so the user can frame the
+-- model by dragging in the viewport instead of (or alongside) the sliders. The
+-- grips write through hooks injected by bindFraming(); they go through the same
+-- state + sliders the camera section uses, so capture/presets are unchanged.
+-- Input works here with ordinary GuiObject events because this lives on CoreGui
+-- over the 3D viewport, not in a dock widget (where InputChanged is dropped).
+--
 -- Extracted from init.server.luau to keep the main chunk under Luau's
--- 200-local register limit. Behaviour identical to the previous inline code.
+-- 200-local register limit.
 
 local CoreGui = game:GetService("CoreGui")
 local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+-- Four-way "move" arrows shown on the centre pan grip. White glyph on
+-- transparent so it can be tinted via ImageColor3.
+local MOVE_ICON = "rbxassetid://96794806759676"
 
 local Overlay = {}
 
--- deps: state (for iconWidth/iconHeight), stroke (UI primitive)
+-- How far (px) the user drags a corner outward for the orbit distance to change
+-- by one e-fold. Smaller = snappier zoom.
+local ZOOM_PIXELS_PER_EFOLD = 300
+-- Per-wheel-tick orbit distance multiplier (closer to 1 = finer zoom).
+local WHEEL_ZOOM_STEP = 0.95
+local GRIP = 14       -- corner grip square size (px)
+local MOVE_GRIP = 30  -- centre pan grip diameter (px)
+
+-- deps: state (for iconWidth/iconHeight + live framing values), stroke (UI primitive)
 function Overlay.create(deps)
 	local state = deps.state
 	local stroke = deps.stroke
+
+	-- Framing hooks, bound after the camera functions exist (see bindFraming).
+	-- { getFrameInfo() -> (distance, radius)?, setPan(x, y), setDistance(d) }
+	local hooks = nil
 
 	local overlayGui = Instance.new("ScreenGui")
 	overlayGui.Name = "PixelForgeOverlay"
@@ -54,6 +80,116 @@ function Overlay.create(deps)
 	cropOutline.Parent = overlayFrame
 	stroke(cropOutline, Color3.fromRGB(255, 255, 255), 2)
 
+	-- --- Framing grips -------------------------------------------------------
+	-- Drag state: { kind = "pan"|"zoom", startMouse, startPanX, startPanY,
+	--               startOrbit, cornerDir }. nil when not dragging.
+	local drag = nil
+	-- Last drawn crop rectangle (viewport coords), used to gate scroll-zoom to
+	-- the crop area so it doesn't hijack scrolling elsewhere in Studio.
+	local lastCrop = nil
+
+	local function beginDrag(kind, cornerDir)
+		if not hooks then return end
+		local dist = hooks.getFrameInfo()
+		if not dist then return end
+		drag = {
+			kind = kind,
+			startMouse = UserInputService:GetMouseLocation(),
+			startPanX = state.panX,
+			startPanY = state.panY,
+			startOrbit = state.orbitDistance,
+			cornerDir = cornerDir,
+		}
+	end
+
+	local function makeCornerGrip(cornerDir)
+		local g = Instance.new("Frame")
+		g.Size = UDim2.fromOffset(GRIP, GRIP)
+		g.AnchorPoint = Vector2.new(0.5, 0.5)
+		g.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		g.BorderSizePixel = 0
+		g.Active = true
+		g.Visible = false
+		g.ZIndex = 10
+		g.Parent = overlayFrame
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 3)
+		c.Parent = g
+		stroke(g, Color3.fromRGB(40, 40, 40), 1)
+		g.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				beginDrag("zoom", cornerDir)
+			end
+		end)
+		return g
+	end
+
+	local r2 = 1 / math.sqrt(2)
+	local gripTL = makeCornerGrip(Vector2.new(-r2, -r2))
+	local gripTR = makeCornerGrip(Vector2.new(r2, -r2))
+	local gripBL = makeCornerGrip(Vector2.new(-r2, r2))
+	local gripBR = makeCornerGrip(Vector2.new(r2, r2))
+
+	local moveGrip = Instance.new("Frame")
+	moveGrip.Size = UDim2.fromOffset(MOVE_GRIP, MOVE_GRIP)
+	moveGrip.AnchorPoint = Vector2.new(0.5, 0.5)
+	moveGrip.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	moveGrip.BackgroundTransparency = 0.45
+	moveGrip.BorderSizePixel = 0
+	moveGrip.Active = true
+	moveGrip.Visible = false
+	moveGrip.ZIndex = 10
+	moveGrip.Parent = overlayFrame
+	do
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(1, 0)
+		c.Parent = moveGrip
+		stroke(moveGrip, Color3.fromRGB(40, 40, 40), 1)
+		local glyph = Instance.new("ImageLabel")
+		glyph.BackgroundTransparency = 1
+		glyph.AnchorPoint = Vector2.new(0.5, 0.5)
+		glyph.Position = UDim2.fromScale(0.5, 0.5)
+		glyph.Size = UDim2.fromOffset(18, 18)
+		glyph.Image = MOVE_ICON
+		glyph.ImageColor3 = Color3.fromRGB(40, 40, 40)
+		glyph.ScaleType = Enum.ScaleType.Fit
+		glyph.ZIndex = 11
+		glyph.Parent = moveGrip
+	end
+	moveGrip.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			beginDrag("pan", nil)
+		end
+	end)
+
+	local function updateDrag()
+		if not drag or not hooks then return end
+		local dist, radius = hooks.getFrameInfo()
+		if not dist or not radius or radius <= 0 then return end
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		local vp = cam.ViewportSize
+		if vp.Y <= 0 then return end
+		local m = UserInputService:GetMouseLocation()
+		local dx = m.X - drag.startMouse.X
+		local dy = m.Y - drag.startMouse.Y
+		if drag.kind == "pan" then
+			-- World units per screen pixel at the model plane (FieldOfView is
+			-- the vertical FOV). Then convert to pan units (a radius multiple).
+			local worldPerPixel = (2 * dist * math.tan(math.rad(state.fov) / 2)) / vp.Y
+			-- Drag the model to follow the cursor: panning the camera +right
+			-- pushes the model left on screen, hence the inverted X sign.
+			local panX = drag.startPanX - (worldPerPixel * dx) / radius
+			local panY = drag.startPanY + (worldPerPixel * dy) / radius
+			hooks.setPan(panX, panY)
+		elseif drag.kind == "zoom" and drag.cornerDir then
+			-- Outward drag along the corner's diagonal zooms in (closer camera =
+			-- smaller orbit distance), like dragging a selection box larger.
+			local outward = dx * drag.cornerDir.X + dy * drag.cornerDir.Y
+			hooks.setDistance(drag.startOrbit * math.exp(-outward / ZOOM_PIXELS_PER_EFOLD))
+		end
+	end
+
 	local function refresh()
 		local cam = Workspace.CurrentCamera
 		if not cam then return end
@@ -71,6 +207,7 @@ function Overlay.create(deps)
 		end
 		local cropX = (vp.X - cropW) / 2
 		local cropY = (vp.Y - cropH) / 2
+		lastCrop = { x = cropX, y = cropY, w = cropW, h = cropH }
 
 		cropOutline.Position = UDim2.fromOffset(cropX, cropY)
 		cropOutline.Size = UDim2.fromOffset(cropW, cropH)
@@ -83,25 +220,77 @@ function Overlay.create(deps)
 		dimLeft.Size = UDim2.fromOffset(cropX, cropH)
 		dimRight.Position = UDim2.fromOffset(cropX + cropW, cropY)
 		dimRight.Size = UDim2.fromOffset(vp.X - (cropX + cropW), cropH)
+
+		-- Grips only make sense (and only do anything) when a model is framed.
+		local showGrips = hooks ~= nil and hooks.getFrameInfo() ~= nil
+		gripTL.Visible = showGrips
+		gripTR.Visible = showGrips
+		gripBL.Visible = showGrips
+		gripBR.Visible = showGrips
+		moveGrip.Visible = showGrips
+		if showGrips then
+			gripTL.Position = UDim2.fromOffset(cropX, cropY)
+			gripTR.Position = UDim2.fromOffset(cropX + cropW, cropY)
+			gripBL.Position = UDim2.fromOffset(cropX, cropY + cropH)
+			gripBR.Position = UDim2.fromOffset(cropX + cropW, cropY + cropH)
+			moveGrip.Position = UDim2.fromOffset(cropX + cropW / 2, cropY + cropH / 2)
+		end
+	end
+
+	-- Scroll-wheel zoom, gated to when the cursor is over the crop rectangle so
+	-- it never hijacks scrolling elsewhere while the plugin is open.
+	local function onScroll(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
+		if not hooks or not lastCrop then return end
+		if hooks.getFrameInfo() == nil then return end
+		-- GetMouseLocation includes the topbar inset; crop coords don't, so
+		-- shift the mouse into viewport space before the hit-test.
+		local topInset = GuiService:GetGuiInset()
+		local mp = UserInputService:GetMouseLocation() - topInset
+		if mp.X < lastCrop.x or mp.X > lastCrop.x + lastCrop.w
+			or mp.Y < lastCrop.y or mp.Y > lastCrop.y + lastCrop.h then
+			return
+		end
+		-- Wheel up (Z > 0) zooms in (closer = smaller orbit distance). Gentle
+		-- multiplicative step so it stays controllable on tight, close shots.
+		local factor = input.Position.Z > 0 and WHEEL_ZOOM_STEP or (1 / WHEEL_ZOOM_STEP)
+		hooks.setDistance(state.orbitDistance * factor)
+	end
+
+	local function step()
+		if drag then updateDrag() end
+		refresh()
 	end
 
 	local conn: RBXScriptConnection? = nil
+	local endConn: RBXScriptConnection? = nil
+	local scrollConn: RBXScriptConnection? = nil
 	local function setActive(active: boolean)
 		overlayGui.Enabled = active
 		if conn then conn:Disconnect() end
+		if endConn then endConn:Disconnect() end
+		if scrollConn then scrollConn:Disconnect() end
+		drag = nil
 		if active then
 			refresh()
-			conn = RunService.RenderStepped:Connect(refresh)
+			conn = RunService.RenderStepped:Connect(step)
+			endConn = UserInputService.InputEnded:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					drag = nil
+				end
+			end)
+			scrollConn = UserInputService.InputChanged:Connect(onScroll)
 		else
 			conn = nil
+			endConn = nil
+			scrollConn = nil
 		end
 	end
 
 	local function destroy()
-		if conn then
-			conn:Disconnect()
-			conn = nil
-		end
+		if conn then conn:Disconnect(); conn = nil end
+		if endConn then endConn:Disconnect(); endConn = nil end
+		if scrollConn then scrollConn:Disconnect(); scrollConn = nil end
 		if overlayGui then overlayGui:Destroy() end
 	end
 
@@ -110,6 +299,7 @@ function Overlay.create(deps)
 		setActive = setActive,
 		refresh = refresh,
 		destroy = destroy,
+		bindFraming = function(h) hooks = h end,
 	}
 end
 

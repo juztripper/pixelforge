@@ -126,4 +126,104 @@ function Presets.color3FromRGB(rgb: { number }): Color3
 	return Color3.new(rgb[1], rgb[2], rgb[3])
 end
 
+-- =====================================================================
+-- Scene (whole-view) presets.
+--
+-- A whole-view shot has no model to orbit, so instead of orbit angles it stores
+-- the ABSOLUTE Studio camera placement (CFrame + FOV) the user aimed, plus size
+-- + the Adjust grade. Kept in their own list under their own settings key so
+-- they never mix with model presets. The CFrame is stored as its 12 components
+-- (JSON-safe numbers); no orbit/background fields (whole-view captures as-is).
+-- =====================================================================
+
+export type ScenePresetValues = {
+	iconWidth: number,
+	iconHeight: number,
+	aspectRatio: string,
+	fov: number,
+	cam: { number }, -- CFrame:GetComponents(), 12 numbers
+	hueShift: number,
+	saturation: number,
+	brightness: number,
+	contrast: number,
+	outlineThickness: number,
+	outlineColor: { number },
+	outlineOpacity: number,
+}
+
+export type ScenePreset = {
+	name: string,
+	scene: boolean,
+	values: ScenePresetValues,
+}
+
+function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, camFov: number): ScenePreset
+	return {
+		name = name,
+		scene = true,
+		values = {
+			iconWidth = state.iconWidth,
+			iconHeight = state.iconHeight,
+			aspectRatio = state.aspectRatio,
+			fov = camFov,
+			cam = { camCFrame:GetComponents() },
+			hueShift = state.hueShift,
+			saturation = state.saturation,
+			brightness = state.brightness,
+			contrast = state.contrast,
+			outlineThickness = state.outlineThickness,
+			outlineColor = rgbFromColor3(state.outlineColor),
+			outlineOpacity = state.outlineOpacity,
+		},
+	}
+end
+
+function Presets.sanitizeScene(raw: any): ScenePreset?
+	if type(raw) ~= "table" then return nil end
+	if type(raw.name) ~= "string" or raw.name == "" then return nil end
+	if type(raw.values) ~= "table" then return nil end
+	local v = raw.values
+	-- A valid camera placement is required; reject anything without 12 numbers.
+	if type(v.cam) ~= "table" then return nil end
+	local cam = {}
+	for i = 1, 12 do
+		if type(v.cam[i]) ~= "number" then return nil end
+		cam[i] = v.cam[i]
+	end
+
+	local function num(x: any, default: number): number
+		return if type(x) == "number" then x else default
+	end
+	local function str(x: any, default: string): string
+		return if type(x) == "string" then x else default
+	end
+	local function rgb(x: any, default: { number }): { number }
+		if isRGB(x) then return { x[1], x[2], x[3] } end
+		return default
+	end
+
+	return {
+		name = raw.name,
+		scene = true,
+		values = {
+			iconWidth = num(v.iconWidth, 256),
+			iconHeight = num(v.iconHeight, 256),
+			aspectRatio = str(v.aspectRatio, "1:1"),
+			fov = num(v.fov, 70),
+			cam = cam,
+			hueShift = num(v.hueShift, 0),
+			saturation = num(v.saturation, 0),
+			brightness = num(v.brightness, 0),
+			contrast = num(v.contrast, 0),
+			outlineThickness = num(v.outlineThickness, 0),
+			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
+			outlineOpacity = num(v.outlineOpacity, 1),
+		},
+	}
+end
+
+function Presets.cframeFromComponents(c: { number }): CFrame
+	return CFrame.new(c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12])
+end
+
 return Presets
