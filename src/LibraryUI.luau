@@ -57,24 +57,30 @@ end
 -- Capture preview's checker) keeps the transparency legible. Built once
 -- lazily and shared across all rows; AssetService:CreateEditableImage is
 -- cheap but no point doing it per-card.
+-- Returns nil if EditableImage is unavailable (e.g. during a playtest before
+-- the Mesh / Image API is enabled). Callers must skip the checker in that case
+-- rather than assign a nil Content.
 local sharedCheckerContent: Content? = nil
-local function getCheckerContent(): Content
+local function getCheckerContent(): Content?
 	if sharedCheckerContent then return sharedCheckerContent end
-	local img = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
-	local buf = buffer.create(16 * 16 * 4)
-	for y = 0, 15 do
-		for x = 0, 15 do
-			local on = (math.floor(x / 8) + math.floor(y / 8)) % 2 == 0
-			local c = if on then 180 else 130
-			local i = (y * 16 + x) * 4
-			buffer.writeu8(buf, i + 0, c)
-			buffer.writeu8(buf, i + 1, c)
-			buffer.writeu8(buf, i + 2, c)
-			buffer.writeu8(buf, i + 3, 255)
+	local ok = pcall(function()
+		local img = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
+		local buf = buffer.create(16 * 16 * 4)
+		for y = 0, 15 do
+			for x = 0, 15 do
+				local on = (math.floor(x / 8) + math.floor(y / 8)) % 2 == 0
+				local c = if on then 180 else 130
+				local i = (y * 16 + x) * 4
+				buffer.writeu8(buf, i + 0, c)
+				buffer.writeu8(buf, i + 1, c)
+				buffer.writeu8(buf, i + 2, c)
+				buffer.writeu8(buf, i + 3, 255)
+			end
 		end
-	end
-	img:WritePixelsBuffer(Vector2.zero, Vector2.new(16, 16), buf)
-	sharedCheckerContent = Content.fromObject(img)
+		img:WritePixelsBuffer(Vector2.zero, Vector2.new(16, 16), buf)
+		sharedCheckerContent = Content.fromObject(img)
+	end)
+	if not ok then return nil end
 	return sharedCheckerContent
 end
 
@@ -695,7 +701,8 @@ function LibraryUI.create(deps: {
 				ghostChecker.BorderSizePixel = 0
 				ghostChecker.ScaleType = Enum.ScaleType.Tile
 				ghostChecker.TileSize = UDim2.fromOffset(16, 16)
-				ghostChecker.ImageContent = getCheckerContent()
+				local ghostCheckerContent = getCheckerContent()
+				if ghostCheckerContent then ghostChecker.ImageContent = ghostCheckerContent end
 				ghostChecker.Size = UDim2.new(1, 0, 1, 0)
 				ghostChecker.ZIndex = 200
 				ghostChecker.Parent = ghost
@@ -932,7 +939,8 @@ function LibraryUI.create(deps: {
 		checkerBg.BorderSizePixel = 0
 		checkerBg.ScaleType = Enum.ScaleType.Tile
 		checkerBg.TileSize = UDim2.fromOffset(16, 16)
-		checkerBg.ImageContent = getCheckerContent()
+		local checkerContent = getCheckerContent()
+		if checkerContent then checkerBg.ImageContent = checkerContent end
 		checkerBg.Size = UDim2.new(1, 0, 1, 0)
 		checkerBg.Parent = thumbWrap
 

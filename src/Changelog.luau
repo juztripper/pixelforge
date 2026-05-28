@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.6.0"
+Changelog.VERSION = "1.7.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,18 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.7.0",
+		date = "2026-05-29",
+		changes = {
+			"Sharper effects: particles, beams, fire and glow are held still while capturing, so they come out crisp instead of smeared, with no dark edges when the icon is shrunk down.",
+			"New Whole view mode: capture whatever the Studio camera is showing (a full scene or build), not just a selected model. A switch at the top picks Selected model or Whole view.",
+			"Whole view presets: save a camera position and reuse it later. These are kept separate from your model presets.",
+			"Selecting a model now glides the camera to frame it automatically, keeping the angle you were already looking from.",
+			"Cleaner Adjust panel: the preview stays pinned on screen while you drag the sliders, so you see changes live without scrolling.",
+			"Simpler background controls, plus a clearer, easier-to-copy result after you upload.",
+		},
+	},
 	{
 		version = "1.6.0",
 		date = "2026-05-28",

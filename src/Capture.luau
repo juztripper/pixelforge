@@ -14,6 +14,7 @@ local AssetService = game:GetService("AssetService")
 local Selection = game:GetService("Selection")
 local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
 
 local Capture = {}
 
@@ -49,6 +50,53 @@ end
 local function restoreLighting(snap: LightingSnapshot)
 	for _, e in snap.effects do
 		(e.effect :: any).Enabled = e.enabled
+	end
+end
+
+type VFXSnapshot = { restorations: { { obj: any, prop: string, value: any } } }
+
+-- Freeze every animated effect in the scene by zeroing its time/speed for the
+-- duration of the capture. The two-pass chroma math compares pass A and pass B
+-- pixel-for-pixel; if a ParticleEmitter, Fire, Beam, etc. animates between the
+-- two screenshots, that motion reads as a difference and the alpha solve treats
+-- it as partial transparency, leaving noise/halos on and around the effect.
+-- Freezing keeps VFX VISIBLE (we want effects in the icon) but STATIC so both
+-- passes line up. This matters most during a playtest, where effects are
+-- actively running. Restored immediately after capture.
+local function freezeVFX(): VFXSnapshot
+	local snap: VFXSnapshot = { restorations = {} }
+	-- Fully guarded: reading/writing a property a given class does not expose
+	-- (e.g. legacy effects without TimeScale) must never break capture, since
+	-- freezeVFX runs outside the main capture pcall. Skip anything that errors.
+	local function set(obj: Instance, prop: string, value: any)
+		local okRead, cur = pcall(function() return (obj :: any)[prop] end)
+		if not okRead then return end
+		table.insert(snap.restorations, { obj = obj, prop = prop, value = cur })
+		pcall(function() (obj :: any)[prop] = value end)
+	end
+	for _, d in Workspace:GetDescendants() do
+		if d:IsA("ParticleEmitter") or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles") then
+			set(d, "TimeScale", 0)
+		elseif d:IsA("Beam") then
+			-- Beams have no TimeScale; their scroll is driven by TextureSpeed.
+			set(d, "TextureSpeed", 0)
+		end
+		-- Trails have no time/speed property to freeze; they follow part motion,
+		-- which is already still in edit mode and held steady across the ~0.05s
+		-- between passes during a playtest.
+	end
+	pcall(function()
+		local terrain = Workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			set(terrain, "WaterWaveSpeed", 0)
+		end
+	end)
+	return snap
+end
+
+local function restoreVFX(snap: VFXSnapshot)
+	for _, r in snap.restorations do
+		pcall(function() (r.obj :: any)[r.prop] = r.value end)
 	end
 end
 
@@ -149,6 +197,7 @@ local function spawnBackdrop(model: Model, color: Color3, getFramingTarget, mode
 	return part
 end
 
+
 local function captureScreenshotSync(): string?
 	local done = false
 	local result: string? = nil
@@ -203,6 +252,10 @@ function Capture.create(deps)
 	local readKeyA = deps.readKeyA
 	local readKeyB = deps.readKeyB
 	local readSolid = deps.readSolid
+	-- Optional: called when the user tries to capture during a playtest (not
+	-- supported; Roblox blocks reading the screen at runtime) so the entry point
+	-- can explain the editor-only workflow.
+	local onPlaytestBlocked = deps.onPlaytestBlocked
 
 	-- Headless capture core. Assumes the camera is ALREADY framed on `target`
 	-- (the single flow lets the user aim; the batch flow frames each model
@@ -237,13 +290,35 @@ function Capture.create(deps)
 		local prevSelection = Selection:Get()
 		Selection:Set({})
 
-		local snap = neutralizeLighting()
+		-- Scene (whole-view) capture takes the scene exactly as the user framed
+		-- it, so we do NOT neutralise lighting (bloom/DOF are part of the look)
+		-- and do NOT freeze VFX (a single screenshot, so nothing to line up).
+		local sceneMode = opts.sceneMode == true
+		local snap = if sceneMode then nil else neutralizeLighting()
+		local vfxSnap = if sceneMode then nil else freezeVFX()
 		local backdrop: Part? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
 
 		local ok, err = pcall(function()
-			if opts.backgroundMode == "Solid" then
+			if sceneMode then
+				-- No subject, no backdrop, no chroma: just grab the current view,
+				-- crop to the icon aspect, and force it fully opaque.
+				task.wait(0.05)
+				local contentId = captureScreenshotSync()
+				if not contentId then error("CaptureScreenshot returned nil") end
+				local srcEdit = loadEditableFromContent(contentId)
+				if not srcEdit then error("Failed to load capture into EditableImage") end
+				local sz = srcEdit.Size
+				local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
+				srcEdit:Destroy()
+				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
+				local outBuf = CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
+				for i = 0, iconWidth * iconHeight - 1 do
+					buffer.writeu8(outBuf, i * 4 + 3, 255)
+				end
+				capturedBuf = outBuf
+			elseif opts.backgroundMode == "Solid" then
 				backdrop = spawnBackdrop(target, opts.solidBg, framing, modelBoundingSphere)
 				geomSnap = hideOtherGeometry(target, backdrop, modelBoundingSphere)
 				task.wait(0.1)
@@ -287,12 +362,17 @@ function Capture.create(deps)
 				local combined = CaptureMath.extractAlpha(bufA, bufB, sz.X, sz.Y, sampledA, sampledB)
 				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
 				capturedBuf = CaptureMath.resizeAndCrop(combined, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
+				-- Flood edge color into the transparent border so the engine's
+				-- render-time downscale of the icon does not ring it with a dark
+				-- halo (Solid mode is fully opaque, so it skips this).
+				CaptureMath.bleedAlpha(capturedBuf, iconWidth, iconHeight)
 			end
 		end)
 
 		if backdrop then backdrop:Destroy() end
 		if geomSnap then restoreGeometry(geomSnap) end
-		restoreLighting(snap)
+		if vfxSnap then restoreVFX(vfxSnap) end
+		if snap then restoreLighting(snap) end
 		overlayGui.Enabled = hadOverlay
 		Selection:Set(prevSelection)
 		if prevDevGui ~= nil then
@@ -308,9 +388,27 @@ function Capture.create(deps)
 		return capturedBuf, nil
 	end
 
-	local function run()
-		local model = getSelectedModel()
-		if not model then
+	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a
+	-- backdrop, neutralises lighting, hides geometry, freezes VFX, clears
+	-- Selection) and yields across several frames before restoring it. A second
+	-- Capture click mid-run would interleave two snapshot/restore cycles and two
+	-- backdrops, corrupting the shot and possibly leaving the scene altered. So
+	-- ignore clicks while a capture is in flight.
+	local capturing = false
+
+	local function doRun()
+		-- Capturing reads the rendered screen, which Roblox blocks at runtime
+		-- (CreateEditableImageAsync rejects the screenshot's temporary texture).
+		-- So capture is editor-only; explain the workflow instead of failing.
+		if RunService:IsRunning() then
+			if onPlaytestBlocked then onPlaytestBlocked() end
+			setStatus("Capture runs in the editor, not during a playtest.", true)
+			return
+		end
+
+		local sceneMode = state.captureSource == "Whole view"
+		local model = if sceneMode then nil else getSelectedModel()
+		if not sceneMode and not model then
 			setStatus("Select a Model or Part first.", true)
 			return
 		end
@@ -321,7 +419,8 @@ function Capture.create(deps)
 		state.keyB = readKeyB()
 		state.solidBg = readSolid()
 
-		local capturedBuf, err = captureTarget(model, {
+		local capturedBuf, err = captureTarget((model :: any), {
+			sceneMode = sceneMode,
 			iconWidth = state.iconWidth,
 			iconHeight = state.iconHeight,
 			backgroundMode = state.backgroundMode,
@@ -361,14 +460,22 @@ function Capture.create(deps)
 		if state.previewEditableImage then
 			pcall(function() state.previewEditableImage:Destroy() end)
 		end
-		state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
-		state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
-
 		if state.fullEditableImage then
 			pcall(function() state.fullEditableImage:Destroy() end)
 		end
-		state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
-		state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), capturedBuf)
+
+		-- Build the preview/full EditableImages defensively so an unexpected
+		-- failure surfaces cleanly instead of erroring the whole handler.
+		local imgOk = pcall(function()
+			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
+			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
+			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
+			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), capturedBuf)
+		end)
+		if not imgOk then
+			setStatus("Could not build the preview image.", true)
+			return
+		end
 
 		previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
 
@@ -385,6 +492,22 @@ function Capture.create(deps)
 		uploadButton.AutoButtonColor = true
 		uploadButton.TextTransparency = 0
 		setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
+	end
+
+	-- Wrapper enforcing the guard: a click while capturing is a no-op, and the
+	-- flag is always cleared (even on an unexpected error) so capture never gets
+	-- permanently stuck. The button is also reset so it never sticks on
+	-- "Capturing..." after a failure.
+	local function run()
+		if capturing then return end
+		capturing = true
+		local ok, err = pcall(doRun)
+		capturing = false
+		if not ok then
+			captureButton.AutoButtonColor = true
+			captureButton.Text = "Capture"
+			setStatus("Capture error: " .. tostring(err), true)
+		end
 	end
 
 	return { run = run, captureTarget = captureTarget }

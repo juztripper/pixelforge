@@ -8,6 +8,20 @@
 
 local Dialogs = {}
 
+-- DockWidgetPluginGui ids are reused: CreateDockWidgetPluginGui returns the
+-- SAME widget for a given id within a session. If the user closed a dialog with
+-- the window's X (which only sets Enabled = false, it does not destroy), the
+-- next open returns that disabled widget still holding its old content, and
+-- nothing appears. So always clear stale content and force the widget visible.
+-- Every dialog routes its creation through here so opening one repeatedly, or
+-- spamming the button that opens it, is reliable.
+local function openDialogGui(plugin, id: string, info): DockWidgetPluginGui
+	local w = plugin:CreateDockWidgetPluginGui(id, info)
+	w:ClearAllChildren()
+	w.Enabled = true
+	return w
+end
+
 -- plugin: the plugin handle for CreateDockWidgetPluginGui / SetSetting.
 -- ui: table with `corner`, `stroke`, `makeButton` primitives (UI.bind result
 -- works fine here since these primitives don't need a widget reference).
@@ -25,7 +39,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeCaptureWarning", info)
+	local w = openDialogGui(plugin,"PixelForgeCaptureWarning", info)
 	w.Title = "Before you capture"
 	w.Name = "PixelForgeCaptureWarning"
 
@@ -108,7 +122,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	cancelBtn.LayoutOrder = 1
 	cancelBtn.Size = UDim2.new(0, 110, 0, 36)
 	cancelBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 	end)
 
 	local proceedBtn = makeButton("Capture now", row)
@@ -117,8 +131,111 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	proceedBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	proceedBtn.MouseButton1Click:Connect(function()
 		pcall(function() plugin:SetSetting(captureWarningSetting, true) end)
-		w:Destroy()
+		w.Enabled = false
 		onProceed()
+	end)
+end
+
+-- Shown when capture is attempted during a playtest. Roblox blocks reading the
+-- rendered screen at runtime, so capture is editor-only. Pure guidance: explain
+-- the limit and the workaround for runtime-only models. Re-shows on each blocked
+-- attempt.
+function Dialogs.showPlaytestCapture(plugin, ui)
+	local corner = ui.corner
+	local stroke = ui.stroke
+	local makeButton = ui.makeButton
+
+	local W, H = 480, 300
+	local info = DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float,
+		true, true,
+		W, H, W, H
+	)
+	local w = openDialogGui(plugin,"PixelForgePlaytestCapture", info)
+	w.Title = "Turn on capture for playtests"
+	w.Name = "PixelForgePlaytestCapture"
+
+	local bg = Instance.new("Frame")
+	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BorderSizePixel = 0
+	bg.Size = UDim2.fromScale(1, 1)
+	bg.Parent = w
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 20)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 20)
+	pad.PaddingRight = UDim.new(0, 20)
+	pad.Parent = bg
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 12)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.Parent = bg
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 18
+	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+	title.TextWrapped = true
+	title.Text = "Capture works in the editor, not while playtesting"
+	title.Size = UDim2.new(1, 0, 0, 0)
+	title.AutomaticSize = Enum.AutomaticSize.Y
+	title.LayoutOrder = 1
+	title.Parent = bg
+
+	local card = Instance.new("Frame")
+	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BorderSizePixel = 0
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.LayoutOrder = 2
+	corner(card, 6)
+	stroke(card, Color3.fromRGB(180, 140, 60), 1)
+	card.Parent = bg
+
+	local cardPad = Instance.new("UIPadding")
+	cardPad.PaddingTop = UDim.new(0, 12)
+	cardPad.PaddingBottom = UDim.new(0, 12)
+	cardPad.PaddingLeft = UDim.new(0, 14)
+	cardPad.PaddingRight = UDim.new(0, 14)
+	cardPad.Parent = card
+
+	local body = Instance.new("TextLabel")
+	body.BackgroundTransparency = 1
+	body.Font = Enum.Font.Gotham
+	body.TextSize = 13
+	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextXAlignment = Enum.TextXAlignment.Left
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.TextWrapped = true
+	body.Text = "Roblox does not let any tool read the screen while a game is running, so PixelForge can only capture in the editor (when you are not playtesting).\n\nTo make an icon of something that only appears when you play (a pet, a tool, an effect):\n\n1. Stop the playtest.\n2. Find that model in your game files (often in ReplicatedStorage or ServerStorage).\n3. Drag a copy into the Workspace.\n4. Select it and capture as usual.\n\nTip: do not put the PixelForge file inside your game. Keep it installed as a plugin and use it from the editor."
+	body.Size = UDim2.new(1, 0, 0, 0)
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.Parent = card
+
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.LayoutOrder = 3
+	row.Parent = bg
+
+	local rowList = Instance.new("UIListLayout")
+	rowList.FillDirection = Enum.FillDirection.Horizontal
+	rowList.Padding = UDim.new(0, 10)
+	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	rowList.SortOrder = Enum.SortOrder.LayoutOrder
+	rowList.Parent = row
+
+	local okBtn = makeButton("Got it", row)
+	okBtn.LayoutOrder = 1
+	okBtn.Size = UDim2.new(0, 140, 0, 36)
+	okBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	okBtn.MouseButton1Click:Connect(function()
+		w.Enabled = false
 	end)
 end
 
@@ -140,7 +257,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeWelcome", info)
+	local w = openDialogGui(plugin,"PixelForgeWelcome", info)
 	w.Title = "Welcome to PixelForge"
 	w.Name = "PixelForgeWelcome"
 
@@ -253,7 +370,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	laterBtn.LayoutOrder = 1
 	laterBtn.Size = UDim2.new(0, 120, 0, 36)
 	laterBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 	end)
 
 	local setupBtn = makeButton("Open upload settings", row)
@@ -261,7 +378,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	setupBtn.Size = UDim2.new(0, 200, 0, 36)
 	setupBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	setupBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 		if opts.onConfigureUpload then
 			opts.onConfigureUpload()
 		end
@@ -286,7 +403,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeChangelog", info)
+	local w = openDialogGui(plugin,"PixelForgeChangelog", info)
 	w.Title = "What's new in PixelForge"
 	w.Name = "PixelForgeChangelog"
 
@@ -415,7 +532,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 	closeBtn.Size = UDim2.new(0, 140, 0, 36)
 	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 	end)
 end
 
@@ -434,7 +551,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeAbout", info)
+	local w = openDialogGui(plugin,"PixelForgeAbout", info)
 	w.Title = "About PixelForge"
 	w.Name = "PixelForgeAbout"
 
@@ -539,7 +656,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	betaBtn.TextSize = 12
 	betaBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 	betaBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 		if opts.onConfigureUpload then
 			opts.onConfigureUpload()
 		end
@@ -668,7 +785,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	changelogBtn.Size = UDim2.new(0, 150, 0, 36)
 	changelogBtn.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
 	changelogBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 		if opts.onViewChangelog then
 			opts.onViewChangelog()
 		end
@@ -679,7 +796,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	closeBtn.Size = UDim2.new(0, 110, 0, 36)
 	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 	end)
 end
 
@@ -703,7 +820,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 		true, true,
 		W, H, W, H
 	)
-	local w = plugin:CreateDockWidgetPluginGui("PixelForgeHelperApp", info)
+	local w = openDialogGui(plugin,"PixelForgeHelperApp", info)
 	w.Title = "PixelForge - Uploader"
 	w.Name = "PixelForgeHelperApp"
 
@@ -858,7 +975,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	closeBtn.TextSize = 12
 	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
-		w:Destroy()
+		w.Enabled = false
 	end)
 
 	-- Defer the first ping so the dialog appears instantly.

@@ -16,6 +16,16 @@
 
 local plugin = plugin :: Plugin
 
+-- Guard against being run as a normal Script instead of as an installed plugin.
+-- If someone drops the built .rbxmx into the game tree (e.g. Workspace or a
+-- Backpack) it runs with no `plugin` handle, so every plugin: call below would
+-- error confusingly. Bail with one clear message instead. This is the right
+-- install path: the .rbxmx goes in the Plugins folder, not inside the game.
+if not plugin then
+	warn("PixelForge is a Studio plugin. Put the .rbxmx in your Plugins folder, do not place it inside your game.")
+	return
+end
+
 local CaptureService = game:GetService("CaptureService")
 local AssetService = game:GetService("AssetService")
 local HttpService = game:GetService("HttpService")
@@ -128,6 +138,9 @@ local state = {
 	-- memory only; Instance refs can't survive across sessions).
 	centerMode = "Model",
 	centerCustomPart = nil :: BasePart?,
+	-- "Selected model" (frame + capture the selected Model/Part) or "Whole view"
+	-- (capture whatever the Studio camera shows, no subject, no chroma).
+	captureSource = "Selected model",
 	backgroundMode = "Transparent", -- or "Solid"
 	solidBg = DEFAULT_SOLID_BG,
 	keyA = DEFAULT_KEY_A,
@@ -254,16 +267,17 @@ local toggleButton = toolbar:CreateButton(
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true so the dock always starts
 -- closed on Studio launch, regardless of whether the user left it open last session.
--- Initial floating size sized to fit either tab without scrolling. Min keeps
--- some flexibility so the widget can dock comfortably.
+-- Opens docked on the LEFT by default (only sets the FIRST-open state; Studio
+-- remembers wherever the user drags it afterwards). The floating size/min still
+-- apply if the user floats it.
 --
--- Float (not Left): left-docked DockWidgetPluginGuis intermittently fail to
--- render their pane on the first enable in a session (the "click 3 times" bug),
--- while floating ones (like the Library widget) appear reliably. Float just sets
--- the FIRST-open state; the user can drag it to dock left and Studio remembers
--- that for next time.
+-- Left-docked DockWidgetPluginGuis used to intermittently fail to render their
+-- pane on the first enable in a session (the "click 3 times" bug). The defensive
+-- boot reset below (task.defer Enabled = false) plus OverrideEnabledRestore
+-- (3rd arg = true) resync the toolbar button with the widget so the first click
+-- opens cleanly, which is what keeps Left reliable here.
 local widgetInfo = DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Float,
+	Enum.InitialDockState.Left,
 	false,
 	true,
 	340,
@@ -363,30 +377,33 @@ local studio = StudioSnapshot.create()
 local massExportActive: () -> boolean = function() return false end
 local notifyMassBusy: () -> () = function() end
 
-toggleButton.Click:Connect(function()
-	-- While Batch Export owns the camera, the main dock stays shut (open it by
-	-- closing Batch Export first). Avoids the two clobbering each other.
-	if massExportActive() then
-		notifyMassBusy()
-		return
-	end
-	widget.Enabled = not widget.Enabled
-end)
-
--- `hasBeenOpened` distinguishes a real user-driven close (where we want a
--- full session reset) from the defensive plugin-load forced-disable below.
--- Studio occasionally ignores `InitialEnabledShouldOverrideRestore` on first
--- session load and leaves the dock widget Enabled = true but parked in a
--- hidden dock pane: the toolbar button shows active while nothing is on
--- screen. Forcing Enabled = false at boot resyncs the button with the
--- widget and lets the user's first click open it cleanly.
---
--- Wrapped in `do ... end` so the flag stays out of the main chunk's local
+-- The toggle click + Enabled handler live together in this `do ... end` block so
+-- the `userReady` guard (and `hasBeenOpened`) stay out of the main chunk's local
 -- register count (we are right up against Luau's 200-local limit).
+--
+-- The "click 2-3 times before it shows" bug: Studio restores the previous
+-- session's dock layout ASYNCHRONOUSLY and flips `Enabled = true` a frame or two
+-- after we run, parking the widget hidden while the toolbar button reads active.
+-- The user's first click then just toggles that phantom-true to false, so it
+-- takes another click to actually show. A deferred `Enabled = false` loses the
+-- race. Fix: until the user's FIRST real toolbar click, veto every enable so the
+-- widget is guaranteed closed; the first click then opens it in one go.
+--
+-- `hasBeenOpened` separately distinguishes a real user close (which resets the
+-- session) from these forced closes.
 do
 	local hasBeenOpened = false
+	local userReady = false
+	-- True only during the launch-time pane prime (see below): the handler must
+	-- ignore that synthetic enable/disable so it does not snapshot or reset.
+	local priming = true
 
 	widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if priming then return end
+		if not userReady and widget.Enabled then
+			widget.Enabled = false
+			return
+		end
 		toggleButton:SetActive(widget.Enabled)
 		if widget.Enabled then
 			hasBeenOpened = true
@@ -402,12 +419,47 @@ do
 		end
 	end)
 
+	-- Prime the left-docked pane at launch. Left-docked widgets that start a
+	-- session closed (the user closed them before quitting) often render nothing
+	-- on the first enable, needing 2-3 clicks. Briefly enabling the widget forces
+	-- Studio to build the pane now; the deferred disable runs before the first
+	-- frame is drawn, so there is no visible flash, and `priming` keeps the main
+	-- handler from reacting. The userReady veto then guards the async restore.
+	widget.Enabled = true
 	task.defer(function()
-		if widget.Enabled then
-			widget.Enabled = false
+		widget.Enabled = false
+		priming = false
+	end)
+
+	toggleButton.Click:Connect(function()
+		userReady = true
+		-- Capture is editor-only, so the main dock is useless during a playtest.
+		-- Keep it shut (the Heartbeat guard below also closes it if Studio reopens
+		-- it on play). The Library dock is left alone; browsing works while playing.
+		if RunService:IsRunning() then
+			return
 		end
+		-- While Batch Export owns the camera, the main dock stays shut (open it by
+		-- closing Batch Export first). Avoids the two clobbering each other.
+		if massExportActive() then
+			notifyMassBusy()
+			return
+		end
+		widget.Enabled = not widget.Enabled
 	end)
 end
+
+-- Capture is editor-only (Roblox blocks reading the screen at runtime), so keep
+-- the main dock shut during a playtest. This catches the case the toolbar click
+-- guard cannot: Studio restoring the dock when entering Play. The check
+-- short-circuits in edit mode, and once closed it stays closed (the next frame
+-- sees Enabled = false and does nothing). The Library dock is intentionally left
+-- usable while playing.
+RunService.Heartbeat:Connect(function()
+	if RunService:IsRunning() and widget.Enabled then
+		widget.Enabled = false
+	end
+end)
 
 -- =====================================================================
 -- UI primitives (provided by the UI module; bound to `widget` so makeSlider
@@ -540,8 +592,20 @@ statusPad.Parent = statusBar
 local presetsSection = makeSection("Presets", tabPresets, 1)
 
 -- Selection section
+-- Forward-declared so the capture-source cycle's onChange (built here) can call
+-- it, even though its body is defined later next to getSelectedModel. Declared
+-- here rather than added as a new local so the main-chunk register count is
+-- unchanged (the later definition drops its own `local`).
+local refreshSelectionLabel: () -> ()
+
 local selSection = makeSection("Selection", tabSetup, 2)
+-- The capture-mode segmented control (Selected model / Whole view) is built
+-- LATE, in a do-block after the camera section + framing function exist, so its
+-- handler can show/hide them and trigger a fit without forward declarations or
+-- extra main-chunk locals. It parents into selSection with LayoutOrder 0 so it
+-- sits above this label.
 local selectionLabel = makeLabel("(nothing selected)", selSection)
+selectionLabel.LayoutOrder = 1
 selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
 
 -- Size section
@@ -887,12 +951,20 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	local function read(): Color3
 		return current
 	end
-	return read, setCurrent
+	return read, setCurrent, row
 end
 
-local readKeyA, setKeyA = colorRow(bgSection, "Key A", state.keyA, function(c) state.keyA = c end)
-local readKeyB, setKeyB = colorRow(bgSection, "Key B", state.keyB, function(c) state.keyB = c end)
-local readSolid, setSolid = colorRow(bgSection, "Solid", state.solidBg, function(c) state.solidBg = c end)
+-- The transparent-mode chroma keys (Key A/B) are an internal detail of the
+-- two-pass capture; users never need to pick them, so they get no UI and just
+-- keep their defaults. These shims keep the capture deps + preset-apply paths
+-- working unchanged without the two color rows taking up space.
+local function readKeyA(): Color3 return state.keyA end
+local function readKeyB(): Color3 return state.keyB end
+local function setKeyA(c: Color3) state.keyA = c end
+local function setKeyB(c: Color3) state.keyB = c end
+-- Only the Solid background colour needs a picker, and only in Solid mode (the
+-- row is shown/hidden by refreshButtonStates).
+local readSolid, setSolid, solidColorRow = colorRow(bgSection, "Color", state.solidBg, function(c) state.solidBg = c end)
 
 -- =====================================================================
 -- Post-capture editor (Adjust section).
@@ -915,7 +987,9 @@ do
 	-- Adjust section card. Built here (right after `colorRow` is in scope,
 	-- since the outline control reuses it) but hidden until the first
 	-- capture. Sits below the Preview card in the dock via LayoutOrder = 4.
-	local adjustSection = makeSection("Adjust", tabCapture, 4)
+	-- LayoutOrder 2: Adjust sits above the Capture button (just under Background),
+	-- so the post-capture sliders are right under the pinned preview.
+	local adjustSection = makeSection("Adjust", tabCapture, 2)
 	adjustSection.Visible = false
 	editor.section = adjustSection
 
@@ -1139,29 +1213,62 @@ end
 local keyBLabel = bgSection:FindFirstChildOfClass("Frame") -- placeholder; we'll find labels by walking
 -- We don't need to hide Key B in solid mode (it's harmless), just visually subtle.
 
--- Capture button lives on the Capture tab, just above the preview.
+-- Capture button on the Capture tab. LayoutOrder 3 keeps it below Adjust (2),
+-- which sits just under Background (1).
 local captureButton = makeButton("Capture", tabCapture)
-captureButton.LayoutOrder = 2
+captureButton.LayoutOrder = 3
 captureButton.Size = UDim2.new(1, 0, 0, 44)
 captureButton.TextSize = 16
 captureButton.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 addLeftIcon(captureButton, "128491199435496", { size = 20, leftInset = 12 })
 
--- Preview area
-local previewSection = makeSection("Preview", tabCapture, 3)
+-- Preview: PINNED to the top of the Capture tab so it stays on screen while you
+-- scroll down to the Adjust sliders and tweak them (no more scroll-up to check
+-- the result, scroll-down to adjust). It lives in `root` (not the scrolling tab
+-- page) and is shown only on the Capture tab; the tab page is offset down by its
+-- height so nothing hides behind it.
+local PINNED_PREVIEW_H = 206
+local capturePinned = Instance.new("Frame")
+capturePinned.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+capturePinned.BorderSizePixel = 0
+capturePinned.Position = UDim2.new(0, 0, 0, TAB_BAR_H)
+capturePinned.Size = UDim2.new(1, 0, 0, PINNED_PREVIEW_H)
+capturePinned.Visible = tabCapture.Visible
+capturePinned.Parent = root
+do
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingLeft = UDim.new(0, 12)
+	pad.PaddingRight = UDim.new(0, 12)
+	pad.Parent = capturePinned
+end
+-- Track the Capture tab's visibility (set by setActiveTab) so the pinned preview
+-- only shows on that tab. Avoids a forward-declared local in setActiveTab.
+tabCapture:GetPropertyChangedSignal("Visible"):Connect(function()
+	capturePinned.Visible = tabCapture.Visible
+end)
+-- Push the Capture tab's scroll area down below the pinned preview.
+tabCapture.Position = UDim2.new(0, 0, 0, TAB_BAR_H + PINNED_PREVIEW_H)
+tabCapture.Size = UDim2.new(1, 0, 1, -(TAB_BAR_H + PINNED_PREVIEW_H + STATUS_BAR_H))
+
 local previewFrame = Instance.new("Frame")
 previewFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 previewFrame.BorderSizePixel = 0
-previewFrame.Size = UDim2.new(1, 0, 0, 220)
+previewFrame.Size = UDim2.new(1, 0, 1, 0)
 previewFrame.ClipsDescendants = true
 corner(previewFrame, 4)
 stroke(previewFrame, Color3.fromRGB(55, 57, 68), 1)
-previewFrame.Parent = previewSection
+previewFrame.Parent = capturePinned
 
 -- Build a small checker-pattern EditableImage to show behind the preview
--- (transparent pixels reveal it so the user can verify alpha worked).
-local checkerImg = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
-do
+-- (transparent pixels reveal it so the user can verify alpha worked). Wrapped
+-- in pcall: if the widget is opened during a playtest before the Mesh / Image
+-- API is enabled, CreateEditableImage errors; degrade to a plain background
+-- instead of failing the whole UI build (capture itself guides the user).
+local checkerContent: Content? = nil
+pcall(function()
+	local checkerImg = AssetService:CreateEditableImage({ Size = Vector2.new(16, 16) })
 	local buf = buffer.create(16 * 16 * 4)
 	for y = 0, 15 do
 		for x = 0, 15 do
@@ -1175,14 +1282,15 @@ do
 		end
 	end
 	checkerImg:WritePixelsBuffer(Vector2.zero, Vector2.new(16, 16), buf)
-end
+	checkerContent = Content.fromObject(checkerImg)
+end)
 
 local checkerBg = Instance.new("ImageLabel")
 checkerBg.BackgroundTransparency = 1
 checkerBg.BorderSizePixel = 0
 checkerBg.ScaleType = Enum.ScaleType.Tile
 checkerBg.TileSize = UDim2.fromOffset(16, 16)
-checkerBg.ImageContent = Content.fromObject(checkerImg)
+if checkerContent then checkerBg.ImageContent = checkerContent end
 checkerBg.Size = UDim2.new(1, -16, 1, -16)
 checkerBg.Position = UDim2.new(0, 8, 0, 8)
 checkerBg.Parent = previewFrame
@@ -1257,39 +1365,71 @@ uploadSettingsBtn.MouseButton1Click:Connect(function()
 	if openConfigureUpload then openConfigureUpload() end
 end)
 
--- Result section (shown after a successful upload)
-local resultSection = makeSection("Last upload", tabCapture, 9)
+-- Result card: shown after a successful upload, with a green success accent so
+-- the freshly published Image ID is impossible to miss and one click to copy.
+-- Sits right under the Upload button (LayoutOrder 6) and scrolls itself into
+-- view + flashes when it appears.
+--
+-- Only setResult + tryClipboard are needed elsewhere (upload handler + session
+-- reset); the rest of the UI lives in this do-block so its ~15 locals stay off
+-- the main chunk's 200-register budget.
+local setResult: (string?, string?) -> ()
+local tryClipboard: (string) -> boolean
+do
+local resultSection = makeSection("Last upload", tabCapture, 6)
 resultSection.Visible = false
+local RESULT_BG = Color3.fromRGB(33, 44, 38) -- subtle green-tinted card
+resultSection.BackgroundColor3 = RESULT_BG
+do
+	local s = resultSection:FindFirstChildOfClass("UIStroke")
+	if s then
+		s.Color = Color3.fromRGB(80, 170, 110)
+		s.Thickness = 1.5
+	end
+end
 
--- Helper text above the box
-local idHint = Instance.new("TextLabel")
-idHint.BackgroundTransparency = 1
-idHint.TextColor3 = Color3.fromRGB(150, 152, 165)
-idHint.Font = Enum.Font.Gotham
-idHint.TextSize = 11
-idHint.TextXAlignment = Enum.TextXAlignment.Left
-idHint.Text = "Click a button below: text will be selected, then Ctrl+C."
-idHint.Size = UDim2.new(1, 0, 0, 14)
-idHint.Parent = resultSection
+-- Success heading: a green dot + bold green text (no checkmark glyph -- dingbats
+-- tofu in Gotham). setResult fills in the asset name when it has one.
+local successRow = Instance.new("Frame")
+successRow.BackgroundTransparency = 1
+successRow.Size = UDim2.new(1, 0, 0, 20)
+successRow.Parent = resultSection
+local successDot = Instance.new("Frame")
+successDot.BackgroundColor3 = Color3.fromRGB(95, 205, 130)
+successDot.BorderSizePixel = 0
+successDot.Size = UDim2.fromOffset(8, 8)
+successDot.Position = UDim2.new(0, 1, 0.5, -4)
+corner(successDot, 4)
+successDot.Parent = successRow
+local successLbl = Instance.new("TextLabel")
+successLbl.BackgroundTransparency = 1
+successLbl.TextColor3 = Color3.fromRGB(135, 220, 165)
+successLbl.Font = Enum.Font.GothamBold
+successLbl.TextSize = 14
+successLbl.TextXAlignment = Enum.TextXAlignment.Left
+successLbl.TextTruncate = Enum.TextTruncate.AtEnd
+successLbl.Text = "Uploaded to Roblox"
+successLbl.Position = UDim2.new(0, 16, 0, 0)
+successLbl.Size = UDim2.new(1, -16, 1, 0)
+successLbl.Parent = successRow
 
--- The TextBox holds whichever form (raw id / rbxassetid://) the user picked
--- last. It must be TextEditable so it can receive focus + selection.
+-- The big, prominent ID. A read-only TextBox so it can be selected (Ctrl+C)
+-- even when setclipboard is unavailable.
 local idBox = Instance.new("TextBox")
-idBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+idBox.BackgroundColor3 = Color3.fromRGB(24, 30, 27)
 idBox.BorderSizePixel = 0
-idBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+idBox.TextColor3 = Color3.fromRGB(245, 248, 245)
 idBox.Font = Enum.Font.Code
-idBox.TextSize = 14
+idBox.TextSize = 20
 idBox.Text = ""
 idBox.ClearTextOnFocus = false
--- Read-only: text can be selected (Ctrl+C) but not modified by the user.
 idBox.TextEditable = false
 idBox.MultiLine = false
 idBox.TextXAlignment = Enum.TextXAlignment.Left
-idBox.Size = UDim2.new(1, 0, 0, 28)
+idBox.Size = UDim2.new(1, 0, 0, 38)
 local idBoxPad = Instance.new("UIPadding")
-idBoxPad.PaddingLeft = UDim.new(0, 8)
-idBoxPad.PaddingRight = UDim.new(0, 8)
+idBoxPad.PaddingLeft = UDim.new(0, 10)
+idBoxPad.PaddingRight = UDim.new(0, 10)
 idBoxPad.Parent = idBox
 corner(idBox, 4)
 idBox.Parent = resultSection
@@ -1302,7 +1442,6 @@ end
 
 -- Click the box itself → reselect all
 idBox.Focused:Connect(function()
-	-- Defer one frame so Roblox doesn't immediately clear the selection
 	task.defer(function()
 		idBox.CursorPosition = #idBox.Text + 1
 		idBox.SelectionStart = 1
@@ -1311,26 +1450,44 @@ end)
 
 local currentAssetId = ""
 
-local copyRow = Instance.new("Frame")
-copyRow.BackgroundTransparency = 1
-copyRow.Size = UDim2.new(1, 0, 0, 30)
-copyRow.Parent = resultSection
-local copyIdButton = makeButton("Select ID", copyRow)
-copyIdButton.Size = UDim2.new(0.5, -3, 1, 0)
-copyIdButton.Position = UDim2.new(0, 0, 0, 0)
-copyIdButton.TextSize = 12
-copyIdButton.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
-addLeftIcon(copyIdButton, "79603898316142", { size = 14, leftInset = 6, gap = 4 })
-local copyUriButton = makeButton("Select rbxassetid://", copyRow)
-copyUriButton.Size = UDim2.new(0.5, -3, 1, 0)
-copyUriButton.Position = UDim2.new(0.5, 3, 0, 0)
+-- Primary action: Copy ID (full width, green). Secondary: a small link to copy
+-- the rbxassetid:// form.
+local copyIdButton = makeButton("Copy ID", resultSection)
+copyIdButton.Size = UDim2.new(1, 0, 0, 32)
+copyIdButton.TextSize = 14
+copyIdButton.BackgroundColor3 = Color3.fromRGB(70, 150, 95)
+addLeftIcon(copyIdButton, "79603898316142", { size = 16, leftInset = 10, gap = 6 })
+
+local copyUriButton = Instance.new("TextButton")
+copyUriButton.BackgroundTransparency = 1
+copyUriButton.AutoButtonColor = false
+copyUriButton.TextColor3 = Color3.fromRGB(150, 175, 160)
+copyUriButton.Font = Enum.Font.Gotham
 copyUriButton.TextSize = 12
-copyUriButton.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
-addLeftIcon(copyUriButton, "79603898316142", { size = 14, leftInset = 6, gap = 4 })
+copyUriButton.Text = "Copy as rbxassetid://"
+copyUriButton.Size = UDim2.new(1, 0, 0, 18)
+copyUriButton.Parent = resultSection
+copyUriButton.MouseEnter:Connect(function()
+	copyUriButton.TextColor3 = Color3.fromRGB(200, 220, 205)
+end)
+copyUriButton.MouseLeave:Connect(function()
+	copyUriButton.TextColor3 = Color3.fromRGB(150, 175, 160)
+end)
+
+local idHint = Instance.new("TextLabel")
+idHint.BackgroundTransparency = 1
+idHint.TextColor3 = Color3.fromRGB(120, 140, 128)
+idHint.Font = Enum.Font.Gotham
+idHint.TextSize = 11
+idHint.TextWrapped = true
+idHint.TextXAlignment = Enum.TextXAlignment.Left
+idHint.Text = "Paste it into an ImageLabel's Image property. If copy is blocked, the ID gets selected so you can just press Ctrl+C."
+idHint.Size = UDim2.new(1, 0, 0, 28)
+idHint.Parent = resultSection
 
 -- Best-effort clipboard. setclipboard isn't reliable in plugin context, so
 -- the box-select-and-Ctrl+C path is the actual guarantee.
-local function tryClipboard(text: string): boolean
+tryClipboard = function(text: string): boolean
 	if not setclipboard then return false end
 	local ok = pcall(setclipboard, text)
 	return ok
@@ -1339,33 +1496,44 @@ end
 local function flashButton(btn: TextButton, original: Color3, label: string)
 	local prevText = btn.Text
 	btn.Text = label
-	btn.BackgroundColor3 = Color3.fromRGB(80, 150, 90)
+	btn.BackgroundColor3 = Color3.fromRGB(80, 170, 100)
 	task.delay(1.2, function()
 		btn.Text = prevText
 		btn.BackgroundColor3 = original
 	end)
 end
 
-local function setResult(assetId: string?)
+setResult = function(assetId: string?, name: string?)
 	if not assetId or assetId == "" then
 		resultSection.Visible = false
 		currentAssetId = ""
+		idBox.Text = ""
 		return
 	end
 	currentAssetId = assetId
 	idBox.Text = assetId
+	successLbl.Text = if name and name ~= "" then "Uploaded: " .. name else "Uploaded to Roblox"
 	resultSection.Visible = true
+	-- Make it noticeable: a brief highlight flash, and scroll it into view.
+	resultSection.BackgroundColor3 = Color3.fromRGB(48, 78, 58)
+	task.delay(0.45, function()
+		resultSection.BackgroundColor3 = RESULT_BG
+	end)
+	task.defer(function()
+		if not resultSection.Visible then return end
+		local y = resultSection.AbsolutePosition.Y - tabCapture.AbsolutePosition.Y + tabCapture.CanvasPosition.Y
+		tabCapture.CanvasPosition = Vector2.new(0, math.max(0, y - 10))
+	end)
 end
 
 local copyIdOriginal = copyIdButton.BackgroundColor3
-local copyUriOriginal = copyUriButton.BackgroundColor3
 
 copyIdButton.MouseButton1Click:Connect(function()
 	if currentAssetId == "" then return end
 	idBox.Text = currentAssetId
 	selectAll()
 	local copied = tryClipboard(currentAssetId)
-	flashButton(copyIdButton, copyIdOriginal, if copied then "Copied ✓" else "Selected, press Ctrl+C")
+	flashButton(copyIdButton, copyIdOriginal, if copied then "Copied!" else "Selected, press Ctrl+C")
 end)
 copyUriButton.MouseButton1Click:Connect(function()
 	if currentAssetId == "" then return end
@@ -1373,8 +1541,11 @@ copyUriButton.MouseButton1Click:Connect(function()
 	idBox.Text = uri
 	selectAll()
 	local copied = tryClipboard(uri)
-	flashButton(copyUriButton, copyUriOriginal, if copied then "Copied ✓" else "Selected, press Ctrl+C")
+	local prev = copyUriButton.Text
+	copyUriButton.Text = if copied then "Copied!" else "Selected, press Ctrl+C"
+	task.delay(1.2, function() copyUriButton.Text = prev end)
 end)
+end -- result-card subsystem
 
 -- Status text lives in the persistent status bar at the bottom of the dock.
 -- We reserve a slice on the right for a discreet version label so the user can
@@ -1474,6 +1645,10 @@ local function refreshButtonStates()
 	else
 		highlightButtons(solidButton, transparentButton, Color3.fromRGB(110, 90, 160))
 	end
+	-- The colour picker is only meaningful for Solid backgrounds.
+	if solidColorRow then
+		solidColorRow.Visible = (state.backgroundMode == "Solid")
+	end
 end
 refreshButtonStates()
 
@@ -1546,7 +1721,12 @@ local function getSelectedModel(): Instance?
 	return nil
 end
 
-local function refreshSelectionLabel()
+function refreshSelectionLabel()
+	if state.captureSource == "Whole view" then
+		selectionLabel.Text = "Whole view: aim the Studio camera, then Capture"
+		selectionLabel.TextColor3 = Color3.fromRGB(200, 210, 230)
+		return
+	end
 	local m = getSelectedModel()
 	if m then
 		selectionLabel.Text = "Selected: " .. m.Name
@@ -1788,7 +1968,12 @@ local function applyOrbitTweened()
 	return true
 end
 
-local function frameCameraOnSelection()
+-- deriveAngle = true adopts the CURRENT Studio camera's viewpoint (the side it
+-- looks from + its FOV) into the orbit yaw/pitch/fov before fitting, so an
+-- auto-fit on selection keeps where the user was already looking and just
+-- dollies/zooms to centre the model (the shortest, smoothest move). The Center
+-- button passes nothing, so it keeps the user's chosen orbit angle untouched.
+local function frameCameraOnSelection(deriveAngle: boolean?)
 	local m = getSelectedModel()
 	if not m then
 		setStatus("Select a Model or Part first.", true)
@@ -1797,9 +1982,25 @@ local function frameCameraOnSelection()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
 
-	-- Keep the current angle and field of view exactly as the user set them;
-	-- only move the camera (distance + pan) so the whole model sits centred and
-	-- nearly fills the frame. Yaw, pitch and FOV are deliberately untouched.
+	if deriveAngle then
+		-- Orbit yaw/pitch that reproduce the direction the camera currently sits
+		-- relative to the model, plus its FOV. orbitTargetCFrame then re-centres
+		-- on the model from that same direction.
+		local center = getFramingTarget(m)
+		local dir = cam.CFrame.Position - center
+		if dir.Magnitude < 1e-3 then dir = Vector3.zAxis end
+		dir = dir.Unit
+		state.orbitYaw = math.clamp(math.deg(math.atan2(dir.X, dir.Z)), ORBIT_YAW_MIN, ORBIT_YAW_MAX)
+		state.orbitPitch = math.clamp(math.deg(math.asin(math.clamp(dir.Y, -1, 1))), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
+		state.fov = math.clamp(cam.FieldOfView, FOV_MIN, FOV_MAX)
+		yawSlider.setValue(state.orbitYaw, false)
+		pitchSlider.setValue(state.orbitPitch, false)
+		fovSlider.setValue(state.fov, false)
+	end
+
+	-- Move the camera (distance + pan) so the whole model sits centred and nearly
+	-- fills the frame. With deriveAngle the angle/FOV were just set from the live
+	-- camera; without it, the user's chosen yaw/pitch/FOV are left untouched.
 	local vp = cam.ViewportSize
 	local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
 	state.orbitDistance, state.panX, state.panY = computeFitOrbit(m, state, vpAR)
@@ -1822,7 +2023,99 @@ local function frameCameraOnSelection()
 	setStatus(string.format("Framed '%s'  (radius=%.1f  dist=%.1f  fov=%d°)", m.Name, radius, distance, state.fov))
 end
 
-centerButton.MouseButton1Click:Connect(frameCameraOnSelection)
+-- Explicit closure (not a direct connect) so the button-click never passes
+-- arguments into deriveAngle. The Center button keeps the user's chosen angle.
+centerButton.MouseButton1Click:Connect(function() frameCameraOnSelection(false) end)
+
+-- Capture-mode segmented control + auto-fit-on-selection. Kept in a do-block so
+-- its UI locals stay out of the main chunk's register budget, and placed here so
+-- the handler can reach cameraSection (to hide it in Whole view) and
+-- frameCameraOnSelection (to fit on selection).
+do
+	-- Two side-by-side buttons showing BOTH modes at once; the active one is
+	-- highlighted. Sits at the top of the Selection section (LayoutOrder 0).
+	local modeRow = Instance.new("Frame")
+	modeRow.BackgroundTransparency = 1
+	modeRow.Size = UDim2.new(1, 0, 0, 30)
+	modeRow.LayoutOrder = 0
+	modeRow.Parent = selSection
+	local modeLayout = Instance.new("UIListLayout")
+	modeLayout.FillDirection = Enum.FillDirection.Horizontal
+	modeLayout.Padding = UDim.new(0, 6)
+	modeLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	modeLayout.Parent = modeRow
+
+	local MODES = { "Selected model", "Whole view" }
+	local btns: { [string]: TextButton } = {}
+	for i, name in MODES do
+		local b = makeButton(name, modeRow)
+		b.AutoButtonColor = false
+		b.LayoutOrder = i
+		b.Size = UDim2.new(0.5, -3, 1, 0)
+		b.TextSize = 12
+		btns[name] = b
+	end
+
+	local ACTIVE_BG = Color3.fromRGB(80, 130, 200)
+	local ACTIVE_FG = Color3.fromRGB(245, 248, 255)
+	local IDLE_BG = Color3.fromRGB(48, 51, 60)
+	local IDLE_FG = Color3.fromRGB(180, 185, 195)
+	local function refreshModeButtons()
+		for name, b in btns do
+			local on = (name == state.captureSource)
+			b.BackgroundColor3 = if on then ACTIVE_BG else IDLE_BG
+			b.TextColor3 = if on then ACTIVE_FG else IDLE_FG
+		end
+	end
+
+	local function applyMode(v: string, doFit: boolean)
+		state.captureSource = v
+		refreshModeButtons()
+		-- Whole view = free Studio camera, no subject: hide the framing controls
+		-- (model selection disabled) so the user just aims the camera, and hide the
+		-- background controls since a whole-view shot is captured exactly as-is.
+		local selected = (v == "Selected model")
+		cameraSection.Visible = selected
+		bgSection.Visible = selected
+		refreshSelectionLabel()
+		-- Show only the matching presets list (model vs whole-view). The scene
+		-- section is built later, so this hook is set by the scene-presets block.
+		if editor.refreshPresetVisibility then editor.refreshPresetVisibility(v) end
+		if doFit and v == "Selected model" and not RunService:IsRunning() then
+			local m = getSelectedModel()
+			if m then
+				state.lastFitTarget = m
+				frameCameraOnSelection(true)
+			end
+		end
+	end
+
+	for name, b in btns do
+		b.MouseButton1Click:Connect(function() applyMode(name, true) end)
+	end
+	-- Initialise button visuals + section visibility from the default mode.
+	applyMode(state.captureSource, false)
+	-- Let presets flip the capture mode (model preset -> Selected model, scene
+	-- preset -> Whole view) so applying one also switches the UI to its kind.
+	editor.applyCaptureMode = function(v: string) applyMode(v, false) end
+
+	-- Auto-fit on selection: when a NEW model is selected in Selected-model mode
+	-- with the dock open (and not playtesting), tween the camera to frame it while
+	-- keeping the current viewpoint. Deduped via state.lastFitTarget so reselecting
+	-- the same instance or unrelated selection churn does not re-tween.
+	Selection.SelectionChanged:Connect(function()
+		if not widget.Enabled then return end
+		if state.captureSource ~= "Selected model" then return end
+		if RunService:IsRunning() then return end
+		local m = getSelectedModel()
+		-- Deliberately do NOT clear lastFitTarget when the selection goes empty:
+		-- capture briefly clears + restores the selection, and clearing here would
+		-- let the restore re-trigger a fit and wipe the user's manual framing.
+		if not m or m == state.lastFitTarget then return end
+		state.lastFitTarget = m
+		frameCameraOnSelection(true)
+	end)
+end
 
 -- Wire the viewport overlay's direct-manipulation grips now that the camera
 -- functions exist. The grips write through state + sliders + applyOrbit, so
@@ -2027,6 +2320,9 @@ end
 
 applyPreset = function(p)
 	local v = p.values
+	-- Model presets are a Selected-model recipe; switch the capture mode back so
+	-- the framing controls reappear and capture uses the selected model.
+	if editor.applyCaptureMode then editor.applyCaptureMode("Selected model") end
 	-- 1. State (raw values first so any downstream code reads consistent data).
 	state.iconWidth = v.iconWidth
 	state.iconHeight = v.iconHeight
@@ -2112,6 +2408,257 @@ rebuildPresetsList()
 end -- presets-UI subsystem (see the `do` above)
 
 -- =====================================================================
+-- Whole-view (scene) presets: a SEPARATE list + settings key from model
+-- presets, so the two never mix. Each stores the absolute Studio camera
+-- placement (position) + size + Adjust grade. Applying one switches to Whole
+-- view and tweens the camera to the saved shot. Wrapped in its own `do ... end`
+-- to keep its locals off the main chunk's register budget.
+-- =====================================================================
+
+do
+local SETTING_SCENE = "scenePresets"
+local scenePresets: { any } = {}
+do
+	local ok, raw = pcall(function() return plugin:GetSetting(SETTING_PREFIX .. SETTING_SCENE) end)
+	if ok and type(raw) == "table" then
+		for _, p in raw do
+			local clean = Presets.sanitizeScene(p)
+			if clean then table.insert(scenePresets, clean) end
+		end
+	end
+end
+local function saveScenePresets()
+	pcall(function() plugin:SetSetting(SETTING_PREFIX .. SETTING_SCENE, scenePresets) end)
+end
+
+local sceneSection = makeSection("Whole view presets", tabPresets, 2)
+
+local sceneList = Instance.new("Frame")
+sceneList.BackgroundTransparency = 1
+sceneList.AutomaticSize = Enum.AutomaticSize.Y
+sceneList.Size = UDim2.new(1, 0, 0, 0)
+sceneList.LayoutOrder = 1
+sceneList.Parent = sceneSection
+local sceneListLayout = Instance.new("UIListLayout")
+sceneListLayout.Padding = UDim.new(0, 4)
+sceneListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+sceneListLayout.Parent = sceneList
+
+local sceneEmpty = Instance.new("TextLabel")
+sceneEmpty.BackgroundTransparency = 1
+sceneEmpty.TextColor3 = Color3.fromRGB(120, 122, 135)
+sceneEmpty.Font = Enum.Font.Gotham
+sceneEmpty.TextSize = 12
+sceneEmpty.TextXAlignment = Enum.TextXAlignment.Left
+sceneEmpty.TextWrapped = true
+sceneEmpty.Text = "(no whole-view presets yet — aim the camera, then save below)"
+sceneEmpty.Size = UDim2.new(1, 0, 0, 18)
+sceneEmpty.LayoutOrder = 2
+sceneEmpty.Parent = sceneSection
+
+local sceneSaveRow = Instance.new("Frame")
+sceneSaveRow.BackgroundTransparency = 1
+sceneSaveRow.Size = UDim2.new(1, 0, 0, 28)
+sceneSaveRow.LayoutOrder = 3
+sceneSaveRow.Parent = sceneSection
+
+local sceneNameBox = Instance.new("TextBox")
+sceneNameBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+sceneNameBox.BorderSizePixel = 0
+sceneNameBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+sceneNameBox.PlaceholderText = "View name"
+sceneNameBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
+sceneNameBox.Font = Enum.Font.Gotham
+sceneNameBox.TextSize = 13
+sceneNameBox.Text = ""
+sceneNameBox.ClearTextOnFocus = false
+sceneNameBox.TextXAlignment = Enum.TextXAlignment.Left
+sceneNameBox.Size = UDim2.new(1, -110, 0, 26)
+sceneNameBox.Position = UDim2.new(0, 0, 0, 1)
+local sceneNamePad = Instance.new("UIPadding")
+sceneNamePad.PaddingLeft = UDim.new(0, 8)
+sceneNamePad.PaddingRight = UDim.new(0, 8)
+sceneNamePad.Parent = sceneNameBox
+corner(sceneNameBox, 4)
+sceneNameBox.Parent = sceneSaveRow
+
+local sceneSaveBtn = makeButton("Save view", sceneSaveRow)
+sceneSaveBtn.Size = UDim2.new(0, 104, 0, 26)
+sceneSaveBtn.Position = UDim2.new(1, -104, 0, 1)
+sceneSaveBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
+sceneSaveBtn.TextSize = 13
+
+local sceneHint = makeLabel("Saves the current camera position, size and Adjust as a whole-view shot. Switch to Whole view to use these.", sceneSection)
+sceneHint.TextColor3 = Color3.fromRGB(120, 122, 135)
+sceneHint.TextSize = 11
+sceneHint.TextWrapped = true
+sceneHint.Size = UDim2.new(1, 0, 0, 34)
+sceneHint.LayoutOrder = 4
+
+local applyScene: (any) -> ()
+local rebuildSceneList: () -> ()
+
+rebuildSceneList = function()
+	for _, c in sceneList:GetChildren() do
+		if c:IsA("Frame") then c:Destroy() end
+	end
+	sceneEmpty.Visible = (#scenePresets == 0)
+
+	for i, p in scenePresets do
+		local row = Instance.new("Frame")
+		row.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+		row.BorderSizePixel = 0
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.LayoutOrder = i
+		corner(row, 4)
+		row.Parent = sceneList
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.TextColor3 = Color3.fromRGB(230, 230, 240)
+		nameLbl.Font = Enum.Font.Gotham
+		nameLbl.TextSize = 13
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLbl.Text = p.name
+		nameLbl.Size = UDim2.new(1, -146, 1, 0)
+		nameLbl.Position = UDim2.new(0, 10, 0, 0)
+		nameLbl.Parent = row
+
+		local applyBtn = Instance.new("TextButton")
+		applyBtn.AutoButtonColor = true
+		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
+		applyBtn.BorderSizePixel = 0
+		applyBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		applyBtn.Font = Enum.Font.GothamMedium
+		applyBtn.TextSize = 12
+		applyBtn.Text = "Apply"
+		applyBtn.Size = UDim2.new(0, 44, 0, 22)
+		applyBtn.Position = UDim2.new(1, -138, 0, 3)
+		corner(applyBtn, 4)
+		applyBtn.Parent = row
+		applyBtn.MouseButton1Click:Connect(function() applyScene(p) end)
+
+		-- Update: overwrite this view with the current camera + size + Adjust.
+		local updateBtn = Instance.new("TextButton")
+		updateBtn.AutoButtonColor = true
+		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
+		updateBtn.BorderSizePixel = 0
+		updateBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		updateBtn.Font = Enum.Font.GothamMedium
+		updateBtn.TextSize = 12
+		updateBtn.Text = "Update"
+		updateBtn.Size = UDim2.new(0, 56, 0, 22)
+		updateBtn.Position = UDim2.new(1, -90, 0, 3)
+		corner(updateBtn, 4)
+		updateBtn.Parent = row
+		updateBtn.MouseButton1Click:Connect(function()
+			local cam = Workspace.CurrentCamera
+			if not cam then setStatus("No camera to save.", true); return end
+			scenePresets[i] = Presets.sceneFromState(p.name, state, cam.CFrame, cam.FieldOfView)
+			saveScenePresets()
+			rebuildSceneList()
+			setStatus("Updated view: " .. p.name)
+		end)
+
+		local delBtn = Instance.new("TextButton")
+		delBtn.AutoButtonColor = true
+		delBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 60)
+		delBtn.BorderSizePixel = 0
+		delBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 14
+		delBtn.Text = "×"
+		delBtn.Size = UDim2.new(0, 24, 0, 22)
+		delBtn.Position = UDim2.new(1, -30, 0, 3)
+		corner(delBtn, 4)
+		delBtn.Parent = row
+		delBtn.MouseButton1Click:Connect(function()
+			table.remove(scenePresets, i)
+			saveScenePresets()
+			rebuildSceneList()
+			setStatus("Deleted view: " .. p.name)
+		end)
+	end
+end
+
+applyScene = function(p)
+	local v = p.values
+	-- Switch to Whole view so the framing controls hide and capture uses the
+	-- screen (not a model).
+	if editor.applyCaptureMode then editor.applyCaptureMode("Whole view") end
+
+	state.iconWidth = v.iconWidth
+	state.iconHeight = v.iconHeight
+	state.aspectRatio = v.aspectRatio
+	state.fov = v.fov
+	state.hueShift = v.hueShift
+	state.saturation = v.saturation
+	state.brightness = v.brightness
+	state.contrast = v.contrast
+	state.outlineThickness = v.outlineThickness
+	state.outlineColor = Presets.color3FromRGB(v.outlineColor)
+	state.outlineOpacity = v.outlineOpacity
+
+	widthBox.Text = tostring(state.iconWidth)
+	heightBox.Text = tostring(state.iconHeight)
+	aspectCycle.setValue(state.aspectRatio, false)
+	fovSlider.setValue(state.fov, false)
+	editor.hueSlider.setValue(state.hueShift, false)
+	editor.satSlider.setValue(state.saturation, false)
+	editor.brSlider.setValue(state.brightness, false)
+	editor.ctSlider.setValue(state.contrast, false)
+	editor.outlineWidthSlider.setValue(state.outlineThickness, false)
+	editor.outlineOpSlider.setValue(state.outlineOpacity, false)
+	editor.setOutlineColor(state.outlineColor, true)
+	if state.originalBuffer then
+		editor.requestEditRender()
+	end
+	overlay.refresh()
+
+	-- Tween the Studio camera to the saved placement.
+	local cam = Workspace.CurrentCamera
+	if cam then
+		local target = Presets.cframeFromComponents(v.cam)
+		cam.CameraType = Enum.CameraType.Scriptable
+		local tweenInfo = TweenInfo.new(CENTER_TWEEN_TIME, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+		local tween = TweenService:Create(cam, tweenInfo, { FieldOfView = v.fov, CFrame = target })
+		activeCameraTween = tween
+		tween.Completed:Connect(function()
+			if activeCameraTween == tween then activeCameraTween = nil end
+		end)
+		tween:Play()
+	end
+	setStatus("Applied view: " .. p.name)
+end
+
+sceneSaveBtn.MouseButton1Click:Connect(function()
+	local cam = Workspace.CurrentCamera
+	if not cam then setStatus("No camera to save.", true); return end
+	local name = (sceneNameBox.Text:gsub("^%s+", ""):gsub("%s+$", ""))
+	if name == "" then
+		name = string.format("View %d", #scenePresets + 1)
+	end
+	table.insert(scenePresets, Presets.sceneFromState(name, state, cam.CFrame, cam.FieldOfView))
+	saveScenePresets()
+	sceneNameBox.Text = ""
+	rebuildSceneList()
+	setStatus("Saved view: " .. name)
+end)
+
+rebuildSceneList()
+
+-- Show only the presets list matching the current capture mode (model presets in
+-- Selected-model mode, whole-view presets in Whole view). applyMode calls this on
+-- every mode change; we set the initial state here now that both sections exist.
+editor.refreshPresetVisibility = function(mode: string)
+	presetsSection.Visible = (mode == "Selected model")
+	sceneSection.Visible = (mode == "Whole view")
+end
+editor.refreshPresetVisibility(state.captureSource)
+end -- scene-presets subsystem
+
+-- =====================================================================
 -- Capture pipeline (lives in src/Capture.luau)
 --
 -- All the lighting/geometry-hiding/backdrop-spawning/two-pass chroma math
@@ -2135,6 +2682,11 @@ local captureCtl = CaptureModule.create({
 	readKeyA = readKeyA,
 	readKeyB = readKeyB,
 	readSolid = readSolid,
+	-- Capture calls this when the user tries to capture during a playtest, which
+	-- Roblox does not allow; we explain the editor-only workflow instead.
+	onPlaytestBlocked = function()
+		Dialogs.showPlaytestCapture(plugin, UI)
+	end,
 })
 
 -- =====================================================================
@@ -2149,8 +2701,10 @@ do
 		"Open PixelForge - Batch Export",
 		"rbxassetid://135005198461733"
 	)
+	-- Left-docked by default, same as the main dock. The boot reset below plus
+	-- OverrideEnabledRestore keep the first open reliable.
 	local batchInfo = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
+		Enum.InitialDockState.Left,
 		false,
 		true,
 		480,
@@ -2163,11 +2717,32 @@ do
 	batchWidget.Name = "PixelForgeBatchExport"
 
 	local batchHandle: any = nil
+	-- Same "click 2-3 times" fix as the main dock: veto Studio's async restore
+	-- re-enabling this widget until the user's first real toolbar click.
+	local batchUserReady = false
+	-- True during the launch-time pane prime; both Enabled handlers ignore it.
+	local batchPriming = true
 
 	batchButton.Click:Connect(function()
+		batchUserReady = true
+		-- Batch capture is editor-only too; keep this dock shut during a playtest.
+		if RunService:IsRunning() then
+			return
+		end
 		batchWidget.Enabled = not batchWidget.Enabled
 	end)
+	-- Catch Studio restoring the dock on play-entry (mirrors the main dock guard).
+	RunService.Heartbeat:Connect(function()
+		if RunService:IsRunning() and batchWidget.Enabled then
+			batchWidget.Enabled = false
+		end
+	end)
 	batchWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if batchPriming then return end
+		if not batchUserReady and batchWidget.Enabled then
+			batchWidget.Enabled = false
+			return
+		end
 		batchButton:SetActive(batchWidget.Enabled)
 		if not batchWidget.Enabled and batchHandle and batchHandle.onClose then
 			pcall(batchHandle.onClose)
@@ -2181,14 +2756,18 @@ do
 		end
 	end
 	batchWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if batchPriming then return end
 		if batchWidget.Enabled and widget.Enabled then
 			widget.Enabled = false
 		end
 	end)
+	-- Prime the left-docked pane at launch (same workaround as the main dock):
+	-- briefly enable so Studio builds the pane, then disable before the first
+	-- frame renders. batchPriming keeps both handlers from reacting to the cycle.
+	batchWidget.Enabled = true
 	task.defer(function()
-		if batchWidget.Enabled then
-			batchWidget.Enabled = false
-		end
+		batchWidget.Enabled = false
+		batchPriming = false
 	end)
 
 	local function frameTarget(model, v)
@@ -3131,7 +3710,7 @@ uploadButton.MouseButton1Click:Connect(function()
 		-- Library entries that stored a separate Decal id still round-trip.
 		local function onSuccess(assetId: string, viaLabel: string, decalId: string?)
 			finishUI()
-			setResult(assetId)
+			setResult(assetId, assetName)
 			setStatus(("Uploaded via %s (moderation may take a few minutes)."):format(viaLabel))
 			tryClipboard(assetId) -- best-effort; fallback is the Select buttons
 			-- Record the upload in the Library so the user can browse / rename
@@ -3322,9 +3901,7 @@ editor.resetSession = function()
 	previewImage.ImageContent = Content.none
 	uploadButton.AutoButtonColor = false
 	uploadButton.TextTransparency = 0.5
-	currentAssetId = ""
-	idBox.Text = ""
-	resultSection.Visible = false
+	setResult(nil) -- hides the result card + clears the id box
 
 	-- 5. Wipe persisted plugin settings (presets and onboarding flags survive).
 	for _, k in RESET_SETTING_KEYS do
