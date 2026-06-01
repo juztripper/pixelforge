@@ -155,12 +155,12 @@ function CaptureMath.extractAlpha(
 		oneMinusA = math.clamp(oneMinusA, 0, 1)
 		local alpha = 1 - oneMinusA
 
-		-- Matte tightening: in practice, opaque pixels come out at ~0.85–0.95
-		-- because the Neon backdrop emits light onto the model differently
-		-- between the two captures, and the math interprets that diff as
-		-- partial transparency. Snap near-opaque to fully opaque and
-		-- near-transparent to fully transparent; stretch the middle to
-		-- preserve genuine anti-aliased edges.
+		-- Matte tightening: in practice, opaque pixels come out at ~0.85-0.95
+		-- because lighting hits the model slightly differently against the two
+		-- backdrop colors, and the math reads that small diff as partial
+		-- transparency. Snap near-opaque to fully opaque and near-transparent to
+		-- fully transparent; stretch the middle to preserve genuine anti-aliased
+		-- edges.
 		local LO, HI = 0.05, 0.85
 		if alpha < LO then
 			alpha = 0
@@ -190,78 +190,117 @@ function CaptureMath.extractAlpha(
 	return out
 end
 
--- Alpha bleed: flood the color of opaque pixels outward into transparent ones,
--- leaving the alpha channel untouched. extractAlpha zeroes transparent pixels
--- to black; when Roblox later downscales the uploaded icon to render it in a
--- grid or button, that black bleeds into the edges and rings the silhouette
--- with a dark halo. By filling the transparent border with the nearest visible
--- color first, the engine's own bilinear shrink only ever blends real edge
--- colors, so the halo disappears. (Our own resize is already alpha-weighted,
--- but we cannot control the engine's render-time resize, hence this pass.)
+-- Alpha bleed (a.k.a. edge padding / dilation): fill the RGB of EVERY
+-- transparent pixel with the color of the nearest opaque pixel, leaving the
+-- alpha channel untouched. extractAlpha zeroes transparent pixels to black;
+-- when Roblox renders the uploaded icon at any smaller size it builds mipmaps
+-- by averaging neighboring texels WITHOUT weighting by alpha, so that black
+-- bleeds into the silhouette and rings it with a grey/black halo. Flooding the
+-- transparent region with real edge colors first means every average the engine
+-- takes (at any mip level / downscale) only ever blends plausible colors, so the
+-- halo never appears. (Our own resize is alpha-weighted, but we cannot control
+-- the engine's render-time downscale, hence this pass.)
 --
--- Each iteration grows the filled region by one pixel ring: a still-empty pixel
--- adopts the average color of its already-valid 8-neighbors. `iterations`
--- therefore bounds how far color travels (default ~8px). Mutates `buf` in place
--- and returns it. Cost is O(iterations × width × height); buf is at most the
--- icon size (≤1024²) so this runs once per capture well within budget.
-function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number, iterations: number?): buffer
+-- We must fill the WHOLE transparent area, not just a thin border: a 1024px icon
+-- shown as a tiny thumbnail samples a deep mip whose footprint reaches far past
+-- any fixed-width edge, so a shallow bleed leaves the halo intact.
+--
+-- Implementation: a two-sweep approximate-Euclidean flood (dead reckoning).
+-- Every pixel tracks the coordinate of the nearest opaque "seed" found so far.
+-- A forward raster sweep propagates seeds from already-visited neighbors
+-- (W, NW, N, NE); a backward sweep propagates from the other four (E, SE, S, SW).
+-- After both sweeps each transparent pixel knows a near-nearest opaque pixel and
+-- copies its RGB. O(width*height) total, so it stays cheap even at 1024². Mutates
+-- `buf` in place and returns it. Fully opaque buffers (Solid / scene mode) have
+-- every pixel as a seed, so nothing is filled and the output equals the input.
+function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number): buffer
 	local n = width * height
 	if n == 0 then return buf end
-	local passes = iterations or 8
 
-	-- `valid` marks pixels whose color is usable as a bleed source. Seeded from
-	-- any pixel with non-zero alpha; grown each pass as we fill neighbors.
-	local valid = buffer.create(n)
-	for i = 0, n - 1 do
-		buffer.writeu8(valid, i, if buffer.readu8(buf, i * 4 + 3) > 0 then 1 else 0)
+	local INF = 1e30
+	local sx = buffer.create(n * 4) -- nearest seed x (f32, holds exact integers)
+	local sy = buffer.create(n * 4) -- nearest seed y
+	local dist = buffer.create(n * 4) -- squared distance to that seed
+
+	local anySeed = false
+	for y = 0, height - 1 do
+		local row = y * width
+		for x = 0, width - 1 do
+			local i = row + x
+			if buffer.readu8(buf, i * 4 + 3) > 0 then
+				buffer.writef32(sx, i * 4, x)
+				buffer.writef32(sy, i * 4, y)
+				buffer.writef32(dist, i * 4, 0)
+				anySeed = true
+			else
+				buffer.writef32(dist, i * 4, INF)
+			end
+		end
+	end
+	if not anySeed then return buf end -- nothing opaque to bleed from
+
+	-- Adopt neighbor `ni`'s seed for pixel `i` if it is nearer than i's current.
+	local function relax(i: number, x: number, y: number, ni: number)
+		if buffer.readf32(dist, ni * 4) >= INF then return end
+		local nsx = buffer.readf32(sx, ni * 4)
+		local nsy = buffer.readf32(sy, ni * 4)
+		local ddx = x - nsx
+		local ddy = y - nsy
+		local cand = ddx * ddx + ddy * ddy
+		if cand < buffer.readf32(dist, i * 4) then
+			buffer.writef32(dist, i * 4, cand)
+			buffer.writef32(sx, i * 4, nsx)
+			buffer.writef32(sy, i * 4, nsy)
+		end
 	end
 
-	for _ = 1, passes do
-		-- Snapshot so the whole pass reads a stable previous state (no pixel
-		-- filled this pass feeds another fill until the next pass).
-		local prevValid = buffer.create(n)
-		buffer.copy(prevValid, 0, valid, 0, n)
-		local prevRGB = buffer.create(n * 4)
-		buffer.copy(prevRGB, 0, buf, 0, n * 4)
-
-		local changed = false
-		for y = 0, height - 1 do
-			for x = 0, width - 1 do
-				local i = y * width + x
-				if buffer.readu8(prevValid, i) == 0 then
-					local sr, sg, sb, cnt = 0, 0, 0, 0
-					for dy = -1, 1 do
-						local ny = y + dy
-						if ny >= 0 and ny < height then
-							for dx = -1, 1 do
-								if not (dx == 0 and dy == 0) then
-									local nx = x + dx
-									if nx >= 0 and nx < width then
-										local ni = ny * width + nx
-										if buffer.readu8(prevValid, ni) == 1 then
-											local noff = ni * 4
-											sr += buffer.readu8(prevRGB, noff + 0)
-											sg += buffer.readu8(prevRGB, noff + 1)
-											sb += buffer.readu8(prevRGB, noff + 2)
-											cnt += 1
-										end
-									end
-								end
-							end
-						end
-					end
-					if cnt > 0 then
-						local off = i * 4
-						buffer.writeu8(buf, off + 0, math.floor(sr / cnt + 0.5))
-						buffer.writeu8(buf, off + 1, math.floor(sg / cnt + 0.5))
-						buffer.writeu8(buf, off + 2, math.floor(sb / cnt + 0.5))
-						buffer.writeu8(valid, i, 1)
-						changed = true
-					end
+	-- Forward sweep: pull from W, NW, N, NE (all already visited this raster).
+	for y = 0, height - 1 do
+		local row = y * width
+		for x = 0, width - 1 do
+			local i = row + x
+			if buffer.readf32(dist, i * 4) > 0 then
+				if x > 0 then relax(i, x, y, i - 1) end
+				if y > 0 then
+					local up = i - width
+					relax(i, x, y, up)
+					if x > 0 then relax(i, x, y, up - 1) end
+					if x < width - 1 then relax(i, x, y, up + 1) end
 				end
 			end
 		end
-		if not changed then break end
+	end
+
+	-- Backward sweep: pull from E, SE, S, SW.
+	for y = height - 1, 0, -1 do
+		local row = y * width
+		for x = width - 1, 0, -1 do
+			local i = row + x
+			if buffer.readf32(dist, i * 4) > 0 then
+				if x < width - 1 then relax(i, x, y, i + 1) end
+				if y < height - 1 then
+					local dn = i + width
+					relax(i, x, y, dn)
+					if x < width - 1 then relax(i, x, y, dn + 1) end
+					if x > 0 then relax(i, x, y, dn - 1) end
+				end
+			end
+		end
+	end
+
+	-- Copy each transparent pixel's nearest-seed RGB. We only ever write RGB of
+	-- transparent pixels and only ever read RGB from seeds (alpha > 0), so there
+	-- is no read-after-write hazard.
+	for i = 0, n - 1 do
+		local off = i * 4
+		if buffer.readu8(buf, off + 3) == 0 and buffer.readf32(dist, off) < INF then
+			local seedX = math.floor(buffer.readf32(sx, off))
+			local seedY = math.floor(buffer.readf32(sy, off))
+			local soff = (seedY * width + seedX) * 4
+			buffer.writeu8(buf, off + 0, buffer.readu8(buf, soff + 0))
+			buffer.writeu8(buf, off + 1, buffer.readu8(buf, soff + 1))
+			buffer.writeu8(buf, off + 2, buffer.readu8(buf, soff + 2))
+		end
 	end
 	return buf
 end

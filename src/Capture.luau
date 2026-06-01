@@ -142,14 +142,33 @@ local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphe
 		end
 	end
 
-	-- SurfaceGuis / BillboardGuis render independently of part Transparency and
-	-- may be parented anywhere via Adornee, so walk the whole Workspace tree
-	-- once skipping descendants of the captured model.
+	-- One walk over the whole Workspace tree for things the part-radius query
+	-- above does not catch (GUIs adorned anywhere, and editor adornments that are
+	-- not parts at all):
+	--   * SurfaceGui/BillboardGui render independently of part Transparency and
+	--     may be parented anywhere via Adornee. Hide those NOT part of the
+	--     captured model (a label that belongs to the model itself stays).
+	--   * Attachments/Bones with Visible=true draw an RGB axis gizmo that the
+	--     editor screenshot picks up (the same way Selection does, which is why we
+	--     clear it). Hide the gizmo -- Visible is only the editor handle, so this
+	--     does not affect VFX, constraints, or skinning.
+	-- We deliberately do NOT disable Light instances here: per the lighting
+	-- policy we touch the user's lighting as little as possible, and a point/spot
+	-- light only corrupts the two-pass matte via Atmosphere scattering (an edge
+	-- case), so killing all lights would flatten more icons than it would fix.
+	-- (The Studio View Selector gizmo, the round widget in the viewport's top
+	-- corner, can also land in the shot but has no scriptable toggle: the user
+	-- turns it off via View > View Selector. Noted in CLAUDE.md known issues.)
 	for _, descendant in Workspace:GetDescendants() do
-		if (descendant:IsA("SurfaceGui") or descendant:IsA("BillboardGui")) and (descendant :: any).Enabled then
-			if not descendant:IsDescendantOf(model) then
+		if descendant:IsA("SurfaceGui") or descendant:IsA("BillboardGui") then
+			if (descendant :: any).Enabled and not descendant:IsDescendantOf(model) then
 				record(descendant, "Enabled")
 				;(descendant :: any).Enabled = false
+			end
+		elseif descendant:IsA("Attachment") then
+			if (descendant :: any).Visible then
+				record(descendant, "Visible")
+				;(descendant :: any).Visible = false
 			end
 		end
 	end

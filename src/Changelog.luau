@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.6.0"
+Changelog.VERSION = "1.6.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,15 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.6.1",
+		date = "2026-06-01",
+		changes = {
+			"Cleaner icon edges: uploaded icons no longer get a faint grey or black outline when Roblox shrinks them down for thumbnails and buttons. The fix now covers the whole edge, and also holds when you add a colored outline.",
+			"Cleaner captures: the little colored axis markers some models show on their attachments no longer leak into the icon.",
+			"Fixed: the info panel and the Upload settings window now open every time you click, not just the first time.",
+		},
+	},
 	{
 		version = "1.6.0",
 		date = "2026-05-28",

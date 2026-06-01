@@ -8,15 +8,25 @@
 
 local Dialogs = {}
 
--- DockWidgetPluginGui ids are reused: CreateDockWidgetPluginGui returns the
--- SAME widget for a given id within a session. If the user closed a dialog with
--- the window's X (which only sets Enabled = false, it does not destroy), the
--- next open returns that disabled widget still holding its old content, and
--- nothing appears. So always clear stale content and force the widget visible.
--- Every dialog routes its creation through here so opening one repeatedly, or
--- spamming the button that opens it, is reliable.
+-- A DockWidgetPluginGui id must be created ONCE per session. Calling
+-- CreateDockWidgetPluginGui again for the same id is unreliable across Studio
+-- versions (it can warn, or hand back a widget that refuses to re-show), which
+-- made every dialog open only the FIRST time. So we create each id once, cache
+-- it, and on every later open just reuse the cached widget. This mirrors how the
+-- main / Library / Batch Export docks work (created once, reopened by toggling
+-- Enabled), which open reliably every time.
+--
+-- On each open we also clear stale content and force Enabled = true: the user
+-- may have closed the window with its X (which only sets Enabled = false and
+-- leaves the previous content parented), so without this the reopened widget
+-- would show nothing.
+local guiCache: { [string]: DockWidgetPluginGui } = {}
 local function openDialogGui(plugin, id: string, info): DockWidgetPluginGui
-	local w = plugin:CreateDockWidgetPluginGui(id, info)
+	local w = guiCache[id]
+	if not w then
+		w = plugin:CreateDockWidgetPluginGui(id, info)
+		guiCache[id] = w
+	end
 	w:ClearAllChildren()
 	w.Enabled = true
 	return w
