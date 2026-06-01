@@ -22,6 +22,15 @@ The build **ships `src/` directly, human-readable and fully commented** (see Cri
 
 If you previously installed `IconForge.rbxmx` (the old name), delete it first or two plugins load.
 
+## Release & distribution
+
+To cut a release: bump `Changelog.VERSION` and add a matching top `ENTRIES` item (see `Changelog.luau`), then `./build.sh` to regenerate `PixelForge.rbxmx`. Assemble the buyer artifact under `dist/releases/PixelForge-vX.Y.Z/` (= `PixelForge.rbxmx` + `INSTALL.txt`) and zip it to `dist/releases/PixelForge-vX.Y.Z.zip`. **`dist/` and `*.rbxmx` are gitignored**: release artifacts are local only, never committed. Keep `INSTALL.txt`'s feature names current (it says "Batch Export", not the old "Mass Export").
+
+- **Git:** commit `src/` + `CLAUDE.md` on a feature branch, open a PR, merge to `main`. The repo does NOT use git tags or GitHub Releases.
+- **itch.io (off-store sales):** the plugin is also sold at `juztripper.itch.io/pixelforge` for buyers who can't transact on the Creator Store. Publish a build with butler to the **`plugin`** channel: `butler push dist/releases/PixelForge-vX.Y.Z/ juztripper/pixelforge:plugin --userversion X.Y.Z` (auth via `BUTLER_API_KEY`, or `butler login`).
+- **Creator Store:** a separate manual step (re-import `PixelForge.rbxmx` in Studio and re-publish the asset); not scriptable. Shipping a build that trips the scanner disables distribution (see Critical constraint).
+- **Uploader (npm):** an independent release, only when `helper/` changes (`cd helper`, bump `package.json`, `npm publish`).
+
 ## Architecture
 
 Runs in Studio edit mode. Capture/edit are Studio-only; **upload goes through a small local server the user runs** (`helper/`, the "PixelForge Uploader"). A store plugin can talk to `localhost` but not to `apis.roblox.com` (see Critical constraint), so it POSTs captured pixels to the local server, which encodes the PNG and performs the Open Cloud upload from the user's own machine.
