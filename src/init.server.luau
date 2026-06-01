@@ -1050,7 +1050,11 @@ do
 		local scaledRadius = math.floor(state.outlineThickness * outlineScale + 0.5)
 		if state.outlineThickness > 0 and scaledRadius < 1 then scaledRadius = 1 end
 		if scaledRadius > 0 and state.outlineOpacity > 0 then
-			return CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
+			-- applyOutline re-zeroes transparent pixels to black, undoing the
+			-- capture-time alpha bleed; re-flood so the exported icon keeps clean
+			-- edges. Cheap at preview res (≤128²); a one-shot at full res.
+			local outlined = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
+			return CaptureMath.bleedAlpha(outlined, w, h)
 		end
 		return working
 	end
@@ -1326,9 +1330,11 @@ uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
--- Small icon-only "Save PNG" button beside Upload. If the Uploader is running it
--- saves a PNG via the server; if not, it auto-falls back to the in-Studio export
--- (no separate button -- the fallback is chosen by whether the server answers).
+-- Small icon-only "Save PNG" button beside Upload. Saves a clean PNG via the
+-- Uploader server (/save). There is no in-Studio fallback (a plugin cannot write
+-- files; the old fallback's runtime mesh builders tripped the store scanner,
+-- removed in 1.4.3) -- when the server is down it points the user at Upload
+-- settings, same as Upload.
 local savePngButton = makeButton("", actionsRow)
 savePngButton.Size = UDim2.new(0, 36, 0, 32)
 savePngButton.Position = UDim2.new(1, -36, 0, 0)
@@ -2928,7 +2934,10 @@ do
 			local r = math.floor((v.outlineThickness or 0) + 0.5)
 			if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
 			if r > 0 and (v.outlineOpacity or 0) > 0 then
-				return CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
+				-- applyOutline re-zeroes transparent pixels to black; re-flood so
+				-- the exported icon keeps clean edges (see renderEdits).
+				local outlined = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
+				return CaptureMath.bleedAlpha(outlined, w, h)
 			end
 			return wrk
 		end
