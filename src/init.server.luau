@@ -2147,6 +2147,16 @@ overlay.bindFraming({
 		distanceSlider.setValue(state.orbitDistance, false)
 		applyOrbit()
 	end,
+	-- Drag-to-orbit from the viewport edge grips: spin the camera around the
+	-- selected model by setting yaw/pitch (clamped to the slider range), then
+	-- re-frame via the same applyOrbit the sliders use.
+	setOrbit = function(yaw, pitch)
+		state.orbitYaw = math.clamp(yaw, ORBIT_YAW_MIN, ORBIT_YAW_MAX)
+		state.orbitPitch = math.clamp(pitch, ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
+		yawSlider.setValue(state.orbitYaw, false)
+		pitchSlider.setValue(state.orbitPitch, false)
+		applyOrbit()
+	end,
 })
 
 -- =====================================================================

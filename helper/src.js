@@ -735,6 +735,18 @@ function revealFile(filePath) {
 	} catch (_) {}
 }
 
+// Reveal a folder at most once per session: saving many icons to the same
+// folder used to pop a new Explorer/Finder window on every Save, even when it
+// was already open. We only pop it the first time a given directory is written
+// to this session; after that the user already has it open.
+const revealedDirs = new Set();
+function revealFileOnce(filePath) {
+	const dir = path.dirname(filePath);
+	if (revealedDirs.has(dir)) return;
+	revealedDirs.add(dir);
+	revealFile(filePath);
+}
+
 function startServer() {
 	server = http.createServer(async (req, res) => {
 		if (req.method === "GET" && req.url === "/ping") {
@@ -834,7 +846,7 @@ function startServer() {
 				fs.writeFileSync(outPath, png);
 				saveCount++;
 				batchTick("save");
-				if (!sub) revealFile(outPath);
+				if (!sub) revealFileOnce(outPath);
 				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
 				return json(res, 200, { path: outPath });
 			} catch (err) {

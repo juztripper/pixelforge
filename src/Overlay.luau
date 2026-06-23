@@ -33,7 +33,10 @@ local Overlay = {}
 local ZOOM_PIXELS_PER_EFOLD = 300
 -- Per-wheel-tick orbit distance multiplier (closer to 1 = finer zoom).
 local WHEEL_ZOOM_STEP = 0.95
+-- Degrees of yaw/pitch per screen pixel when dragging an orbit (edge) grip.
+local ORBIT_DEG_PER_PIXEL = 0.35
 local GRIP = 14       -- corner grip square size (px)
+local ORBIT_GRIP = 16 -- edge orbit grip diameter (px)
 local MOVE_GRIP = 30  -- centre pan grip diameter (px)
 
 -- deps: state (for iconWidth/iconHeight + live framing values), stroke (UI primitive)
@@ -98,6 +101,8 @@ function Overlay.create(deps)
 			startPanX = state.panX,
 			startPanY = state.panY,
 			startOrbit = state.orbitDistance,
+			startYaw = state.orbitYaw,
+			startPitch = state.orbitPitch,
 			cornerDir = cornerDir,
 		}
 	end
@@ -129,6 +134,38 @@ function Overlay.create(deps)
 	local gripTR = makeCornerGrip(Vector2.new(r2, -r2))
 	local gripBL = makeCornerGrip(Vector2.new(-r2, r2))
 	local gripBR = makeCornerGrip(Vector2.new(r2, r2))
+
+	-- Edge-midpoint grips that ORBIT the camera around the model: drag left/right
+	-- to turn (yaw), up/down to tilt (pitch). Round and tinted so they read as
+	-- distinct from the square corner zoom grips. All four behave the same (dx →
+	-- yaw, dy → pitch); four of them just makes the gesture reachable from any
+	-- edge. Selection still works because they are small, like the other grips.
+	local function makeOrbitGrip()
+		local g = Instance.new("Frame")
+		g.Size = UDim2.fromOffset(ORBIT_GRIP, ORBIT_GRIP)
+		g.AnchorPoint = Vector2.new(0.5, 0.5)
+		g.BackgroundColor3 = Color3.fromRGB(150, 200, 255)
+		g.BackgroundTransparency = 0.1
+		g.BorderSizePixel = 0
+		g.Active = true
+		g.Visible = false
+		g.ZIndex = 10
+		g.Parent = overlayFrame
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(1, 0)
+		c.Parent = g
+		stroke(g, Color3.fromRGB(40, 40, 40), 1)
+		g.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				beginDrag("orbit", nil)
+			end
+		end)
+		return g
+	end
+	local gripT = makeOrbitGrip()
+	local gripB = makeOrbitGrip()
+	local gripL = makeOrbitGrip()
+	local gripR = makeOrbitGrip()
 
 	local moveGrip = Instance.new("Frame")
 	moveGrip.Size = UDim2.fromOffset(MOVE_GRIP, MOVE_GRIP)
@@ -187,6 +224,13 @@ function Overlay.create(deps)
 			-- smaller orbit distance), like dragging a selection box larger.
 			local outward = dx * drag.cornerDir.X + dy * drag.cornerDir.Y
 			hooks.setDistance(drag.startOrbit * math.exp(-outward / ZOOM_PIXELS_PER_EFOLD))
+		elseif drag.kind == "orbit" and hooks.setOrbit then
+			-- Drag right = turn the camera clockwise around the model (yaw); drag
+			-- up = lift the camera (pitch). Orbit stays centred on the model
+			-- because the camera position is derived from yaw/pitch around it.
+			local yaw = drag.startYaw + dx * ORBIT_DEG_PER_PIXEL
+			local pitch = drag.startPitch - dy * ORBIT_DEG_PER_PIXEL
+			hooks.setOrbit(yaw, pitch)
 		end
 	end
 
@@ -228,12 +272,22 @@ function Overlay.create(deps)
 		gripBL.Visible = showGrips
 		gripBR.Visible = showGrips
 		moveGrip.Visible = showGrips
+		-- Orbit grips need the setOrbit hook (older bindings may not provide it).
+		local showOrbit = showGrips and hooks.setOrbit ~= nil
+		gripT.Visible = showOrbit
+		gripB.Visible = showOrbit
+		gripL.Visible = showOrbit
+		gripR.Visible = showOrbit
 		if showGrips then
 			gripTL.Position = UDim2.fromOffset(cropX, cropY)
 			gripTR.Position = UDim2.fromOffset(cropX + cropW, cropY)
 			gripBL.Position = UDim2.fromOffset(cropX, cropY + cropH)
 			gripBR.Position = UDim2.fromOffset(cropX + cropW, cropY + cropH)
 			moveGrip.Position = UDim2.fromOffset(cropX + cropW / 2, cropY + cropH / 2)
+			gripT.Position = UDim2.fromOffset(cropX + cropW / 2, cropY)
+			gripB.Position = UDim2.fromOffset(cropX + cropW / 2, cropY + cropH)
+			gripL.Position = UDim2.fromOffset(cropX, cropY + cropH / 2)
+			gripR.Position = UDim2.fromOffset(cropX + cropW, cropY + cropH / 2)
 		end
 	end
 
