@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.6.1"
+Changelog.VERSION = "1.7.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,18 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.7.0",
+		date = "2026-06-23",
+		changes = {
+			"Much cleaner background removal. Transparent captures now use a new matting method that no longer picks up colored tints, fringes, or a washed-out look on plain solid models. Surfaces facing away no longer come out stained, and edges are crisp.",
+			"No more sun/moon glow bleeding into your icons, even in an empty world. The sky (including the sun and moon) is fully removed during a transparent capture, so nothing from the background leaks into the thumbnail. Your model's own lighting and colors are kept.",
+			"Fixed a faint white/grey outline that could form around icons. Edge pixels now resolve to the model's real color instead of being washed toward white, so icons stay clean when Roblox shrinks them for thumbnails.",
+			"Your scene's lighting is now protected during capture. The plugin briefly borrows your Atmosphere and color-correction to take the shot; it now keeps them safe and always puts them back, and repairs them automatically on the next open if Studio ever closes or errors mid-capture.",
+			"Nearby props no longer sneak into a capture. Only the model you selected is shown now — a sign, lollipop, or other object sitting next to it is hidden along with the rest of the scene, instead of sometimes appearing in the icon.",
+			"Spin the camera around your model right in the viewport. Grab one of the round blue handles on the edges of the crop box and drag — left/right turns the model, up/down tilts it — always orbiting around the selected model. The Yaw/Pitch sliders update as you go.",
+		},
+	},
 	{
 		version = "1.6.1",
 		date = "2026-06-01",

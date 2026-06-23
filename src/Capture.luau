@@ -18,12 +18,9 @@ local RunService = game:GetService("RunService")
 
 local Capture = {}
 
--- Surgical: keep Sky (indirect ambient from skybox makes colors vivid), keep
--- Atmosphere (haze is mostly linear and applies equally to both captures),
--- keep ColorCorrection (linear-ish; brightness/contrast/tint are linear,
--- saturation is mildly non-linear but the matte tightening absorbs that
--- error). Disable only effects that break the two-pass math by smearing
--- pixels into their neighbors unevenly between the two captures.
+-- Effects that smear pixels into their neighbours (so the white/black matte
+-- pair no longer differs only by the background) or add their own glow. Disabled
+-- for the duration of every model capture and restored after.
 local DISABLE_EFFECT_CLASSES = {
 	BloomEffect = true,
 	DepthOfFieldEffect = true,
@@ -50,6 +47,123 @@ end
 local function restoreLighting(snap: LightingSnapshot)
 	for _, e in snap.effects do
 		(e.effect :: any).Enabled = e.enabled
+	end
+end
+
+-- Names of the temporary instances we create, so a later session can find and
+-- clean up anything an interrupted capture left behind.
+local RETRO_NAME = "PixelForgeRetroGrading"
+local FOG_NAME = "PixelForgeFogBackground"
+local STASH_NAME = "PixelForgeLightingStash"
+
+-- A hidden holder where we PARK (never orphan) the user's lighting instances
+-- while a matte capture runs. The old code reparented them to `nil` and held
+-- only a Lua reference -- if the capture errored or Studio closed before
+-- restore, that reference was lost and the instance GC'd, so the user's
+-- Atmosphere/ColorCorrection vanished PERMANENTLY. Parking them in a real
+-- container (inert because it is not under Lighting) keeps them alive and
+-- findable, so `recoverStashedLighting` puts them back on the next plugin load
+-- even after a crash. Kept Archivable so a save mid-capture still persists them
+-- (recovery then moves them home); we destroy the empty holder after each run.
+local function getStash(): Instance
+	local ss = game:GetService("ServerStorage")
+	local stash = ss:FindFirstChild(STASH_NAME)
+	if not stash then
+		stash = Instance.new("Folder")
+		stash.Name = STASH_NAME
+		stash.Parent = ss
+	end
+	return stash
+end
+
+-- Run once at plugin load: undo anything a previously interrupted capture left
+-- behind, so a crash/forced-close can never leave the user's scene altered.
+local function recoverStashedLighting()
+	pcall(function()
+		local ss = game:GetService("ServerStorage")
+		local stash = ss:FindFirstChild(STASH_NAME)
+		if stash then
+			for _, inst in stash:GetChildren() do
+				pcall(function() (inst :: any).Parent = Lighting end)
+			end
+			pcall(function() stash:Destroy() end)
+		end
+	end)
+	-- Our own temporary instances (Archivable=false, so normally never saved, but
+	-- a live session that was interrupted can still hold them).
+	for _, c in Lighting:GetChildren() do
+		if c.Name == RETRO_NAME then pcall(function() c:Destroy() end) end
+	end
+	for _, c in Workspace:GetChildren() do
+		if c.Name == FOG_NAME then pcall(function() c:Destroy() end) end
+	end
+end
+
+-- Linearise the scene so the white/black matte math is exact, and remove every
+-- source of colour that does not belong to the subject. The two-background solve
+-- assumes a LINEAR composite (P = a*F + (1-a)*B); the modern filmic tonemapper
+-- bends that curve, so we force the Retro (legacy, linear) tonemapper via a
+-- temporary ColorGradingEffect, zero ExposureCompensation, and PARK any existing
+-- ColorCorrection / ColorGrading / Atmosphere in the stash (each restored
+-- after). Returns a single restore closure. **Used only for the two RETRO matte
+-- passes, which decide ALPHA (coverage) -- the separate "graded" colour pass
+-- runs with the user's real lighting + Atmosphere + their tonemapper untouched,
+-- so the icon's colours match the viewport.** Atmosphere in particular is what
+-- makes many scenes vivid; stripping it from the colour pass desaturated icons,
+-- so it is parked here (matte only) instead. (Clouds are not touched: the close
+-- fog cutoff already paints over them.)
+local function applyRetroLighting(): () -> ()
+	local restorers: { () -> () } = {}
+
+	-- Park colour-affecting effects + Atmosphere (safe: never orphaned).
+	local parked: { Instance } = {}
+	for _, child in Lighting:GetChildren() do
+		if child:IsA("ColorCorrectionEffect") or child:IsA("ColorGradingEffect") or child:IsA("Atmosphere") then
+			parked[#parked + 1] = child
+		end
+	end
+	if #parked > 0 then
+		local stash = getStash()
+		for _, inst in parked do
+			(inst :: any).Parent = stash
+		end
+		table.insert(restorers, function()
+			for _, inst in parked do
+				pcall(function() (inst :: any).Parent = Lighting end)
+			end
+			pcall(function() stash:Destroy() end)
+		end)
+	end
+
+	local prevExposure = Lighting.ExposureCompensation
+	Lighting.ExposureCompensation = 0
+	table.insert(restorers, function()
+		pcall(function() Lighting.ExposureCompensation = prevExposure end)
+	end)
+
+	-- Force the legacy linear tonemapper. Guarded: on the rare client where
+	-- ColorGradingEffect or the Retro preset is unavailable we just skip it
+	-- (matte is slightly less exact, but capture still works) rather than abort.
+	-- Archivable=false so a save mid-capture never persists our temp effect.
+	local okRetro, retro = pcall(function()
+		local effect = Instance.new("ColorGradingEffect")
+		effect.Name = RETRO_NAME
+		effect.Archivable = false
+		effect.TonemapperPreset = Enum.TonemapperPreset.Retro
+		effect.Parent = Lighting
+		return effect
+	end)
+	if okRetro and retro then
+		table.insert(restorers, function()
+			pcall(function() retro:Destroy() end)
+		end)
+	end
+
+	return function()
+		-- Restore in reverse so the scene is rebuilt exactly as found.
+		for i = #restorers, 1, -1 do
+			restorers[i]()
+		end
 	end
 end
 
@@ -100,11 +214,17 @@ local function restoreVFX(snap: VFXSnapshot)
 	end
 end
 
--- Hide visible geometry between the camera and the backdrop. Without this,
--- anything occluding the backdrop (a baseplate, a wall) appears in the icon:
--- those pixels look the same in both passes so the alpha math reads them as
--- opaque, including any shadows the model casts onto them.
-local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphere): GeometrySnapshot
+-- Hide visible geometry near the model (a baseplate, a wall, other props).
+-- Fog erases the far background on its own, but anything inside the fog cutoff
+-- that occludes OR sits beside the subject would otherwise render into the icon
+-- and read as opaque (it looks the same against black and white fog), including
+-- any shadow the model casts onto it. We hide EVERY non-model part nearer than
+-- the cutoff -- a camera-centred sphere of radius `cutoff` -- not just a tube
+-- between camera and model: the old midpoint sphere missed props sitting beside
+-- the subject (a sibling lollipop next to the selected cart, etc.), which is the
+-- "extra models sneak into the capture" bug. Everything past the cutoff is fog,
+-- so this leaves only the model standing. `backdrop` is the fog plane, excluded.
+local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphere, cutoff: number): GeometrySnapshot
 	local snap: GeometrySnapshot = { restorations = {} }
 	local function record(obj: Instance, prop: string)
 		table.insert(snap.restorations, { obj = obj, prop = prop, value = (obj :: any)[prop] })
@@ -115,8 +235,12 @@ local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphe
 
 	local modelCenter, radius = modelBoundingSphere(model)
 	local camPos = cam.CFrame.Position
-	local searchCenter = (camPos + modelCenter) / 2
-	local searchRadius = (camPos - modelCenter).Magnitude * 0.5 + radius * 8
+	local searchCenter = camPos
+	-- Cover the whole near scene up to the fog cutoff (fall back to the old
+	-- distance-based estimate if no cutoff was supplied).
+	local searchRadius = if cutoff and cutoff > 0
+		then cutoff
+		else (camPos - modelCenter).Magnitude * 0.5 + radius * 8
 
 	local params = OverlapParams.new()
 	params.MaxParts = 0
@@ -190,30 +314,83 @@ local function restoreGeometry(snap: GeometrySnapshot)
 	end
 end
 
-local function spawnBackdrop(model: Model, color: Color3, getFramingTarget, modelBoundingSphere): Part
-	local cam = Workspace.CurrentCamera
-	local center = getFramingTarget(model)
-	local _, radius = modelBoundingSphere(model)
-	local lookFrom = cam.CFrame.Position
-	local dir = (center - lookFrom).Unit
+-- Fog-driven background. Instead of a near coloured Part (which GI-bounces its
+-- colour onto matte faces and corrupts the matte), we paint the background with
+-- FOG -- a screen-space effect that colours distance without lighting the
+-- subject at all. Legacy fog also tints the skybox at infinity, so EVERYTHING
+-- beyond the cutoff (far scenery, terrain, the sky) becomes the solid fog
+-- colour; the subject sits inside the cutoff and renders crisp. `cutoff` is set
+-- just behind the subject (see captureTarget) so in-scene props behind it are
+-- erased too -- the job the old near backdrop did by physically occluding.
+--
+-- A huge SmoothPlastic plane is still parked ~90k studs down the view axis as a
+-- belt-and-suspenders surface to catch the fog colour. It is far enough that its
+-- GI light-bounce onto the subject is negligible (the whole reason the old near
+-- backdrop failed); fog renders it as flat colour regardless of distance.
+-- `setColor` swaps the background between black and white for the matte passes
+-- with zero light change on the model.
+local FOG_DIST = 90000
+local FOG_PLANE_SCALE = 1e9
 
-	local backdropDist = radius * 4
-	local backdropCenter = center + dir * backdropDist
+type FogBackground = {
+	part: Part,
+	setColor: (Color3) -> (),
+	destroy: () -> (),
+}
+
+local function spawnFogBackground(cutoff: number): FogBackground
+	local prevColor = Lighting.FogColor
+	local prevStart = Lighting.FogStart
+	local prevEnd = Lighting.FogEnd
 
 	local part = Instance.new("Part")
-	part.Name = "PixelForgeBackdrop"
+	part.Name = FOG_NAME
+	part.Archivable = false -- never persist our temp plane to the saved place
 	part.Anchored = true
 	part.CanCollide = false
 	part.CanQuery = false
 	part.CanTouch = false
-	part.Massless = true
+	part.Locked = true
+	part.CastShadow = false
 	part.Material = Enum.Material.SmoothPlastic
-	part.Color = color
-	local size = math.max(radius * 20, backdropDist * 2)
-	part.Size = Vector3.new(size, size, 0.2)
-	part.CFrame = CFrame.lookAt(backdropCenter, lookFrom, Vector3.yAxis)
+	part.Color = Color3.new(0, 0, 0)
+	part.Size = Vector3.one
+
+	local mesh = Instance.new("SpecialMesh")
+	mesh.MeshType = Enum.MeshType.Brick
+	mesh.Scale = Vector3.new(FOG_PLANE_SCALE, FOG_PLANE_SCALE, 0)
+	mesh.Parent = part
+
+	-- Park the plane far down the current view axis, facing the camera. The tiny
+	-- angular nudge avoids a render-distance glitch when the plane is exactly
+	-- axis-aligned (same workaround PhotoBooth uses).
+	local cam = Workspace.CurrentCamera
+	local camCF = cam.CFrame
+	local nudge = CFrame.Angles(math.rad(0.01), math.rad(0.01), 0)
+	part.CFrame = CFrame.new((camCF * Vector3.new(0, 0, -FOG_DIST))) * camCF.Rotation * nudge
 	part.Parent = Workspace
-	return part
+
+	-- Hard cutoff (Start == End) just behind the subject: everything past it is
+	-- pure fog colour, everything in front (the subject) is untouched.
+	Lighting.FogStart = cutoff
+	Lighting.FogEnd = cutoff
+	Lighting.FogColor = part.Color
+
+	local function setColor(color: Color3)
+		part.Color = color
+		Lighting.FogColor = color
+	end
+
+	local function destroy()
+		pcall(function() part:Destroy() end)
+		pcall(function()
+			Lighting.FogColor = prevColor
+			Lighting.FogStart = prevStart
+			Lighting.FogEnd = prevEnd
+		end)
+	end
+
+	return { part = part, setColor = setColor, destroy = destroy }
 end
 
 
@@ -252,14 +429,13 @@ local function loadEditableFromContent(contentId: string): EditableImage?
 	return result
 end
 
--- deps: state, CaptureMath, getFramingTarget, modelBoundingSphere,
+-- deps: state, CaptureMath, modelBoundingSphere,
 --       getSelectedModel, setStatus, captureButton, uploadButton,
 --       previewImage, overlayGui, editor,
 --       readKeyA, readKeyB, readSolid
 function Capture.create(deps)
 	local state = deps.state
 	local CaptureMath = deps.CaptureMath
-	local getFramingTarget = deps.getFramingTarget
 	local modelBoundingSphere = deps.modelBoundingSphere
 	local getSelectedModel = deps.getSelectedModel
 	local setStatus = deps.setStatus
@@ -276,24 +452,21 @@ function Capture.create(deps)
 	-- can explain the editor-only workflow.
 	local onPlaytestBlocked = deps.onPlaytestBlocked
 
+	-- On load, repair anything a previously crashed/force-closed capture left in
+	-- the scene (parked Atmosphere/ColorCorrection, stray fog plane or grading).
+	recoverStashedLighting()
+
 	-- Headless capture core. Assumes the camera is ALREADY framed on `target`
 	-- (the single flow lets the user aim; the batch flow frames each model
-	-- first). Runs the lighting/backdrop/two-pass-chroma pipeline and returns the
-	-- cropped RGBA buffer at opts.iconWidth × opts.iconHeight, or (nil, error).
-	-- Writes no UI and mutates no shared state, so the single-capture flow and
-	-- the batch flow both call it.
-	-- opts: { iconWidth, iconHeight, backgroundMode, keyA, keyB, solidBg, frameValues? }
-	-- `frameValues` (the batch flow's preset values) decides where the backdrop
-	-- sits, matching how the camera was framed. nil falls back to the live state
-	-- (the single-capture flow), preserving its behaviour exactly.
+	-- first). Runs the lighting/fog-background/white-black matte pipeline and
+	-- returns the cropped RGBA buffer at opts.iconWidth × opts.iconHeight, or
+	-- (nil, error). Writes no UI and mutates no shared state, so the
+	-- single-capture flow and the batch flow both call it.
+	-- opts: { iconWidth, iconHeight, backgroundMode, solidBg, sceneMode? }
 	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
 		local iconWidth, iconHeight = opts.iconWidth, opts.iconHeight
 		local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
 			return CaptureMath.computeCrop(srcW, srcH, iconWidth, iconHeight)
-		end
-		-- Backdrop is centred on the same target the camera was framed on.
-		local function framing(m: Instance)
-			return getFramingTarget(m, opts.frameValues)
 		end
 
 		local hadOverlay = overlayGui.Enabled
@@ -310,85 +483,104 @@ function Capture.create(deps)
 		Selection:Set({})
 
 		-- Scene (whole-view) capture takes the scene exactly as the user framed
-		-- it, so we do NOT neutralise lighting (bloom/DOF are part of the look)
-		-- and do NOT freeze VFX (a single screenshot, so nothing to line up).
+		-- it, so we do NOT neutralise lighting (bloom/DOF are part of the look),
+		-- do NOT freeze VFX (a single screenshot, so nothing to line up), and use
+		-- no background (the live view IS the icon).
 		local sceneMode = opts.sceneMode == true
+		-- Defensive: undo anything a prior interrupted capture left behind (a
+		-- parked Atmosphere, a stray Retro grading or fog plane) before we touch
+		-- the scene, so two capture cycles can never compound.
+		if not sceneMode then
+			recoverStashedLighting()
+		end
 		local snap = if sceneMode then nil else neutralizeLighting()
 		local vfxSnap = if sceneMode then nil else freezeVFX()
-		local backdrop: Part? = nil
+		local fog: FogBackground? = nil
+		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
 
+		-- Grab the current frame at full viewport resolution as an RGBA buffer.
+		local function grabFullRes(): (buffer, Vector2)
+			local contentId = captureScreenshotSync()
+			if not contentId then error("CaptureScreenshot returned nil") end
+			local srcEdit = loadEditableFromContent(contentId)
+			if not srcEdit then error("Failed to load capture into EditableImage") end
+			local sz = srcEdit.Size
+			local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
+			srcEdit:Destroy()
+			return pixels, sz
+		end
+		local function cropToIcon(pixels: buffer, sz: Vector2): buffer
+			local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
+			return CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
+		end
+		local function forceOpaque(buf: buffer)
+			for i = 0, iconWidth * iconHeight - 1 do
+				buffer.writeu8(buf, i * 4 + 3, 255)
+			end
+		end
+		-- Fog cutoff distance: just past the subject's far side so the whole model
+		-- is unfogged but anything behind it (props, terrain, sky) is erased.
+		local function fogCutoff(): number
+			local center, radius = modelBoundingSphere(target)
+			local cam = Workspace.CurrentCamera
+			local camDist = if cam then (cam.CFrame.Position - center).Magnitude else 0
+			return camDist + radius + math.max(radius * 0.25, 2)
+		end
+
 		local ok, err = pcall(function()
 			if sceneMode then
-				-- No subject, no backdrop, no chroma: just grab the current view,
-				-- crop to the icon aspect, and force it fully opaque.
+				-- Just grab the current view, crop to the icon aspect, opaque.
 				task.wait(0.05)
-				local contentId = captureScreenshotSync()
-				if not contentId then error("CaptureScreenshot returned nil") end
-				local srcEdit = loadEditableFromContent(contentId)
-				if not srcEdit then error("Failed to load capture into EditableImage") end
-				local sz = srcEdit.Size
-				local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
-				srcEdit:Destroy()
-				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-				local outBuf = CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
-				for i = 0, iconWidth * iconHeight - 1 do
-					buffer.writeu8(outBuf, i * 4 + 3, 255)
-				end
-				capturedBuf = outBuf
+				local pixels, sz = grabFullRes()
+				capturedBuf = cropToIcon(pixels, sz)
+				forceOpaque(capturedBuf)
 			elseif opts.backgroundMode == "Solid" then
-				backdrop = spawnBackdrop(target, opts.solidBg, framing, modelBoundingSphere)
-				geomSnap = hideOtherGeometry(target, backdrop, modelBoundingSphere)
+				-- One shot against a fog background of the chosen colour, opaque.
+				local cutoff = fogCutoff()
+				fog = spawnFogBackground(cutoff)
+				;(fog :: FogBackground).setColor(opts.solidBg)
+				geomSnap = hideOtherGeometry(target, (fog :: FogBackground).part, modelBoundingSphere, cutoff)
 				task.wait(0.1)
-				local contentId = captureScreenshotSync()
-				if not contentId then error("CaptureScreenshot returned nil") end
-				local srcEdit = loadEditableFromContent(contentId)
-				if not srcEdit then error("Failed to load capture into EditableImage") end
-				local sz = srcEdit.Size
-				local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
-				srcEdit:Destroy()
-				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-				local outBuf = CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
-				for i = 0, iconWidth * iconHeight - 1 do
-					buffer.writeu8(outBuf, i * 4 + 3, 255)
-				end
-				capturedBuf = outBuf
+				local pixels, sz = grabFullRes()
+				capturedBuf = cropToIcon(pixels, sz)
+				forceOpaque(capturedBuf)
 			else
-				backdrop = spawnBackdrop(target, opts.keyA, framing, modelBoundingSphere)
-				geomSnap = hideOtherGeometry(target, backdrop, modelBoundingSphere)
+				-- Transparent: matte from a linear white/black fog pair, colour
+				-- from a normally-lit "graded" on-black pass (see reverseBlend).
+				local cutoff = fogCutoff()
+				fog = spawnFogBackground(cutoff)
+				local f = fog :: FogBackground
+				geomSnap = hideOtherGeometry(target, f.part, modelBoundingSphere, cutoff)
+
+				-- 1) Graded colour pass: user's real look, on black.
+				f.setColor(Color3.new(0, 0, 0))
 				task.wait(0.1)
-				local idA = captureScreenshotSync()
-				if not idA then error("CaptureScreenshot A returned nil") end
-				backdrop.Color = opts.keyB
+				local gradedBuf, szG = grabFullRes()
+
+				-- 2+3) Linear matte pair: force Retro tonemapper, shoot black & white.
+				retroRestore = applyRetroLighting()
+				task.wait(0.1)
+				local blackBuf, szB = grabFullRes()
+				f.setColor(Color3.new(1, 1, 1))
 				task.wait(0.05)
-				local idB = captureScreenshotSync()
-				if not idB then error("CaptureScreenshot B returned nil") end
+				local whiteBuf, szW = grabFullRes()
 
-				local editA = loadEditableFromContent(idA)
-				local editB = loadEditableFromContent(idB)
-				if not editA or not editB then error("Failed to load captures into EditableImages") end
-				if editA.Size ~= editB.Size then error("Captured images differ in size") end
+				if szG ~= szB or szB ~= szW then
+					error("Captured frames differ in size")
+				end
 
-				local sz = editA.Size
-				local bufA = editA:ReadPixelsBuffer(Vector2.zero, sz)
-				local bufB = editB:ReadPixelsBuffer(Vector2.zero, sz)
-				editA:Destroy()
-				editB:Destroy()
-
-				local sampledA = CaptureMath.sampleBackdropColor(bufA, sz.X, sz.Y)
-				local sampledB = CaptureMath.sampleBackdropColor(bufB, sz.X, sz.Y)
-				local combined = CaptureMath.extractAlpha(bufA, bufB, sz.X, sz.Y, sampledA, sampledB)
-				local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-				capturedBuf = CaptureMath.resizeAndCrop(combined, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
-				-- Flood edge color into the transparent border so the engine's
-				-- render-time downscale of the icon does not ring it with a dark
-				-- halo (Solid mode is fully opaque, so it skips this).
+				local combined = CaptureMath.reverseBlend(whiteBuf, blackBuf, gradedBuf, szB.X, szB.Y)
+				capturedBuf = cropToIcon(combined, szB)
+				-- Flood edge colour into the transparent region so the engine's
+				-- render-time downscale does not ring the icon with a halo.
 				CaptureMath.bleedAlpha(capturedBuf, iconWidth, iconHeight)
 			end
 		end)
 
-		if backdrop then backdrop:Destroy() end
+		if retroRestore then retroRestore() end
+		if fog then (fog :: FogBackground).destroy() end
 		if geomSnap then restoreGeometry(geomSnap) end
 		if vfxSnap then restoreVFX(vfxSnap) end
 		if snap then restoreLighting(snap) end
@@ -407,12 +599,12 @@ function Capture.create(deps)
 		return capturedBuf, nil
 	end
 
-	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a
-	-- backdrop, neutralises lighting, hides geometry, freezes VFX, clears
+	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a fog
+	-- background, retunes lighting, hides geometry, freezes VFX, clears
 	-- Selection) and yields across several frames before restoring it. A second
-	-- Capture click mid-run would interleave two snapshot/restore cycles and two
-	-- backdrops, corrupting the shot and possibly leaving the scene altered. So
-	-- ignore clicks while a capture is in flight.
+	-- Capture click mid-run would interleave two snapshot/restore cycles,
+	-- corrupting the shot and possibly leaving the scene altered. So ignore
+	-- clicks while a capture is in flight.
 	local capturing = false
 
 	local function doRun()

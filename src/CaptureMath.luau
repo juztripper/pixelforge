@@ -10,7 +10,7 @@ local CaptureMath = {}
 -- RGB is interpolated ALPHA-WEIGHTED (premultiplied): each of the four samples
 -- contributes its color in proportion to (spatial weight × its own alpha), and
 -- we divide by the summed alpha-weight. Transparent pixels therefore add no
--- color. This matters because extractAlpha leaves transparent pixels as black,
+-- color. This matters because reverseBlend leaves transparent pixels as black,
 -- so a plain bilinear downscale would drag that black into anti-aliased edges
 -- and ring the silhouette with a dark halo. Alpha itself is plain bilinear, so
 -- for fully-opaque images (Solid mode, all alpha = 255) the result is identical
@@ -83,116 +83,125 @@ function CaptureMath.resizeAndCrop(
 	return out
 end
 
--- Sample the actual rendered backdrop color from corners of the capture. The
--- crop is always centered so the corners are guaranteed to be pure backdrop,
--- never model. Average four small patches (one per corner) to catch any
--- lighting gradient across the face and to reduce per-pixel noise.
-function CaptureMath.sampleBackdropColor(buf: buffer, width: number, height: number): Color3
-	local r, g, b, n = 0, 0, 0, 0
-	local PATCH = 10
-	local MARGIN = 4
-	local function sampleRect(x0: number, y0: number)
-		local xs, xe = math.max(0, x0), math.min(width - 1, x0 + PATCH - 1)
-		local ys, ye = math.max(0, y0), math.min(height - 1, y0 + PATCH - 1)
-		for y = ys, ye do
-			for x = xs, xe do
-				local i = (y * width + x) * 4
-				r += buffer.readu8(buf, i + 0)
-				g += buffer.readu8(buf, i + 1)
-				b += buffer.readu8(buf, i + 2)
-				n += 1
+-- Two-background alpha extraction ("reverse blend"), the standard white/black
+-- matting technique (as used by PhotoBooth). The subject is photographed twice
+-- against the SAME unlit fog background set to pure black then pure white; the
+-- amount the background shows through is the pixel's transparency, independent
+-- of the subject's own color. This is strictly better than the old colored
+-- (magenta/green) two-pass for two reasons:
+--   * Hue-agnostic. A model whose color resembles a chroma key is no longer
+--     confused with the background (the old failure mode).
+--   * No colored spill. The background is painted by FOG (a screen-space
+--     effect), so unlike a near solid Part it never bounces colored light onto
+--     matte faces. A near magenta/green backdrop GI-bounces onto the model and
+--     the differential reads that as false transparency -- the bug this fixes.
+--
+-- A pixel composited over background B at coverage alpha renders as
+--   P = alpha * F + (1 - alpha) * B           (linear blend; we force the
+-- Retro/linear tonemapper at capture so this holds). With black (B=0) and white
+-- (B=255) backgrounds:
+--   P_white - P_black = (1 - alpha) * 255   =>   alpha = 1 - (P_white - P_black)/255
+-- We take the MAX alpha across channels (most-opaque channel wins) and recover
+-- the foreground by un-premultiplying the color-on-black: F = P_black / alpha.
+--
+-- `colorBuf` is the pixel source used for the recovered RGB: a separately
+-- captured "graded" (normally-lit) on-black image, so the icon keeps the user's
+-- vibrant look while the matte comes from the linear white/black pair.
+--
+-- Recovering F by a plain `colorBuf / alpha` only works if colorBuf's background
+-- is mathematically pure black. It is NOT: the graded pass runs under the user's
+-- tonemapper + exposure, which lift "black" to a dark-grey pedestal (~15-25).
+-- Dividing that pedestal by a small edge alpha explodes it to white -- the white
+-- halo bug. So we measure the pedestal (`bg`, averaged from the frame corners,
+-- which the centred framing guarantees are pure background) and do the proper
+-- background-subtracting unmix:
+--   F = (colorBuf - (1 - alpha) * bg) / alpha
+-- The pedestal cancels, so edge pixels resolve to the model's real colour and
+-- the halo disappears. (Also corrects edges when an Atmosphere makes the colour
+-- pass background non-black.)
+function CaptureMath.reverseBlend(
+	whiteBuf: buffer,
+	blackBuf: buffer,
+	colorBuf: buffer,
+	width: number,
+	height: number
+): buffer
+	local n = width * height
+	local out = buffer.create(n * 4)
+
+	-- Sample the colour pass's background pedestal from the four corner patches.
+	local bgR, bgG, bgB, bgN = 0, 0, 0, 0
+	do
+		local PATCH, MARGIN = 8, 2
+		local function patch(x0: number, y0: number)
+			for y = math.max(0, y0), math.min(height - 1, y0 + PATCH - 1) do
+				for x = math.max(0, x0), math.min(width - 1, x0 + PATCH - 1) do
+					local i = (y * width + x) * 4
+					bgR += buffer.readu8(colorBuf, i + 0)
+					bgG += buffer.readu8(colorBuf, i + 1)
+					bgB += buffer.readu8(colorBuf, i + 2)
+					bgN += 1
+				end
 			end
 		end
+		patch(MARGIN, MARGIN)
+		patch(width - MARGIN - PATCH, MARGIN)
+		patch(MARGIN, height - MARGIN - PATCH)
+		patch(width - MARGIN - PATCH, height - MARGIN - PATCH)
 	end
-	sampleRect(MARGIN, MARGIN)
-	sampleRect(width - MARGIN - PATCH, MARGIN)
-	sampleRect(MARGIN, height - MARGIN - PATCH)
-	sampleRect(width - MARGIN - PATCH, height - MARGIN - PATCH)
-	if n == 0 then return Color3.new(1, 0, 1) end
-	return Color3.new(r / n / 255, g / n / 255, b / n / 255)
-end
+	local pedR = if bgN > 0 then bgR / bgN else 0
+	local pedG = if bgN > 0 then bgG / bgN else 0
+	local pedB = if bgN > 0 then bgB / bgN else 0
 
--- Two-pass alpha extraction.
--- For each pixel: D = colorA - colorB (constant vector in RGB).
--- (1 - alpha) = ((P_A - P_B) · D) / (D · D)
--- foreground = (P_A - (1 - alpha) * colorA) / alpha
-function CaptureMath.extractAlpha(
-	bufA: buffer,
-	bufB: buffer,
-	width: number,
-	height: number,
-	colorA: Color3,
-	colorB: Color3
-): buffer
-	local out = buffer.create(width * height * 4)
-	local dR = colorA.R * 255 - colorB.R * 255
-	local dG = colorA.G * 255 - colorB.G * 255
-	local dB = colorA.B * 255 - colorB.B * 255
-	local dDotD = dR * dR + dG * dG + dB * dB
-	if dDotD < 1e-3 then
-		warn("[PixelForge] Key colors A and B are too similar; falling back to opaque.")
-		buffer.copy(out, 0, bufA, 0, width * height * 4)
-		for i = 0, width * height - 1 do
-			buffer.writeu8(out, i * 4 + 3, 255)
-		end
-		return out
-	end
+	-- Below SNAP_LO -> fully transparent, above SNAP_HI -> fully opaque. A gentle
+	-- snap only (the linear/fog setup yields clean mattes) so genuine
+	-- anti-aliased edges survive; it just kills sensor-noise speckle that would
+	-- otherwise leave near-0 alpha in the background or near-1 holes in the body.
+	local SNAP_LO, SNAP_HI = 0.02, 0.98
+	for i = 0, n - 1 do
+		local o = i * 4
+		local wR = buffer.readu8(whiteBuf, o + 0)
+		local wG = buffer.readu8(whiteBuf, o + 1)
+		local wB = buffer.readu8(whiteBuf, o + 2)
+		local bR = buffer.readu8(blackBuf, o + 0)
+		local bG = buffer.readu8(blackBuf, o + 1)
+		local bB = buffer.readu8(blackBuf, o + 2)
 
-	for i = 0, width * height - 1 do
-		local pA_r = buffer.readu8(bufA, i * 4 + 0)
-		local pA_g = buffer.readu8(bufA, i * 4 + 1)
-		local pA_b = buffer.readu8(bufA, i * 4 + 2)
-		local pB_r = buffer.readu8(bufB, i * 4 + 0)
-		local pB_g = buffer.readu8(bufB, i * 4 + 1)
-		local pB_b = buffer.readu8(bufB, i * 4 + 2)
-
-		local diffR = pA_r - pB_r
-		local diffG = pA_g - pB_g
-		local diffB = pA_b - pB_b
-
-		-- (1 - alpha) = (diff · d) / (d · d), clamped to [0, 1].
-		local oneMinusA = (diffR * dR + diffG * dG + diffB * dB) / dDotD
-		oneMinusA = math.clamp(oneMinusA, 0, 1)
-		local alpha = 1 - oneMinusA
-
-		-- Matte tightening: in practice, opaque pixels come out at ~0.85-0.95
-		-- because lighting hits the model slightly differently against the two
-		-- backdrop colors, and the math reads that small diff as partial
-		-- transparency. Snap near-opaque to fully opaque and near-transparent to
-		-- fully transparent; stretch the middle to preserve genuine anti-aliased
-		-- edges.
-		local LO, HI = 0.05, 0.85
-		if alpha < LO then
+		-- Per-channel alpha = 1 - (white - black)/255, take the most opaque.
+		local aR = 1 - (wR - bR) / 255
+		local aG = 1 - (wG - bG) / 255
+		local aB = 1 - (wB - bB) / 255
+		local alpha = math.max(aR, aG, aB)
+		if alpha < 0 then alpha = 0 elseif alpha > 1 then alpha = 1 end
+		if alpha <= SNAP_LO then
 			alpha = 0
-		elseif alpha > HI then
+		elseif alpha >= SNAP_HI then
 			alpha = 1
-		else
-			alpha = (alpha - LO) / (HI - LO)
-		end
-		-- Recompute (1-alpha) for foreground unmix so it stays consistent.
-		oneMinusA = 1 - alpha
-
-		local fr, fg, fb
-		if alpha < 1e-3 then
-			fr, fg, fb = 0, 0, 0
-		else
-			-- foreground = (P_A - (1-a) * colorA) / alpha
-			fr = (pA_r - oneMinusA * colorA.R * 255) / alpha
-			fg = (pA_g - oneMinusA * colorA.G * 255) / alpha
-			fb = (pA_b - oneMinusA * colorA.B * 255) / alpha
 		end
 
-		buffer.writeu8(out, i * 4 + 0, math.clamp(math.floor(fr + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 1, math.clamp(math.floor(fg + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 2, math.clamp(math.floor(fb + 0.5), 0, 255))
-		buffer.writeu8(out, i * 4 + 3, math.clamp(math.floor(alpha * 255 + 0.5), 0, 255))
+		if alpha <= 0 then
+			buffer.writeu8(out, o + 0, 0)
+			buffer.writeu8(out, o + 1, 0)
+			buffer.writeu8(out, o + 2, 0)
+			buffer.writeu8(out, o + 3, 0)
+		else
+			-- Background-subtracting unmix: F = (colour - (1-a)*pedestal) / a.
+			local oneMinusA = 1 - alpha
+			local cr = (buffer.readu8(colorBuf, o + 0) - oneMinusA * pedR) / alpha
+			local cg = (buffer.readu8(colorBuf, o + 1) - oneMinusA * pedG) / alpha
+			local cb = (buffer.readu8(colorBuf, o + 2) - oneMinusA * pedB) / alpha
+			buffer.writeu8(out, o + 0, math.clamp(math.floor(cr + 0.5), 0, 255))
+			buffer.writeu8(out, o + 1, math.clamp(math.floor(cg + 0.5), 0, 255))
+			buffer.writeu8(out, o + 2, math.clamp(math.floor(cb + 0.5), 0, 255))
+			buffer.writeu8(out, o + 3, math.clamp(math.floor(alpha * 255 + 0.5), 0, 255))
+		end
 	end
 	return out
 end
 
 -- Alpha bleed (a.k.a. edge padding / dilation): fill the RGB of EVERY
 -- transparent pixel with the color of the nearest opaque pixel, leaving the
--- alpha channel untouched. extractAlpha zeroes transparent pixels to black;
+-- alpha channel untouched. reverseBlend zeroes transparent pixels to black;
 -- when Roblox renders the uploaded icon at any smaller size it builds mipmaps
 -- by averaging neighboring texels WITHOUT weighting by alpha, so that black
 -- bleeds into the silhouette and rings it with a grey/black halo. Flooding the
