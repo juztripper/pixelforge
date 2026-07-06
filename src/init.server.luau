@@ -84,6 +84,7 @@ local CENTER_TWEEN_TIME = 0.45
 -- Distance is a multiplier of the auto-fit distance (1.0 = nicely framed).
 local DEFAULT_ORBIT_YAW = 0
 local DEFAULT_ORBIT_PITCH = -15
+local DEFAULT_ORBIT_ROLL = 0
 local DEFAULT_ORBIT_DISTANCE = 1.0
 local DEFAULT_PAN_X = 0
 local DEFAULT_PAN_Y = 0
@@ -131,6 +132,7 @@ local state = {
 	fov = DEFAULT_FOV,
 	orbitYaw = DEFAULT_ORBIT_YAW,
 	orbitPitch = DEFAULT_ORBIT_PITCH,
+	orbitRoll = DEFAULT_ORBIT_ROLL,
 	orbitDistance = DEFAULT_ORBIT_DISTANCE,
 	panX = DEFAULT_PAN_X,
 	panY = DEFAULT_PAN_Y,
@@ -191,6 +193,7 @@ local function loadSettings()
 	state.fov = get("fov", DEFAULT_FOV)
 	state.orbitYaw = get("orbitYaw", DEFAULT_ORBIT_YAW)
 	state.orbitPitch = get("orbitPitch", DEFAULT_ORBIT_PITCH)
+	state.orbitRoll = get("orbitRoll", DEFAULT_ORBIT_ROLL)
 	state.orbitDistance = get("orbitDistance", DEFAULT_ORBIT_DISTANCE)
 	state.panX = get("panX", DEFAULT_PAN_X)
 	state.panY = get("panY", DEFAULT_PAN_Y)
@@ -219,6 +222,7 @@ local function saveSettings()
 	set("fov", state.fov)
 	set("orbitYaw", state.orbitYaw)
 	set("orbitPitch", state.orbitPitch)
+	set("orbitRoll", state.orbitRoll)
 	set("orbitDistance", state.orbitDistance)
 	set("panX", state.panX)
 	set("panY", state.panY)
@@ -230,9 +234,9 @@ local function saveSettings()
 	set("solidBg", fromColor3(state.solidBg))
 end
 
--- Persisted UI state is intentionally not loaded: closing the widget wipes
--- it (see editor.resetSession), so every session starts at defaults. Saved
--- presets are still loaded below since they are explicit user-authored data.
+-- Legacy persisted UI state is intentionally not loaded. The live session now
+-- survives a dock close in memory; explicit Start over returns to defaults.
+-- Saved presets are still loaded because they are user-authored data.
 
 -- Presets are stored as a single JSON-encoded list under one settings key.
 -- Each entry is a `Presets.Preset` (name + serialized values).
@@ -369,6 +373,10 @@ end
 -- reverts to what was captured. Idempotent on both sides.
 local studio = StudioSnapshot.create()
 
+-- Shared UI/session hooks are declared before the widget lifecycle handlers so
+-- close/reopen can preserve work. Subsystems fill this table as they are built.
+local editor: any = {}
+
 -- Batch Export (its own dock, created later) and the main dock both drive the
 -- Studio camera + capture pipeline, so they must never be open at once or they
 -- fight over the camera. Both are reassigned in the Batch Export do-block;
@@ -408,14 +416,14 @@ do
 		if widget.Enabled then
 			hasBeenOpened = true
 			studio.take()
+			if editor.resumeCamera then task.defer(editor.resumeCamera) end
 		else
+			-- Closing is a pause, not a destructive action. Restore Studio's
+			-- camera immediately but keep the capture, edits, and framing in memory
+			-- so reopening the dock resumes exactly where the user left off.
+			if editor.rememberCamera then editor.rememberCamera() end
 			studio.restore()
-			if hasBeenOpened then
-				hasBeenOpened = false
-				if editor and editor.resetSession then
-					editor.resetSession()
-				end
-			end
+			if hasBeenOpened then hasBeenOpened = false end
 		end
 	end)
 
@@ -554,8 +562,8 @@ end
 -- register. setActiveTab toggles page visibility + button highlight by name.
 local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
 local tabBtns = {
-	Setup = makeTabButton("Setup", 1),
-	Capture = makeTabButton("Capture", 2),
+	Setup = makeTabButton("1  Frame", 1),
+	Capture = makeTabButton("2  Finish", 2),
 	Presets = makeTabButton("Presets", 3),
 }
 local function setActiveTab(which: string)
@@ -697,9 +705,11 @@ aspectCycle = makeCycle(sizeSection, {
 	end,
 })
 
--- Camera section: FOV plus orbit (yaw/pitch/distance) around the model.
+-- Camera section: FOV plus orbit (yaw/pitch/roll/distance) around the model.
 -- Forward declarations so frameCameraOnSelection (later) can sync visuals.
-local fovSlider, yawSlider, pitchSlider, distanceSlider, panXSlider, panYSlider
+-- Keep the controls in one table so adding Roll does not spend another main-
+-- chunk local register (this script sits at Luau's 200-local ceiling).
+local cameraSliders = {}
 local applyOrbit: () -> ()
 
 -- Angular step (deg) that produces ~STEP_SCREEN_FRACTION of viewport movement
@@ -709,6 +719,35 @@ local function fovStepDegrees(): number
 	return math.deg(STEP_SCREEN_FRACTION * 2 * math.tan(math.rad(state.fov) / 2))
 end
 local cameraSection = makeSection("Camera", tabSetup, 4)
+
+-- Keep the common path calm: FOV, the viewport handles, and one-click framing
+-- are enough for most icons. Numeric orbit/target controls remain available in
+-- a collapsed Advanced camera group for precise or repeatable work.
+do
+	local toggle = makeButton("Advanced camera  >", cameraSection)
+	toggle.LayoutOrder = 5
+	toggle.Size = UDim2.new(1, 0, 0, 28)
+	toggle.TextSize = 12
+	toggle.BackgroundColor3 = Color3.fromRGB(48, 51, 60)
+	local advanced = Instance.new("Frame")
+	advanced.Name = "AdvancedCamera"
+	advanced.BackgroundTransparency = 1
+	advanced.Size = UDim2.new(1, 0, 0, 0)
+	advanced.AutomaticSize = Enum.AutomaticSize.Y
+	advanced.LayoutOrder = 6
+	advanced.Visible = false
+	advanced.Parent = cameraSection
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 8)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = advanced
+	cameraSliders.advanced = advanced
+	cameraSliders.advancedToggle = toggle
+	toggle.MouseButton1Click:Connect(function()
+		advanced.Visible = not advanced.Visible
+		toggle.Text = if advanced.Visible then "Advanced camera  v" else "Advanced camera  >"
+	end)
+end
 
 -- Framing target: what point in the world the camera centers on.
 local customRow
@@ -720,7 +759,7 @@ local function updateCustomLabel()
 	end
 end
 
-local targetCycle = makeCycle(cameraSection, {
+local targetCycle = makeCycle(cameraSliders.advanced, {
 	label = "Target",
 	options = { "Model", "PrimaryPart", "Custom" },
 	default = state.centerMode,
@@ -735,7 +774,7 @@ customRow = Instance.new("Frame")
 customRow.BackgroundTransparency = 1
 customRow.Size = UDim2.new(1, 0, 0, 26)
 customRow.Visible = (state.centerMode == "Custom")
-customRow.Parent = cameraSection
+customRow.Parent = cameraSliders.advanced
 
 customLabel = Instance.new("TextLabel")
 customLabel.BackgroundTransparency = 1
@@ -767,7 +806,7 @@ pickBtn.MouseButton1Click:Connect(function()
 	customLabel.Text = "Custom part: select a BasePart in Explorer first"
 end)
 
-fovSlider = makeSlider(cameraSection, {
+cameraSliders.fov = makeSlider(cameraSection, {
 	label = "Field of view",
 	min = FOV_MIN,
 	max = FOV_MAX,
@@ -784,7 +823,8 @@ fovSlider = makeSlider(cameraSection, {
 		end
 	end,
 })
-yawSlider = makeSlider(cameraSection, {
+cameraSliders.fov.frame.LayoutOrder = 1
+cameraSliders.yaw = makeSlider(cameraSliders.advanced, {
 	label = "Yaw",
 	min = ORBIT_YAW_MIN,
 	max = ORBIT_YAW_MAX,
@@ -796,7 +836,7 @@ yawSlider = makeSlider(cameraSection, {
 		if applyOrbit then applyOrbit() end
 	end,
 })
-pitchSlider = makeSlider(cameraSection, {
+cameraSliders.pitch = makeSlider(cameraSliders.advanced, {
 	label = "Pitch",
 	min = ORBIT_PITCH_MIN,
 	max = ORBIT_PITCH_MAX,
@@ -808,7 +848,19 @@ pitchSlider = makeSlider(cameraSection, {
 		if applyOrbit then applyOrbit() end
 	end,
 })
-distanceSlider = makeSlider(cameraSection, {
+cameraSliders.roll = makeSlider(cameraSliders.advanced, {
+	label = "Roll",
+	min = ORBIT_YAW_MIN,
+	max = ORBIT_YAW_MAX,
+	default = state.orbitRoll,
+	format = function(v) return string.format("%.1f°", v) end,
+	step = 1,
+	onChange = function(v)
+		state.orbitRoll = v
+		if applyOrbit then applyOrbit() end
+	end,
+})
+cameraSliders.distance = makeSlider(cameraSliders.advanced, {
 	label = "Distance",
 	min = ORBIT_DISTANCE_MIN,
 	max = ORBIT_DISTANCE_MAX,
@@ -820,7 +872,7 @@ distanceSlider = makeSlider(cameraSection, {
 		if applyOrbit then applyOrbit() end
 	end,
 })
-panXSlider = makeSlider(cameraSection, {
+cameraSliders.panX = makeSlider(cameraSliders.advanced, {
 	label = "Pan X (←→)",
 	min = PAN_MIN,
 	max = PAN_MAX,
@@ -832,7 +884,7 @@ panXSlider = makeSlider(cameraSection, {
 		if applyOrbit then applyOrbit() end
 	end,
 })
-panYSlider = makeSlider(cameraSection, {
+cameraSliders.panY = makeSlider(cameraSliders.advanced, {
 	label = "Pan Y (↑↓)",
 	min = PAN_MIN,
 	max = PAN_MAX,
@@ -847,6 +899,7 @@ panYSlider = makeSlider(cameraSection, {
 
 local centerButton = makeButton("Center camera on selection", cameraSection)
 centerButton.Size = UDim2.new(1, 0, 0, 32)
+centerButton.LayoutOrder = 2
 centerButton.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 addLeftIcon(centerButton, "127849871856182", { size = 16, leftInset = 10 })
 
@@ -857,8 +910,9 @@ fovHint.Font = Enum.Font.Gotham
 fovHint.TextSize = 11
 fovHint.TextXAlignment = Enum.TextXAlignment.Left
 fovHint.TextWrapped = true
-fovHint.Text = "Yaw/Pitch orbit the model. Distance scales auto-fit (FOV-aware). Pan slides view without rotating. Studio camera is restored when you close the plugin."
-fovHint.Size = UDim2.new(1, 0, 0, 44)
+fovHint.Text = "Drag the crop handles in the viewport to orbit, pan, and zoom. Open Advanced camera for exact numeric control."
+fovHint.Size = UDim2.new(1, 0, 0, 32)
+fovHint.LayoutOrder = 4
 fovHint.Parent = cameraSection
 
 -- Background mode section
@@ -980,8 +1034,6 @@ local readSolid, setSolid, solidColorRow = colorRow(bgSection, "Color", state.so
 -- via task.defer so dragging a slider doesn't queue dozens of full
 -- pixel-buffer passes.
 -- =====================================================================
-
-local editor: any = {}
 
 do
 	-- Adjust section card. Built here (right after `colorRow` is in scope,
@@ -1211,15 +1263,29 @@ do
 			end
 		end)
 	end
+	editor.setAdjustExpanded = setExpanded
 	setExpanded(false)
 end
 
-local keyBLabel = bgSection:FindFirstChildOfClass("Frame") -- placeholder; we'll find labels by walking
--- We don't need to hide Key B in solid mode (it's harmless), just visually subtle.
+-- Fast path on the Frame tab: a new user can select something and capture
+-- without discovering that the action lives on another tab first.
+do
+	local section = makeSection("Ready", tabSetup, 5)
+	local hint = makeLabel("Select a Model or Part, adjust it in the viewport, then capture.", section)
+	hint.TextSize = 12
+	hint.TextWrapped = true
+	hint.Size = UDim2.new(1, 0, 0, 32)
+	local button = makeButton("Capture selected", section, Color3.fromRGB(80, 140, 90))
+	button.Size = UDim2.new(1, 0, 0, 42)
+	button.TextSize = 15
+	addLeftIcon(button, "128491199435496", { size = 18, leftInset = 12 })
+	editor.quickCaptureButton = button
+	editor.quickCaptureHint = hint
+end
 
 -- Capture button on the Capture tab. LayoutOrder 3 keeps it below Adjust (2),
 -- which sits just under Background (1).
-local captureButton = makeButton("Capture", tabCapture)
+local captureButton = makeButton("Capture now", tabCapture)
 captureButton.LayoutOrder = 3
 captureButton.Size = UDim2.new(1, 0, 0, 44)
 captureButton.TextSize = 16
@@ -1251,6 +1317,11 @@ end
 -- only shows on that tab. Avoids a forward-declared local in setActiveTab.
 tabCapture:GetPropertyChangedSignal("Visible"):Connect(function()
 	capturePinned.Visible = tabCapture.Visible
+	-- Refresh readiness whenever the tab is shown (not only after a capture);
+	-- otherwise the label sticks on "Checking Uploader..." until first capture.
+	if tabCapture.Visible and editor.refreshUploaderReadiness then
+		editor.refreshUploaderReadiness()
+	end
 end)
 -- Push the Capture tab's scroll area down below the pinned preview.
 tabCapture.Position = UDim2.new(0, 0, 0, TAB_BAR_H + PINNED_PREVIEW_H)
@@ -1316,7 +1387,63 @@ editor.swapImage = function(img)
 	end
 end
 
--- Upload (primary, wide) + a small icon-only Save button share one row.
+-- Confidence preview: inspect transparency against checker/dark/light and at
+-- common thumbnail sizes without changing a single exported pixel.
+do
+	local bgModes = { "Checker", "Dark", "Light" }
+	local sizeModes = { "Fit", "128 px", "64 px" }
+	local bgIndex, sizeIndex = 1, 1
+	local controls = Instance.new("Frame")
+	controls.BackgroundColor3 = Color3.fromRGB(30, 32, 39)
+	controls.BorderSizePixel = 0
+	controls.Size = UDim2.new(1, -16, 0, 26)
+	controls.Position = UDim2.new(0, 8, 1, -34)
+	controls.ZIndex = 5
+	controls.Parent = previewFrame
+	corner(controls, 4)
+	local bgButton = makeButton("Background: Checker", controls)
+	bgButton.Size = UDim2.new(0.56, -2, 1, 0)
+	bgButton.TextSize = 10
+	bgButton.ZIndex = 6
+	local sizeButton = makeButton("View: Fit", controls)
+	sizeButton.Size = UDim2.new(0.44, -2, 1, 0)
+	sizeButton.Position = UDim2.new(0.56, 4, 0, 0)
+	sizeButton.TextSize = 10
+	sizeButton.ZIndex = 6
+	local function refresh()
+		local bg = bgModes[bgIndex]
+		checkerBg.Visible = (bg == "Checker")
+		previewFrame.BackgroundColor3 = if bg == "Light" then Color3.fromRGB(235, 235, 238) else Color3.fromRGB(20, 22, 28)
+		bgButton.Text = "Background: " .. bg
+		local sizeMode = sizeModes[sizeIndex]
+		sizeButton.Text = "View: " .. sizeMode
+		previewImage.AnchorPoint = Vector2.new(0.5, 0.5)
+		previewImage.Position = UDim2.new(0.5, 0, 0.5, -14)
+		if sizeMode == "Fit" or state.originalWidth <= 0 or state.originalHeight <= 0 then
+			previewImage.Size = UDim2.new(1, -16, 1, -50)
+		else
+			local maxPx = if sizeMode == "128 px" then 128 else 64
+			local scale = maxPx / math.max(state.originalWidth, state.originalHeight)
+			previewImage.Size = UDim2.fromOffset(
+				math.max(1, math.floor(state.originalWidth * scale + 0.5)),
+				math.max(1, math.floor(state.originalHeight * scale + 0.5))
+			)
+		end
+	end
+	bgButton.MouseButton1Click:Connect(function()
+		bgIndex = (bgIndex % #bgModes) + 1
+		refresh()
+	end)
+	sizeButton.MouseButton1Click:Connect(function()
+		sizeIndex = (sizeIndex % #sizeModes) + 1
+		refresh()
+	end)
+	editor.refreshPreviewDisplay = refresh
+	refresh()
+end
+
+-- Save and Upload are equally discoverable labeled actions. Their enabled
+-- styling is refreshed from both capture availability and Uploader readiness.
 local actionsRow = Instance.new("Frame")
 actionsRow.BackgroundTransparency = 1
 actionsRow.Size = UDim2.new(1, 0, 0, 32)
@@ -1324,30 +1451,20 @@ actionsRow.LayoutOrder = 5
 actionsRow.Parent = tabCapture
 
 local uploadButton = makeButton("Upload to Roblox", actionsRow)
-uploadButton.Size = UDim2.new(1, -40, 0, 32)
+uploadButton.Size = UDim2.new(0.56, -3, 0, 32)
 uploadButton.Position = UDim2.new(0, 0, 0, 0)
 uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
--- Small icon-only "Save PNG" button beside Upload. Saves a clean PNG via the
--- Uploader server (/save). There is no in-Studio fallback (a plugin cannot write
--- files; the old fallback's runtime mesh builders tripped the store scanner,
--- removed in 1.4.3) -- when the server is down it points the user at Upload
--- settings, same as Upload.
-local savePngButton = makeButton("", actionsRow)
-savePngButton.Size = UDim2.new(0, 36, 0, 32)
-savePngButton.Position = UDim2.new(1, -36, 0, 0)
+-- Saving still goes only through localhost; the label makes that important
+-- secondary path visible without relying on an unfamiliar glyph.
+local savePngButton = makeButton("Save PNG", actionsRow)
+savePngButton.Size = UDim2.new(0.44, -3, 0, 32)
+savePngButton.Position = UDim2.new(0.56, 3, 0, 0)
 savePngButton.BackgroundColor3 = Color3.fromRGB(70, 90, 110)
-local savePngIcon = Instance.new("ImageLabel")
-savePngIcon.BackgroundTransparency = 1
-savePngIcon.Image = "rbxassetid://100602513164763"
-savePngIcon.ImageColor3 = Color3.fromRGB(240, 240, 240)
-savePngIcon.Size = UDim2.fromOffset(18, 18)
-savePngIcon.AnchorPoint = Vector2.new(0.5, 0.5)
-savePngIcon.Position = UDim2.fromScale(0.5, 0.5)
-savePngIcon.ZIndex = savePngButton.ZIndex + 1
-savePngIcon.Parent = savePngButton
+savePngButton.AutoButtonColor = false
+savePngButton.TextTransparency = 0.5
 
 -- "Upload settings" link sits right beneath the Upload button, secondary
 -- styling. Opens the Open Cloud settings dialog (api key + creator config).
@@ -1357,7 +1474,7 @@ uploadSettingsBtn.AutoButtonColor = false
 uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
 uploadSettingsBtn.Font = Enum.Font.Gotham
 uploadSettingsBtn.TextSize = 12
-uploadSettingsBtn.Text = "Upload settings"
+uploadSettingsBtn.Text = "Checking Uploader...  |  Settings"
 uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
 uploadSettingsBtn.LayoutOrder = 7
 uploadSettingsBtn.Parent = tabCapture
@@ -1365,11 +1482,39 @@ uploadSettingsBtn.MouseEnter:Connect(function()
 	uploadSettingsBtn.TextColor3 = Color3.fromRGB(200, 200, 220)
 end)
 uploadSettingsBtn.MouseLeave:Connect(function()
-	uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
+	local helper = editor.uploaderState
+	-- nil = status not yet determined: neutral grey, not the amber "offline".
+	uploadSettingsBtn.TextColor3 = if helper == nil then Color3.fromRGB(150, 152, 165)
+		elseif helper.running and helper.configured then Color3.fromRGB(120, 200, 130)
+		elseif helper.running then Color3.fromRGB(120, 170, 220)
+		else Color3.fromRGB(210, 170, 90)
 end)
 uploadSettingsBtn.MouseButton1Click:Connect(function()
 	if openConfigureUpload then openConfigureUpload() end
 end)
+
+-- Post-capture recovery actions. Retake uses the main Capture button above;
+-- Start over is deliberately explicit now that closing the dock preserves work.
+do
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 26)
+	row.LayoutOrder = 8
+	row.Visible = false
+	row.Parent = tabCapture
+	local retake = makeButton("Retake", row)
+	retake.Size = UDim2.new(0.5, -3, 1, 0)
+	retake.TextSize = 12
+	retake.BackgroundColor3 = Color3.fromRGB(65, 85, 110)
+	local reset = makeButton("Start over", row)
+	reset.Size = UDim2.new(0.5, -3, 1, 0)
+	reset.Position = UDim2.new(0.5, 3, 0, 0)
+	reset.TextSize = 12
+	reset.BackgroundColor3 = Color3.fromRGB(90, 65, 70)
+	editor.recoveryRow = row
+	editor.retakeButton = retake
+	editor.startOverButton = reset
+end
 
 -- Result card: shown after a successful upload, with a green success accent so
 -- the freshly published Image ID is impossible to miss and one click to copy.
@@ -1586,6 +1731,7 @@ infoButton.Position = UDim2.new(1, -VERSION_LABEL_W - 4, 0.5, 0)
 infoButton.Size = UDim2.fromOffset(INFO_BTN_W, INFO_BTN_W)
 corner(infoButton, 4)
 infoButton.Parent = statusBar
+UI.addTooltip(infoButton, "About PixelForge, version history, support, and Uploader settings.")
 infoButton.MouseEnter:Connect(function()
 	infoButton.BackgroundColor3 = Color3.fromRGB(70, 75, 90)
 	infoButton.TextColor3 = Color3.fromRGB(230, 230, 240)
@@ -1632,7 +1778,59 @@ end
 -- plugin has nothing to collect here.
 openConfigureUpload = function()
 	pcall(function()
-		Dialogs.showHelperApp(plugin, UI, { isRunning = uploader.isRunning })
+		Dialogs.showHelperApp(plugin, UI, {
+			getStatus = uploader.getStatus,
+			onStatus = function(helper)
+				if editor.applyUploaderState then editor.applyUploaderState(helper) end
+			end,
+		})
+	end)
+	-- The helper may have been started while its dialog was open. Re-check soon
+	-- so the main actions heal without requiring another failed click.
+	if editor and editor.refreshUploaderReadiness then
+		task.delay(1, editor.refreshUploaderReadiness)
+	end
+end
+
+-- Export readiness is a visible state, not a surprise discovered after the
+-- expensive full-resolution render. Save-only is first-class: Save stays
+-- available while Upload explains that Open Cloud setup is still needed.
+editor.refreshActionStates = function()
+	local captured = state.originalBuffer ~= nil
+	local helper = editor.uploaderState or { running = false, configured = false }
+	local canSave = captured and helper.running == true
+	local canUpload = canSave and helper.configured == true
+	savePngButton.AutoButtonColor = canSave
+	savePngButton.TextTransparency = if canSave then 0 else 0.5
+	uploadButton.AutoButtonColor = canUpload
+	uploadButton.TextTransparency = if canUpload then 0 else 0.5
+	if editor.recoveryRow then editor.recoveryRow.Visible = captured end
+end
+
+editor.applyUploaderState = function(helper)
+	editor.uploaderState = helper
+	if helper.running and helper.configured then
+			uploadSettingsBtn.Text = "Uploader ready  |  Settings"
+			uploadSettingsBtn.TextColor3 = Color3.fromRGB(120, 200, 130)
+	elseif helper.running then
+			uploadSettingsBtn.Text = "Uploader: Save only  |  Set up uploading"
+			uploadSettingsBtn.TextColor3 = Color3.fromRGB(120, 170, 220)
+	else
+			uploadSettingsBtn.Text = "Uploader offline  |  How to start"
+			uploadSettingsBtn.TextColor3 = Color3.fromRGB(210, 170, 90)
+	end
+	editor.refreshActionStates()
+end
+
+editor.refreshUploaderReadiness = function()
+	uploadSettingsBtn.Text = "Checking Uploader...  |  Settings"
+	uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
+	local token = {}
+	editor.uploaderStatusToken = token
+	task.spawn(function()
+		local helper = uploader.getStatus()
+		if editor.uploaderStatusToken ~= token then return end
+		editor.applyUploaderState(helper)
 	end)
 end
 
@@ -1693,9 +1891,9 @@ heightBox.FocusLost:Connect(function() readSizes(heightBox) end)
 
 local overlay = OverlayModule.create({ state = state, stroke = stroke })
 
--- Closing the widget triggers a full session reset (see editor.resetSession),
--- so we deliberately don't persist UI state anymore. saveSettings is kept on
--- the module only for the legacy load path on first install.
+-- Closing the widget only restores Studio state; the PixelForge session remains
+-- in memory until Start over or plugin unload. saveSettings remains only for
+-- legacy compatibility with settings written by older versions.
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	overlay.setActive(widget.Enabled)
 end)
@@ -1729,17 +1927,35 @@ end
 
 function refreshSelectionLabel()
 	if state.captureSource == "Whole view" then
-		selectionLabel.Text = "Whole view: aim the Studio camera, then Capture"
+		selectionLabel.Text = "Whole view: camera is ready to capture"
 		selectionLabel.TextColor3 = Color3.fromRGB(200, 210, 230)
+		if editor.quickCaptureButton then
+			editor.quickCaptureButton.Text = "Capture whole view"
+			editor.quickCaptureButton.AutoButtonColor = true
+			editor.quickCaptureButton.TextTransparency = 0
+		end
+		if editor.quickCaptureHint then editor.quickCaptureHint.Text = "Aim the Studio camera exactly as you want it, then capture." end
 		return
 	end
 	local m = getSelectedModel()
 	if m then
-		selectionLabel.Text = "Selected: " .. m.Name
+		selectionLabel.Text = "Selected: " .. m.Name .. "  -  ready to capture"
 		selectionLabel.TextColor3 = Color3.fromRGB(200, 220, 200)
+		if editor.quickCaptureButton then
+			editor.quickCaptureButton.Text = "Capture selected"
+			editor.quickCaptureButton.AutoButtonColor = true
+			editor.quickCaptureButton.TextTransparency = 0
+		end
+		if editor.quickCaptureHint then editor.quickCaptureHint.Text = "Use the viewport handles or a view recipe, then capture." end
 	else
-		selectionLabel.Text = "(select a Model or Part in the explorer)"
+		selectionLabel.Text = "Select a Model or Part in Explorer"
 		selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
+		if editor.quickCaptureButton then
+			editor.quickCaptureButton.Text = "Select something to capture"
+			editor.quickCaptureButton.AutoButtonColor = false
+			editor.quickCaptureButton.TextTransparency = 0.45
+		end
+		if editor.quickCaptureHint then editor.quickCaptureHint.Text = "PixelForge will frame a new selection automatically." end
 	end
 end
 Selection.SelectionChanged:Connect(refreshSelectionLabel)
@@ -1806,17 +2022,33 @@ local function orbitTargetCFrame(model: Model, v: any?): (CFrame, number, Vector
 	local dist = autoDist * v.orbitDistance
 	local yaw = math.rad(v.orbitYaw)
 	local pitch = math.rad(v.orbitPitch)
+	local roll = math.rad(v.orbitRoll or 0)
 	local cy, sy = math.cos(yaw), math.sin(yaw)
 	local cp, sp = math.cos(pitch), math.sin(pitch)
 	-- Offset from target: yaw rotates around +Y, pitch tilts up/down.
 	-- At yaw=0/pitch=0 the camera sits on +Z, looking toward -Z (toward model).
 	local offset = Vector3.new(cp * sy, sp, cp * cy) * dist
 	local basePos = center + offset
-	local baseCF = CFrame.lookAt(basePos, center, Vector3.yAxis)
+	local baseCF = CFrame.lookAt(basePos, center, Vector3.yAxis) * CFrame.Angles(0, 0, roll)
 	-- Pan slides both camera + target along the view's right/up axes by the
 	-- same vector, so rotation is preserved.
 	local shift = baseCF.RightVector * (v.panX * radius) + baseCF.UpVector * (v.panY * radius)
-	return CFrame.lookAt(basePos + shift, center + shift, Vector3.yAxis), dist, center, radius
+	return baseCF + shift, dist, center, radius
+end
+
+-- Frame tilt (deg) of the live camera measured against an upright frame with
+-- the same look direction. Returns nil at a (near-)vertical look, where the
+-- upright reference is undefined; callers keep their previous roll then.
+-- Shared by the deriveAngle fit and syncStateFromCamera so both camera→state
+-- inversions agree on roll.
+local function cameraRollDegrees(cam: Camera): number?
+	local look = cam.CFrame.LookVector
+	if math.abs(look:Dot(Vector3.yAxis)) >= 0.999 then return nil end
+	local uprightCF = CFrame.lookAt(cam.CFrame.Position, cam.CFrame.Position + look, Vector3.yAxis)
+	return math.clamp(math.deg(math.atan2(
+		cam.CFrame.RightVector:Dot(uprightCF.UpVector),
+		cam.CFrame.RightVector:Dot(uprightCF.RightVector)
+	)), ORBIT_YAW_MIN, ORBIT_YAW_MAX)
 end
 
 -- World-space corners of the geometry that actually RENDERS for `target`,
@@ -1871,7 +2103,7 @@ end
 local FIT_FILL = 0.98
 
 -- Solve for the orbit distance + pan that make `target` fill the capture area as
--- tightly as possible at the CURRENT yaw/pitch/fov (in `v`). Unlike the sphere
+-- tightly as possible at the CURRENT yaw/pitch/roll/fov (in `v`). Unlike the sphere
 -- framing in orbitTargetCFrame, this projects the target's visible geometry onto
 -- the view's right/up axes and fits that real 2D silhouette to the cropped icon
 -- rectangle, so long/flat/rounded models and non-square icons stop wasting space.
@@ -1884,12 +2116,13 @@ local function computeFitOrbit(target: Instance, v: any?, vpAR: number?): (numbe
 	local center, radius = getFramingTarget(target, v)
 	local pts = fitPoints(target, v)
 
-	-- View basis at this yaw/pitch, same convention as orbitTargetCFrame.
+	-- View basis at this yaw/pitch/roll, same convention as orbitTargetCFrame.
 	local yaw, pitch = math.rad(v.orbitYaw), math.rad(v.orbitPitch)
+	local roll = math.rad(v.orbitRoll or 0)
 	local cy, sy = math.cos(yaw), math.sin(yaw)
 	local cp, sp = math.cos(pitch), math.sin(pitch)
 	local offsetUnit = Vector3.new(cp * sy, sp, cp * cy)
-	local lookCF = CFrame.lookAt(center + offsetUnit, center, Vector3.yAxis)
+	local lookCF = CFrame.lookAt(center + offsetUnit, center, Vector3.yAxis) * CFrame.Angles(0, 0, roll)
 	local right, up, fwd = lookCF.RightVector, lookCF.UpVector, lookCF.LookVector
 
 	-- Pass 1: lateral extent of the visible corners, to find the silhouette centre.
@@ -1975,7 +2208,7 @@ local function applyOrbitTweened()
 end
 
 -- deriveAngle = true adopts the CURRENT Studio camera's viewpoint (the side it
--- looks from + its FOV) into the orbit yaw/pitch/fov before fitting, so an
+-- looks from + its roll/FOV) into the orbit yaw/pitch/roll/fov before fitting, so an
 -- auto-fit on selection keeps where the user was already looking and just
 -- dollies/zooms to centre the model (the shortest, smoothest move). The Center
 -- button passes nothing, so it keeps the user's chosen orbit angle untouched.
@@ -1990,29 +2223,31 @@ local function frameCameraOnSelection(deriveAngle: boolean?)
 
 	if deriveAngle then
 		-- Orbit yaw/pitch that reproduce the direction the camera currently sits
-		-- relative to the model, plus its FOV. orbitTargetCFrame then re-centres
-		-- on the model from that same direction.
+		-- relative to the model, plus its roll/FOV. orbitTargetCFrame then re-centres
+		-- on the model from that same direction and frame tilt.
 		local center = getFramingTarget(m)
 		local dir = cam.CFrame.Position - center
 		if dir.Magnitude < 1e-3 then dir = Vector3.zAxis end
 		dir = dir.Unit
 		state.orbitYaw = math.clamp(math.deg(math.atan2(dir.X, dir.Z)), ORBIT_YAW_MIN, ORBIT_YAW_MAX)
 		state.orbitPitch = math.clamp(math.deg(math.asin(math.clamp(dir.Y, -1, 1))), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
+		state.orbitRoll = cameraRollDegrees(cam) or state.orbitRoll
 		state.fov = math.clamp(cam.FieldOfView, FOV_MIN, FOV_MAX)
-		yawSlider.setValue(state.orbitYaw, false)
-		pitchSlider.setValue(state.orbitPitch, false)
-		fovSlider.setValue(state.fov, false)
+		cameraSliders.yaw.setValue(state.orbitYaw, false)
+		cameraSliders.pitch.setValue(state.orbitPitch, false)
+		cameraSliders.roll.setValue(state.orbitRoll, false)
+		cameraSliders.fov.setValue(state.fov, false)
 	end
 
 	-- Move the camera (distance + pan) so the whole model sits centred and nearly
 	-- fills the frame. With deriveAngle the angle/FOV were just set from the live
-	-- camera; without it, the user's chosen yaw/pitch/FOV are left untouched.
+	-- camera; without it, the user's chosen yaw/pitch/roll/FOV are left untouched.
 	local vp = cam.ViewportSize
 	local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
 	state.orbitDistance, state.panX, state.panY = computeFitOrbit(m, state, vpAR)
-	distanceSlider.setValue(state.orbitDistance, false)
-	panXSlider.setValue(state.panX, false)
-	panYSlider.setValue(state.panY, false)
+	cameraSliders.distance.setValue(state.orbitDistance, false)
+	cameraSliders.panX.setValue(state.panX, false)
+	cameraSliders.panY.setValue(state.panY, false)
 
 	local targetCFrame, distance, _, radius = orbitTargetCFrame(m)
 	cam.CameraType = Enum.CameraType.Scriptable
@@ -2032,6 +2267,152 @@ end
 -- Explicit closure (not a direct connect) so the button-click never passes
 -- arguments into deriveAngle. The Center button keeps the user's chosen angle.
 centerButton.MouseButton1Click:Connect(function() frameCameraOnSelection(false) end)
+
+-- =====================================================================
+-- Camera truth: state mirrors the LIVE camera, never the other way round.
+--
+-- The user can frame with Studio's own navigation (scroll/right-drag), which
+-- the orbit state used to know nothing about; anything that later re-applied
+-- the stale state (a slider nudge, dock reopen, selecting the model) silently
+-- snapped the camera away from the framing the user had set up, so the capture
+-- no longer matched the viewport. These helpers invert orbitTargetCFrame so
+-- manual camera moves flow INTO state (sliders, presets, capture) instead of
+-- being overwritten by it. Do-block keeps locals off the register budget.
+-- =====================================================================
+do
+	-- Derive orbit yaw/pitch/roll/fov/distance/pan from the live camera so the
+	-- sliders and every state-driven consumer match exactly what is on screen.
+	-- Never moves the camera. Values outside the slider ranges clamp (the
+	-- sliders show their nearest representable value) but the camera is left
+	-- alone, so capture stays what-you-see-is-what-you-get regardless.
+	editor.syncStateFromCamera = function(): boolean
+		local m = getSelectedModel()
+		local cam = Workspace.CurrentCamera
+		if not m or not cam then return false end
+		local center, radius = getFramingTarget(m, state)
+		if radius <= 0 then return false end
+		local look = cam.CFrame.LookVector
+		-- Distance along the view axis to the model's centre plane. Pan shifts
+		-- are perpendicular to the look vector, so they don't pollute this.
+		local dist = (center - cam.CFrame.Position):Dot(look)
+		if dist <= 1e-3 then return false end -- looking away from / inside the model
+
+		-- orbitTargetCFrame places the camera at center + offsetUnit * dist.
+		local offsetUnit = -look
+		local fov = math.clamp(cam.FieldOfView, FOV_MIN, FOV_MAX)
+		state.fov = fov
+		state.orbitYaw = math.clamp(math.deg(math.atan2(offsetUnit.X, offsetUnit.Z)), ORBIT_YAW_MIN, ORBIT_YAW_MAX)
+		state.orbitPitch = math.clamp(math.deg(math.asin(math.clamp(offsetUnit.Y, -1, 1))), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
+		state.orbitRoll = cameraRollDegrees(cam) or state.orbitRoll
+		local autoDist = (radius * FRAMING_MARGIN) / math.tan(math.rad(fov) / 2)
+		state.orbitDistance = math.clamp(dist / autoDist, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
+		-- Pan: the camera's displacement from the pure orbit position, measured
+		-- on the view's right/up axes (the inverse of orbitTargetCFrame's shift).
+		local shift = cam.CFrame.Position - center + look * dist
+		state.panX = math.clamp(shift:Dot(cam.CFrame.RightVector) / radius, PAN_MIN, PAN_MAX)
+		state.panY = math.clamp(shift:Dot(cam.CFrame.UpVector) / radius, PAN_MIN, PAN_MAX)
+
+		cameraSliders.fov.setValue(state.fov, false)
+		cameraSliders.yaw.setValue(state.orbitYaw, false)
+		cameraSliders.pitch.setValue(state.orbitPitch, false)
+		cameraSliders.roll.setValue(state.orbitRoll, false)
+		cameraSliders.distance.setValue(state.orbitDistance, false)
+		cameraSliders.panX.setValue(state.panX, false)
+		cameraSliders.panY.setValue(state.panY, false)
+		return true
+	end
+
+	-- Fit-or-adopt: the non-destructive replacement for blind auto-fit on
+	-- selection. If the user is already looking at the model (its centre
+	-- projects on screen), their framing wins and is adopted into state; only
+	-- a genuinely off-screen selection moves the camera. The Center button and
+	-- the framing recipes still auto-fit explicitly.
+	editor.fitOrAdopt = function(m: Instance)
+		local cam = Workspace.CurrentCamera
+		if cam then
+			local center, radius = getFramingTarget(m, state)
+			local _, onScreen = cam:WorldToViewportPoint(center)
+			-- "Already framed" needs more than the centre being on screen: a
+			-- model that projects tiny (user hasn't framed it, it just happens
+			-- to be visible in the distance) should still auto-fit. Compare its
+			-- projected radius against the viewport height.
+			local dist = (center - cam.CFrame.Position):Dot(cam.CFrame.LookVector)
+			local frameFrac = 0
+			if onScreen and dist > 1e-3 then
+				frameFrac = radius / (dist * math.tan(math.rad(cam.FieldOfView) / 2))
+			end
+			if frameFrac >= 0.15 and editor.syncStateFromCamera() then
+				setStatus(string.format("Kept your framing of '%s' (Center camera re-fits it).", m.Name))
+				return
+			end
+		end
+		frameCameraOnSelection(true)
+	end
+
+	-- Keep the sliders live while the user navigates with Studio's own camera
+	-- controls. Throttled; paused while one of our own tweens is flying so a
+	-- preset/centre tween doesn't churn the sliders mid-flight. Re-deriving
+	-- after our own applyOrbit is a harmless no-op (state round-trips).
+	local sinceSync = 0
+	local lastCF: CFrame? = nil
+	local lastFov = -1
+	RunService.RenderStepped:Connect(function(dt: number)
+		sinceSync += dt
+		if sinceSync < 0.2 then return end
+		sinceSync = 0
+		if not widget.Enabled then return end
+		if state.captureSource ~= "Selected model" then return end
+		if activeCameraTween then return end
+		if RunService:IsRunning() then return end
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		if cam.CFrame == lastCF and cam.FieldOfView == lastFov then return end
+		lastCF = cam.CFrame
+		lastFov = cam.FieldOfView
+		editor.syncStateFromCamera()
+	end)
+end
+
+-- Starter framing recipes remove the blank-canvas problem for new users while
+-- remaining ordinary camera values that can be refined, saved, or batched.
+do
+	local row = Instance.new("Frame")
+	row.Name = "ViewRecipes"
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, 0, 0, 28)
+	row.LayoutOrder = 3
+	row.Parent = cameraSection
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.Padding = UDim.new(0, 4)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = row
+	local recipes = {
+		-- Roblox's conventional model/Part front faces -Z, so a front-facing
+		-- camera sits on the -Z side (yaw 180), not at this orbit system's
+		-- yaw-zero +Z position. Positive pitch places the camera above.
+		{ "Front", 180, 0, 0 },
+		{ "3/4", 145, 15, 0 },
+		{ "Top", 180, 65, 0 },
+		{ "Tilt", 150, 12, -8 },
+	}
+	for i, recipe in recipes do
+		local button = makeButton(recipe[1], row)
+		button.LayoutOrder = i
+		button.Size = UDim2.new(0.25, -3, 1, 0)
+		button.TextSize = 11
+		button.BackgroundColor3 = Color3.fromRGB(55, 67, 82)
+		button.MouseButton1Click:Connect(function()
+			state.orbitYaw = recipe[2]
+			state.orbitPitch = recipe[3]
+			state.orbitRoll = recipe[4]
+			cameraSliders.yaw.setValue(state.orbitYaw, false)
+			cameraSliders.pitch.setValue(state.orbitPitch, false)
+			cameraSliders.roll.setValue(state.orbitRoll, false)
+			frameCameraOnSelection(false)
+		end)
+	end
+end
 
 -- Capture-mode segmented control + auto-fit-on-selection. Kept in a do-block so
 -- its UI locals stay out of the main chunk's register budget, and placed here so
@@ -2091,7 +2472,7 @@ do
 			local m = getSelectedModel()
 			if m then
 				state.lastFitTarget = m
-				frameCameraOnSelection(true)
+				editor.fitOrAdopt(m)
 			end
 		end
 	end
@@ -2119,7 +2500,9 @@ do
 		-- let the restore re-trigger a fit and wipe the user's manual framing.
 		if not m or m == state.lastFitTarget then return end
 		state.lastFitTarget = m
-		frameCameraOnSelection(true)
+		-- Non-destructive: adopt the user's current framing when the model is
+		-- already in shot; only auto-fit a selection that is off screen.
+		editor.fitOrAdopt(m)
 	end)
 end
 
@@ -2138,13 +2521,13 @@ overlay.bindFraming({
 	setPan = function(x, y)
 		state.panX = math.clamp(x, PAN_MIN, PAN_MAX)
 		state.panY = math.clamp(y, PAN_MIN, PAN_MAX)
-		panXSlider.setValue(state.panX, false)
-		panYSlider.setValue(state.panY, false)
+		cameraSliders.panX.setValue(state.panX, false)
+		cameraSliders.panY.setValue(state.panY, false)
 		applyOrbit()
 	end,
 	setDistance = function(d)
 		state.orbitDistance = math.clamp(d, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
-		distanceSlider.setValue(state.orbitDistance, false)
+		cameraSliders.distance.setValue(state.orbitDistance, false)
 		applyOrbit()
 	end,
 	-- Drag-to-orbit from the viewport edge grips: spin the camera around the
@@ -2153,11 +2536,39 @@ overlay.bindFraming({
 	setOrbit = function(yaw, pitch)
 		state.orbitYaw = math.clamp(yaw, ORBIT_YAW_MIN, ORBIT_YAW_MAX)
 		state.orbitPitch = math.clamp(pitch, ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
-		yawSlider.setValue(state.orbitYaw, false)
-		pitchSlider.setValue(state.orbitPitch, false)
+		cameraSliders.yaw.setValue(state.orbitYaw, false)
+		cameraSliders.pitch.setValue(state.orbitPitch, false)
 		applyOrbit()
 	end,
 })
+
+-- Preserve the live whole-view camera across a harmless dock close. Selected-
+-- model framing already lives in state, so reopening simply reapplies it.
+editor.rememberCamera = function()
+	if state.captureSource ~= "Whole view" then return end
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	editor.sessionCameraCFrame = cam.CFrame
+	editor.sessionCameraFov = cam.FieldOfView
+end
+editor.resumeCamera = function()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	if state.captureSource == "Whole view" and editor.sessionCameraCFrame then
+		-- Reposition, then hand the camera straight back to Studio: Whole view
+		-- is the free-camera workflow, and leaving it Scriptable here locks out
+		-- right-drag/WASD until the user flips modes.
+		cam.CFrame = editor.sessionCameraCFrame
+		cam.FieldOfView = editor.sessionCameraFov or state.fov
+		cam.CameraType = Enum.CameraType.Custom
+	elseif state.captureSource == "Selected model" and getSelectedModel() then
+		-- Reapply the framing the user left off with. The camera-sync watcher
+		-- keeps state mirroring the live camera while the dock is open, so this
+		-- restores their last-seen framing (dock close reverts the camera via
+		-- the Studio snapshot; adopting THAT camera here would wipe the session).
+		applyOrbit()
+	end
+end
 
 -- =====================================================================
 -- Presets: populate the Presets section UI.
@@ -2346,6 +2757,7 @@ applyPreset = function(p)
 	state.fov = v.fov
 	state.orbitYaw = v.orbitYaw
 	state.orbitPitch = v.orbitPitch
+	state.orbitRoll = v.orbitRoll
 	state.orbitDistance = v.orbitDistance
 	state.panX = v.panX
 	state.panY = v.panY
@@ -2367,12 +2779,13 @@ applyPreset = function(p)
 	widthBox.Text = tostring(state.iconWidth)
 	heightBox.Text = tostring(state.iconHeight)
 	aspectCycle.setValue(state.aspectRatio, false)
-	fovSlider.setValue(state.fov, false)
-	yawSlider.setValue(state.orbitYaw, false)
-	pitchSlider.setValue(state.orbitPitch, false)
-	distanceSlider.setValue(state.orbitDistance, false)
-	panXSlider.setValue(state.panX, false)
-	panYSlider.setValue(state.panY, false)
+	cameraSliders.fov.setValue(state.fov, false)
+	cameraSliders.yaw.setValue(state.orbitYaw, false)
+	cameraSliders.pitch.setValue(state.orbitPitch, false)
+	cameraSliders.roll.setValue(state.orbitRoll, false)
+	cameraSliders.distance.setValue(state.orbitDistance, false)
+	cameraSliders.panX.setValue(state.panX, false)
+	cameraSliders.panY.setValue(state.panY, false)
 	targetCycle.setValue(state.centerMode, false)
 	-- targetCycle's onChange normally toggles customRow + applies orbit; mirror
 	-- the visibility bit here since we passed silent=false.
@@ -2619,7 +3032,7 @@ applyScene = function(p)
 	widthBox.Text = tostring(state.iconWidth)
 	heightBox.Text = tostring(state.iconHeight)
 	aspectCycle.setValue(state.aspectRatio, false)
-	fovSlider.setValue(state.fov, false)
+	cameraSliders.fov.setValue(state.fov, false)
 	editor.hueSlider.setValue(state.hueShift, false)
 	editor.satSlider.setValue(state.saturation, false)
 	editor.brSlider.setValue(state.brightness, false)
@@ -2702,6 +3115,10 @@ local captureCtl = CaptureModule.create({
 	-- Roblox does not allow; we explain the editor-only workflow instead.
 	onPlaytestBlocked = function()
 		Dialogs.showPlaytestCapture(plugin, UI)
+	end,
+	onCaptureReady = function()
+		if editor.refreshActionStates then editor.refreshActionStates() end
+		if editor.refreshUploaderReadiness then editor.refreshUploaderReadiness() end
 	end,
 })
 
@@ -2866,6 +3283,11 @@ do
 		local OUTPUT_OPTS = { "Save locally", "Upload to Roblox", "Both" }
 		local NAMING_OPTS = { "Model name", "Parent name", "Custom" }
 		local customFormat = "{name}"
+		-- Uploader detection must never block construction of this dock. Offline
+		-- localhost requests can take seconds to fail, so setup renders first and
+		-- an async check updates this cached state + its banner afterward.
+		local helperState: any = nil
+		local helperUiToken = 0
 
 		local function gatherTargets(roots)
 			local out, seen = {}, {}
@@ -2970,10 +3392,21 @@ do
 			if not preset then setStatus("Choose a preset.", true); return end
 			if #sources == 0 then setStatus("Pick models first.", true); return end
 			if exportName == "" then setStatus("Name the export.", true); return end
-			if not uploader.isRunning() then setStatus("Start the PixelForge Uploader first.", true); return end
-
 			local doSave = outputMode == "Save locally" or outputMode == "Both"
 			local doUpload = outputMode == "Upload to Roblox" or outputMode == "Both"
+			-- Re-probe the Uploader NOW rather than trusting the setup-time
+			-- snapshot: it can be minutes old, and starting a long batch against
+			-- a helper that has since died would fail every item instead of
+			-- being blocked up front. getStatus yields this thread; the status
+			-- line renders while it runs.
+			setStatus("Checking the PixelForge Uploader…")
+			local helper = uploader.getStatus()
+			helperState = helper
+			if not helper.running then setStatus("Start the PixelForge Uploader first.", true); return end
+			if doUpload and not helper.configured then
+				setStatus("The Uploader is in Save-only mode. Set up Roblox uploading or choose Save locally.", true)
+				return
+			end
 
 			batchRunning = true; batchCancel = false
 			clearCnt()
@@ -3492,15 +3925,50 @@ do
 
 		buildSetup = function()
 			clearCnt(); batchCancel = false
-			if not uploader.isRunning() then
-				local sec = bui.makeSection("Uploader required", cnt, 0)
-				local w = bui.makeLabel("Batch Export needs the PixelForge Uploader running.", sec)
-				w.TextWrapped = true; w.TextColor3 = Color3.fromRGB(235, 200, 140); w.Size = UDim2.new(1, 0, 0, 30)
-				local ob = bui.makeButton("How to start it", sec, Color3.fromRGB(120, 100, 60))
-				ob.MouseButton1Click:Connect(openConfigureUpload)
-				local rc = bui.makeButton("I started it, re-check", sec, Color3.fromRGB(70, 100, 130))
-				rc.MouseButton1Click:Connect(buildSetup)
+			local helperSec = bui.makeSection("Uploader", cnt, 0)
+			local helperLabel = bui.makeLabel("Checking Uploader in the background...", helperSec)
+			helperLabel.TextWrapped = true; helperLabel.Size = UDim2.new(1, 0, 0, 44)
+			local helperSetup = bui.makeButton("Uploader setup help", helperSec, Color3.fromRGB(120, 100, 60))
+			helperSetup.Visible = false
+			helperSetup.MouseButton1Click:Connect(openConfigureUpload)
+			local helperRetry = bui.makeButton("I started it, re-check", helperSec, Color3.fromRGB(70, 100, 130))
+			helperRetry.Visible = false
+			local function showHelper(helper)
+				helperState = helper
+				if helper.running and helper.configured then
+					helperSec.Visible = false
+				elseif helper.running then
+					helperSec.Visible = true
+					helperLabel.Text = "Uploader is running in Save-only mode. Local PNG batches are ready; set up uploading before choosing Upload or Both."
+					helperLabel.TextColor3 = Color3.fromRGB(150, 195, 230)
+					helperSetup.Visible = true
+					helperRetry.Visible = true
+				else
+					helperSec.Visible = true
+					helperLabel.Text = "Batch Export needs the PixelForge Uploader running. The rest of setup is ready while you start it."
+					helperLabel.TextColor3 = Color3.fromRGB(235, 200, 140)
+					helperSetup.Visible = true
+					helperRetry.Visible = true
+				end
 			end
+			local function checkHelper()
+				helperUiToken += 1
+				local token = helperUiToken
+				helperSec.Visible = true
+				helperLabel.Text = "Checking Uploader in the background..."
+				helperLabel.TextColor3 = Color3.fromRGB(170, 175, 190)
+				helperSetup.Visible = false
+				helperRetry.Visible = false
+				task.spawn(function()
+					local helper = uploader.getStatus()
+					task.defer(function()
+						if token ~= helperUiToken or not helperSec.Parent then return end
+						showHelper(helper)
+					end)
+				end)
+			end
+			helperRetry.MouseButton1Click:Connect(checkHelper)
+			if helperState then showHelper(helperState) else checkHelper() end
 			local refreshNaming = nil
 			local srcSec = bui.makeSection("Models", cnt, 1)
 			local srcLbl = bui.makeLabel("Select a folder or models in Explorer, then click below.", srcSec)
@@ -3672,7 +4140,10 @@ end
 -- widgets, gizmos from non-PixelForge tools, Studio chrome) end up in the
 -- screenshot, and PixelForge can't hide those automatically. Dialog UI lives
 -- in src/Dialogs.luau; we just gate on the persisted "already shown" flag.
-captureButton.MouseButton1Click:Connect(function()
+editor.requestCapture = function()
+	-- Move to the result surface immediately so progress and any recovery copy
+	-- are visible whether capture started from Frame, Retake, or a shortcut.
+	setActiveTab("Capture")
 	local captureWarningKey = SETTING_PREFIX .. "CaptureWarningShown"
 	local ok, shown = pcall(function() return plugin:GetSetting(captureWarningKey) end)
 	if ok and shown then
@@ -3682,7 +4153,10 @@ captureButton.MouseButton1Click:Connect(function()
 			task.spawn(captureCtl.run)
 		end)
 	end
-end)
+end
+captureButton.MouseButton1Click:Connect(editor.requestCapture)
+editor.quickCaptureButton.MouseButton1Click:Connect(editor.requestCapture)
+editor.retakeButton.MouseButton1Click:Connect(editor.requestCapture)
 
 -- =====================================================================
 -- Upload to Roblox
@@ -3696,14 +4170,29 @@ end)
 
 uploadButton.MouseButton1Click:Connect(function()
 	if not state.originalBuffer then
-		setStatus("Nothing to upload. Capture first.", true)
+		setStatus("Capture an icon first, then Upload to Roblox.", true)
 		return
 	end
 	uploadButton.AutoButtonColor = false
 	uploadButton.Text = "Uploading..."
-	setStatus("Rendering final…")
+	-- Readiness check runs async: the localhost probe can take seconds to fail
+	-- when the Uploader is offline, and blocking the click handler on it makes
+	-- the button look dead.
+	setStatus("Checking the Uploader…")
 
 	task.spawn(function()
+		local readiness = uploader.getStatus()
+		editor.applyUploaderState(readiness)
+		if not readiness.running or not readiness.configured then
+			uploadButton.AutoButtonColor = true
+			uploadButton.Text = "Upload to Roblox"
+			setStatus(if not readiness.running
+				then "Uploader offline. Click 'How to start' below, run the command, then try again."
+				else "Uploader is in Save-only mode. Open its settings to add Roblox uploading.", true)
+			if openConfigureUpload then openConfigureUpload() end
+			return
+		end
+		setStatus("Rendering final…")
 		-- Bake edits into a fresh full-resolution buffer. This is the only
 		-- place we pay the full-res HSV+outline cost; the live preview worked
 		-- on a downsampled buffer for speed.
@@ -3719,8 +4208,8 @@ uploadButton.MouseButton1Click:Connect(function()
 		local assetName = if model then model.Name else "Icon"
 
 		local function finishUI()
-			uploadButton.AutoButtonColor = true
 			uploadButton.Text = "Upload to Roblox"
+			editor.refreshActionStates()
 		end
 
 		-- assetId is what the user copies into ImageLabel.Image (the Image
@@ -3738,29 +4227,19 @@ uploadButton.MouseButton1Click:Connect(function()
 			pcall(function() library.addItem(assetId, assetName, nil, decalId) end)
 		end
 
-		-- Path 1: the local Uploader. Send the raw pixels; it encodes the PNG
-		-- and uploads. Used whenever the Uploader is running.
-		if uploader.isRunning() then
-			setStatus("Uploading via the PixelForge Uploader…")
-			local ok, imageIdOrErr, decalId = uploader.upload(buffer.tostring(finalBuf), {
-				width = fullW,
-				height = fullH,
-				name = assetName,
-			})
-			if not ok then
-				finishUI()
-				setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
-				return
-			end
-			onSuccess(imageIdOrErr, "the PixelForge Uploader", decalId)
+		setStatus("Uploading via the PixelForge Uploader…")
+		local ok, imageIdOrErr, decalId = uploader.upload(buffer.tostring(finalBuf), {
+			width = fullW,
+			height = fullH,
+			name = assetName,
+		})
+		if not ok then
+			finishUI()
+			setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
+			editor.refreshUploaderReadiness()
 			return
 		end
-
-		-- Not running: the plugin can't upload on its own, so it only ever goes
-		-- through the local Uploader. Direct the user to start it (Upload
-		-- settings has the one-line command + a live "is it running?" check).
-		finishUI()
-		setStatus("Start the PixelForge Uploader to upload (see Upload settings below), then try again.", true)
+		onSuccess(imageIdOrErr, "the PixelForge Uploader", decalId)
 	end)
 end)
 
@@ -3773,19 +4252,30 @@ end)
 -- (same as the Upload button); there is no in-Studio fallback.
 -- =====================================================================
 
-savePngButton.MouseButton1Click:Connect(function()
+editor.requestSave = function()
 	if not state.originalBuffer then
-		setStatus("Nothing to save. Capture first.", true)
+		setStatus("Capture an icon first, then Save PNG.", true)
 		return
 	end
-
 	savePngButton.AutoButtonColor = false
-	setStatus("Rendering final…")
+	-- Async readiness check, same reasoning as Upload: an offline localhost
+	-- probe can take seconds to fail and must not freeze the click handler.
+	setStatus("Checking the Uploader…")
 
 	task.spawn(function()
 		local function finishUI()
-			savePngButton.AutoButtonColor = true
+			editor.refreshActionStates()
 		end
+
+		local readiness = uploader.getStatus()
+		editor.applyUploaderState(readiness)
+		if not readiness.running then
+			finishUI()
+			setStatus("Uploader offline. Start it to save PNG files, then try again.", true)
+			if openConfigureUpload then openConfigureUpload() end
+			return
+		end
+		setStatus("Rendering final…")
 
 		local finalBuf, fullW, fullH = editor.buildFullResBuffer()
 		if not finalBuf then
@@ -3797,38 +4287,55 @@ savePngButton.MouseButton1Click:Connect(function()
 		local model = getSelectedModel()
 		local assetName = if model then model.Name else "Icon"
 
-		-- Path 1: Uploader running -> save a clean PNG via the server.
-		if uploader.isRunning() then
-			local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
-				width = fullW,
-				height = fullH,
-				name = assetName,
-			})
-			finishUI()
-			if not ok then
-				setStatus("Save failed: " .. tostring(pathOrErr), true)
-				return
-			end
-			setStatus("Saved PNG to " .. tostring(pathOrErr))
+		local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
+			width = fullW,
+			height = fullH,
+			name = assetName,
+		})
+		finishUI()
+		if not ok then
+			setStatus("Save failed: " .. tostring(pathOrErr), true)
+			editor.refreshUploaderReadiness()
 			return
 		end
-
-		-- No Uploader: a plugin can't write files itself, so saving needs it.
-		-- Point the user at Upload settings, exactly like the Upload button.
-		finishUI()
-		setStatus("Saving a PNG needs the PixelForge Uploader. Open Upload settings to start it.", true)
-		if openConfigureUpload then openConfigureUpload() end
+		setStatus("Saved PNG to " .. tostring(pathOrErr))
 	end)
-end)
+end
+savePngButton.MouseButton1Click:Connect(editor.requestSave)
+
+-- Bindable Studio actions for repeat workflows. Users can assign their own
+-- keys in Studio's shortcut settings; no global default is imposed.
+do
+	local captureAction = plugin:CreatePluginAction(
+		"PixelForgeCaptureCurrent",
+		"PixelForge: Capture current view",
+		"Capture the selected model or whole view using the current PixelForge setup",
+		"rbxassetid://104092215497580",
+		true
+	)
+	captureAction.Triggered:Connect(editor.requestCapture)
+	local frameAction = plugin:CreatePluginAction(
+		"PixelForgeFrameSelection",
+		"PixelForge: Frame selection",
+		"Center and fit the selected Model or Part using the current camera angle",
+		"rbxassetid://104092215497580",
+		true
+	)
+	frameAction.Triggered:Connect(function() frameCameraOnSelection(false) end)
+	local saveAction = plugin:CreatePluginAction(
+		"PixelForgeSaveLastPng",
+		"PixelForge: Save last PNG",
+		"Save the most recent PixelForge capture through the local Uploader",
+		"rbxassetid://104092215497580",
+		true
+	)
+	saveAction.Triggered:Connect(editor.requestSave)
+end
 
 -- =====================================================================
--- Session reset
---
--- Closing the widget is treated as "end of session": every piece of in-memory
--- state, every cached EditableImage, and every persisted UI setting is
--- thrown away so the next time the user opens the plugin it behaves like a
--- fresh install. The single exception is user-authored data: saved presets
--- and the first-run dialog flags are preserved.
+-- Explicit "Start over" reset. Closing the widget intentionally does NOT call
+-- this anymore; it merely restores Studio's camera and preserves the work.
+-- User-authored presets and onboarding flags always survive this reset.
 -- =====================================================================
 
 editor.resetSession = function()
@@ -3837,7 +4344,7 @@ editor.resetSession = function()
 	-- `WelcomeShown`, or `CaptureWarningShown`). Defined inside the
 	-- function rather than at file scope to spare a main-chunk local slot.
 	local RESET_SETTING_KEYS = {
-		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch",
+		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch", "orbitRoll",
 		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
 		"backgroundMode", "keyA", "keyB", "solidBg",
 	}
@@ -3866,6 +4373,7 @@ editor.resetSession = function()
 	state.fov = DEFAULT_FOV
 	state.orbitYaw = DEFAULT_ORBIT_YAW
 	state.orbitPitch = DEFAULT_ORBIT_PITCH
+	state.orbitRoll = DEFAULT_ORBIT_ROLL
 	state.orbitDistance = DEFAULT_ORBIT_DISTANCE
 	state.panX = DEFAULT_PAN_X
 	state.panY = DEFAULT_PAN_Y
@@ -3882,6 +4390,10 @@ editor.resetSession = function()
 	state.outlineThickness = 0
 	state.outlineColor = Color3.fromRGB(0, 0, 0)
 	state.outlineOpacity = 1.0
+	state.captureSource = "Selected model"
+	state.lastFitTarget = nil
+	editor.sessionCameraCFrame = nil
+	editor.sessionCameraFov = nil
 
 	-- 3. Resync UI controls without firing onChange (state is already where
 	-- we want it). pcall around the slider table accesses so a half-built
@@ -3890,13 +4402,16 @@ editor.resetSession = function()
 		widthBox.Text = tostring(state.iconWidth)
 		heightBox.Text = tostring(state.iconHeight)
 		aspectCycle.setValue(state.aspectRatio, false)
-		fovSlider.setValue(state.fov, false)
-		yawSlider.setValue(state.orbitYaw, false)
-		pitchSlider.setValue(state.orbitPitch, false)
-		distanceSlider.setValue(state.orbitDistance, false)
-		panXSlider.setValue(state.panX, false)
-		panYSlider.setValue(state.panY, false)
+		cameraSliders.fov.setValue(state.fov, false)
+		cameraSliders.yaw.setValue(state.orbitYaw, false)
+		cameraSliders.pitch.setValue(state.orbitPitch, false)
+		cameraSliders.roll.setValue(state.orbitRoll, false)
+		cameraSliders.distance.setValue(state.orbitDistance, false)
+		cameraSliders.panX.setValue(state.panX, false)
+		cameraSliders.panY.setValue(state.panY, false)
 		targetCycle.setValue(state.centerMode, false)
+		cameraSliders.advanced.Visible = false
+		cameraSliders.advancedToggle.Text = "Advanced camera  >"
 		if customRow then customRow.Visible = (state.centerMode == "Custom") end
 		updateCustomLabel()
 		setKeyA(state.keyA, true)
@@ -3917,18 +4432,27 @@ editor.resetSession = function()
 	-- the preview image goes blank, the upload button greys out, and any
 	-- previously-uploaded asset id is forgotten.
 	editor.section.Visible = false
+	if editor.setAdjustExpanded then editor.setAdjustExpanded(false) end
 	previewImage.ImageContent = Content.none
-	uploadButton.AutoButtonColor = false
-	uploadButton.TextTransparency = 0.5
+	captureButton.Text = "Capture now"
+	if editor.recoveryRow then editor.recoveryRow.Visible = false end
 	setResult(nil) -- hides the result card + clears the id box
+	if editor.refreshPreviewDisplay then editor.refreshPreviewDisplay() end
+	if editor.refreshActionStates then editor.refreshActionStates() end
 
 	-- 5. Wipe persisted plugin settings (presets and onboarding flags survive).
 	for _, k in RESET_SETTING_KEYS do
 		pcall(function() plugin:SetSetting(SETTING_PREFIX .. k, nil) end)
 	end
 
-	setStatus("Ready. Select a model and click 'Center camera on selection'.")
+	setActiveTab("Setup")
+	if editor.applyCaptureMode then editor.applyCaptureMode("Selected model") end
+	refreshSelectionLabel()
+	if getSelectedModel() then frameCameraOnSelection(true) end
+	setStatus("Ready. Select a Model or Part; PixelForge will frame it automatically.")
 end
+
+editor.startOverButton.MouseButton1Click:Connect(editor.resetSession)
 
 -- =====================================================================
 -- Cleanup
@@ -3996,4 +4520,5 @@ do
 	end
 end
 
-setStatus("Ready. Select a model and click 'Center camera on selection'.")
+setStatus("Ready. Select a Model or Part; PixelForge will frame it automatically.")
+editor.refreshActionStates()

@@ -451,6 +451,9 @@ function Capture.create(deps)
 	-- supported; Roblox blocks reading the screen at runtime) so the entry point
 	-- can explain the editor-only workflow.
 	local onPlaytestBlocked = deps.onPlaytestBlocked
+	-- Optional UI hook: refresh action readiness/recovery controls once a valid
+	-- capture and both preview images exist.
+	local onCaptureReady = deps.onCaptureReady
 
 	-- On load, repair anything a previously crashed/force-closed capture left in
 	-- the scene (parked Atmosphere/ColorCorrection, stray fog plane or grading).
@@ -623,6 +626,14 @@ function Capture.create(deps)
 			setStatus("Select a Model or Part first.", true)
 			return
 		end
+		if model and not model:IsDescendantOf(Workspace) then
+			setStatus("Move the selected Model or Part into Workspace so the camera can see it, then capture again.", true)
+			return
+		end
+		if model and model:IsA("Model") and not model:FindFirstChildWhichIsA("BasePart", true) then
+			setStatus("The selected Model has no Parts to frame. Add a BasePart or select a visible Part directly.", true)
+			return
+		end
 		captureButton.AutoButtonColor = false
 		captureButton.Text = "Capturing..."
 
@@ -641,7 +652,7 @@ function Capture.create(deps)
 		})
 
 		captureButton.AutoButtonColor = true
-		captureButton.Text = "Capture"
+		captureButton.Text = "Capture now"
 
 		if not capturedBuf then
 			setStatus("Capture failed: " .. tostring(err), true)
@@ -689,6 +700,7 @@ function Capture.create(deps)
 		end
 
 		previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
+		if editor.refreshPreviewDisplay then editor.refreshPreviewDisplay() end
 
 		editor.section.Visible = true
 		local hasEdits = state.hueShift ~= 0 or state.saturation ~= 0
@@ -702,6 +714,8 @@ function Capture.create(deps)
 
 		uploadButton.AutoButtonColor = true
 		uploadButton.TextTransparency = 0
+		captureButton.Text = "Retake"
+		if onCaptureReady then onCaptureReady() end
 		setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
 	end
 
@@ -716,7 +730,7 @@ function Capture.create(deps)
 		capturing = false
 		if not ok then
 			captureButton.AutoButtonColor = true
-			captureButton.Text = "Capture"
+			captureButton.Text = "Capture now"
 			setStatus("Capture error: " .. tostring(err), true)
 		end
 	end

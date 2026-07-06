@@ -52,6 +52,41 @@ local function makeButton(text: string, parent: Instance, color: Color3?)
 	return b
 end
 
+-- Lightweight hover help for controls whose purpose is not obvious from their
+-- label alone. The tooltip stays local to the control so it works in every
+-- DockWidget without another global overlay or lifecycle dependency.
+local function addTooltip(target: GuiObject, text: string)
+	local tip = Instance.new("TextLabel")
+	tip.Name = "Tooltip"
+	tip.Visible = false
+	tip.Active = false
+	tip.BackgroundColor3 = Color3.fromRGB(18, 20, 25)
+	tip.BackgroundTransparency = 0.04
+	tip.BorderSizePixel = 0
+	tip.TextColor3 = Color3.fromRGB(235, 235, 242)
+	tip.Font = Enum.Font.Gotham
+	tip.TextSize = 11
+	tip.TextWrapped = true
+	tip.TextXAlignment = Enum.TextXAlignment.Left
+	tip.TextYAlignment = Enum.TextYAlignment.Top
+	tip.AnchorPoint = Vector2.new(0.5, 0)
+	tip.Position = UDim2.new(0.5, 0, 1, 6)
+	tip.Size = UDim2.new(0, 220, 0, 0)
+	tip.AutomaticSize = Enum.AutomaticSize.Y
+	tip.ZIndex = 100
+	corner(tip, 4)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 7)
+	pad.PaddingBottom = UDim.new(0, 7)
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+	pad.Parent = tip
+	tip.Parent = target
+	target.MouseEnter:Connect(function() tip.Visible = true end)
+	target.MouseLeave:Connect(function() tip.Visible = false end)
+	return tip
+end
+
 -- Decorate a button with an icon glyph on the left edge. UIPadding pushes the
 -- button's text right so it doesn't overlap the icon (text remains centered
 -- inside the padded area). The icon itself is a child of the button so it
@@ -419,6 +454,7 @@ local UI = {
 	stroke = stroke,
 	makeLabel = makeLabel,
 	makeButton = makeButton,
+	addTooltip = addTooltip,
 	addLeftIcon = addLeftIcon,
 	makeTextBox = makeTextBox,
 	makeSection = makeSection,

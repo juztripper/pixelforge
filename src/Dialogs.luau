@@ -297,7 +297,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	title.TextColor3 = Color3.fromRGB(240, 240, 240)
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
-	title.Text = "Thank you for purchasing PixelForge!"
+	title.Text = "Create your first icon"
 	title.Size = UDim2.new(1, 0, 0, 0)
 	title.AutomaticSize = Enum.AutomaticSize.Y
 	title.LayoutOrder = 1
@@ -310,7 +310,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	subtitle.TextColor3 = Color3.fromRGB(180, 180, 200)
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
-	subtitle.Text = "We hope you enjoy creating icons with it."
+	subtitle.Text = "The fast path takes three steps and needs no setup."
 	subtitle.Size = UDim2.new(1, 0, 0, 0)
 	subtitle.AutomaticSize = Enum.AutomaticSize.Y
 	subtitle.LayoutOrder = 2
@@ -345,7 +345,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 	heading.TextXAlignment = Enum.TextXAlignment.Left
 	heading.TextWrapped = true
-	heading.Text = "Optional, but highly recommended: the Uploader"
+	heading.Text = "1. Select   2. Frame   3. Capture"
 	heading.Size = UDim2.new(1, 0, 0, 0)
 	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.Parent = card
@@ -358,7 +358,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Capturing and editing work right away. You don't need anything else to use PixelForge.\n\nFor the best experience we strongly recommend the free PixelForge Uploader: one click sends a finished icon straight to Roblox, or saves a clean PNG, with nothing left behind. It runs with one command (see Upload settings; needs Node.js) and asks for your Open Cloud key just once.\n\nNo Uploader? You can still save icons as files with a couple of manual steps."
+	body.Text = "Select a Model or Part in Explorer. PixelForge frames it automatically; use the viewport handles or a view recipe if you want another angle. Then click Capture selected.\n\nCapturing and editing work immediately. Saving a PNG or uploading to Roblox uses the optional local PixelForge Uploader, which you can set up when you first need either action."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -376,16 +376,16 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	rowList.SortOrder = Enum.SortOrder.LayoutOrder
 	rowList.Parent = row
 
-	local laterBtn = makeButton("Maybe later", row)
+	local laterBtn = makeButton("Start creating", row)
 	laterBtn.LayoutOrder = 1
-	laterBtn.Size = UDim2.new(0, 120, 0, 36)
+	laterBtn.Size = UDim2.new(0, 140, 0, 36)
 	laterBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
 
-	local setupBtn = makeButton("Open upload settings", row)
+	local setupBtn = makeButton("Set up Uploader (optional)", row)
 	setupBtn.LayoutOrder = 2
-	setupBtn.Size = UDim2.new(0, 200, 0, 36)
+	setupBtn.Size = UDim2.new(0, 220, 0, 36)
 	setupBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	setupBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
@@ -818,8 +818,9 @@ local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 -- The single upload-setup dialog: explains the local Uploader, shows the
 -- `npx` command to run, and a live "is it running?" check. All upload config
 -- (API key, creator) lives in the Uploader itself, so there's nothing to fill
--- in here. `opts.isRunning` (optional) pings it for the status indicator.
-function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }?)
+-- in here. `opts.getStatus` (optional) returns running/configured/saveDir so
+-- save-only mode is represented accurately rather than looking half-broken.
+function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStatus: ((any) -> ())? }?)
 	local corner = ui.corner
 	local makeButton = ui.makeButton
 	opts = opts or {}
@@ -873,7 +874,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
-	intro.Text = "Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. The first time, it asks for your Open Cloud API key and your user or group id.\n4. Keep that window open, then capture and click Upload or Save PNG to disk.\n\nYour API key stays on your computer and is sent only to Roblox."
+	intro.Text = "Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. Choose upload setup, or skip it for Save-only mode with no API key.\n4. Keep that window open, then use Save PNG or Upload to Roblox.\n\nYour API key stays on your computer and is sent only to Roblox."
 	intro.Size = UDim2.new(1, 0, 0, 0)
 	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
@@ -926,18 +927,22 @@ function Dialogs.showHelperApp(plugin, ui, opts: { isRunning: (() -> boolean)? }
 	helperStatus.Parent = bg
 
 	local function refreshStatus()
-		local running = false
-		if opts.isRunning then
-			local ok, res = pcall(opts.isRunning)
-			running = ok and res == true
+		local status = { running = false, configured = false }
+		if opts.getStatus then
+			local ok, res = pcall(opts.getStatus)
+			if ok and type(res) == "table" then status = res end
 		end
-		if running then
-			helperStatus.Text = "Uploader is running. You're good to upload or save PNGs."
+		if status.running and status.configured then
+			helperStatus.Text = "Uploader ready: saving and Roblox uploading are available."
 			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
+		elseif status.running then
+			helperStatus.Text = "Uploader running in Save-only mode. PNGs can be saved" .. (if status.saveDir then " to " .. status.saveDir else "") .. ". Set up uploading from its terminal menu whenever you want."
+			helperStatus.TextColor3 = Color3.fromRGB(120, 170, 220)
 		else
 			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
 			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
 		end
+		if opts.onStatus then opts.onStatus(status) end
 	end
 
 	local actionRow = Instance.new("Frame")
