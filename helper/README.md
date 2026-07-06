@@ -55,7 +55,7 @@ plugins), so it hands the finished pixels to this little helper, which encodes
 the PNG and does the upload from your own connection. Your key lives here, never
 in the plugin.
 
-It also powers PixelForge's **Mass Export**, capturing a whole folder of models
+It also powers PixelForge's **Batch Export**, capturing a whole folder of models
 and saving / uploading them in one go.
 
 ---
@@ -112,7 +112,7 @@ folder, and `q` quit.
 
 "Save PNG" in the plugin writes a transparent PNG straight to a folder, with no
 API key and no upload. Files go to `~/Pictures/PixelForge` by default; change
-the folder from menu option `3`. Mass Export drops each batch in its own
+the folder from menu option `3`. Batch Export drops each batch in its own
 subfolder.
 
 ---

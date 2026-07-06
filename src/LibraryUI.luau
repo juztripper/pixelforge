@@ -246,8 +246,8 @@ function LibraryUI.create(deps: {
 	root.Size = UDim2.fromScale(1, 1)
 	root.Parent = widget
 
-	-- Header: title + folder breadcrumb + back button + new-folder button.
-	local HEADER_H = 84
+	-- Header: title + breadcrumb + navigation + live search.
+	local HEADER_H = 120
 	local header = Instance.new("Frame")
 	header.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 	header.BorderSizePixel = 0
@@ -298,6 +298,26 @@ function LibraryUI.create(deps: {
 	newFolderBtn.TextSize = 12
 	newFolderBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 	addLeftIcon(newFolderBtn, "131089953504032", { size = 14 })
+
+	local searchBox = Instance.new("TextBox")
+	searchBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+	searchBox.BorderSizePixel = 0
+	searchBox.TextColor3 = Color3.fromRGB(235, 235, 242)
+	searchBox.PlaceholderColor3 = Color3.fromRGB(125, 128, 142)
+	searchBox.PlaceholderText = "Search icons, folders, or asset IDs"
+	searchBox.Font = Enum.Font.Gotham
+	searchBox.TextSize = 12
+	searchBox.TextXAlignment = Enum.TextXAlignment.Left
+	searchBox.ClearTextOnFocus = false
+	searchBox.Text = ""
+	searchBox.Size = UDim2.new(1, 0, 0, 28)
+	searchBox.Position = UDim2.new(0, 0, 0, 80)
+	corner(searchBox, 4)
+	local searchPad = Instance.new("UIPadding")
+	searchPad.PaddingLeft = UDim.new(0, 9)
+	searchPad.PaddingRight = UDim.new(0, 9)
+	searchPad.Parent = searchBox
+	searchBox.Parent = header
 
 	-- Scrolling content area for folders + item cards.
 	local scroll = Instance.new("ScrollingFrame")
@@ -544,8 +564,15 @@ function LibraryUI.create(deps: {
 	-- Navigate between root and a folder. Thin wrapper around `currentFolderId
 	-- = ...; rebuild()` so the row click handler and the kebab menu paths
 	-- both go through the same entry point.
+	local suppressSearchRebuild = false
 	local function navigate(folderId: number?)
 		currentFolderId = folderId
+		if searchBox.Text ~= "" then
+			-- Clear the query without waiting for the debounced Text handler:
+			-- navigation should feel instant, so rebuild directly below.
+			suppressSearchRebuild = true
+			searchBox.Text = ""
+		end
 		rebuild()
 	end
 
@@ -837,6 +864,7 @@ function LibraryUI.create(deps: {
 		kebab.Position = UDim2.new(1, -26, 0.5, -12)
 		corner(kebab, 4)
 		kebab.Parent = row
+		if ui.addTooltip then ui.addTooltip(kebab, "Rename or delete this folder.") end
 
 		local kebabIcon = Instance.new("ImageLabel")
 		kebabIcon.BackgroundTransparency = 1
@@ -956,6 +984,7 @@ function LibraryUI.create(deps: {
 		-- resolve in ImageButton.Image" quirk that bit pre-rbxthumb code paths.
 		thumb.Image = thumbUrl(item.assetId)
 		thumb.Parent = thumbWrap
+		if ui.addTooltip then ui.addTooltip(thumb, "Drag this thumbnail onto a folder to move it.") end
 		-- MouseButton1Down (rather than InputBegan) is the explicit press
 		-- event on a GuiButton; mirrors the slider's startDrag pattern.
 		thumb.MouseButton1Down:Connect(function()
@@ -1080,6 +1109,7 @@ function LibraryUI.create(deps: {
 		kebab.LayoutOrder = 3
 		corner(kebab, 4)
 		kebab.Parent = actionCol
+		if ui.addTooltip then ui.addTooltip(kebab, "Rename, copy a legacy Decal ID, or remove this icon.") end
 
 		local kebabIcon = Instance.new("ImageLabel")
 		kebabIcon.BackgroundTransparency = 1
@@ -1179,11 +1209,25 @@ function LibraryUI.create(deps: {
 			return out
 		end
 
-		local visibleFolders = if currentFolderId == nil then sortedCopy(folders, "createdAt") else {}
+		local query = string.lower(searchBox.Text:gsub("^%s+", ""):gsub("%s+$", ""))
+		local function matches(value: any): boolean
+			return query == "" or string.find(string.lower(tostring(value or "")), query, 1, true) ~= nil
+		end
+		local visibleFolders = {}
+		if currentFolderId == nil then
+			for _, f in folders do
+				if matches(f.name) then table.insert(visibleFolders, f) end
+			end
+			visibleFolders = sortedCopy(visibleFolders, "createdAt")
+		end
 		local visibleItems = {}
 		for _, it in items do
-			-- nil folderId in the data + nil currentFolderId = root view.
-			if (it.folderId or nil) == currentFolderId then
+			-- At the Library root, an active search spans every folder. With no
+			-- query, root still shows only unfiled icons as before.
+			local inScope = if currentFolderId ~= nil
+				then (it.folderId or nil) == currentFolderId
+				else (query ~= "" or it.folderId == nil)
+			if inScope and (matches(it.name) or matches(it.assetId)) then
 				table.insert(visibleItems, it)
 			end
 		end
@@ -1210,7 +1254,9 @@ function LibraryUI.create(deps: {
 		end
 
 		emptyLabel.Visible = (#visibleFolders == 0 and #visibleItems == 0)
-		if currentFolderId ~= nil then
+		if query ~= "" then
+			emptyLabel.Text = "No matches for \"" .. searchBox.Text .. "\"."
+		elseif currentFolderId ~= nil then
 			emptyLabel.Text = "This folder is empty.\n\nUse Move on any icon to add it here."
 		else
 			emptyLabel.Text = "No icons yet.\n\nUpload one from PixelForge to start your library."
@@ -1241,6 +1287,24 @@ function LibraryUI.create(deps: {
 		end
 		library.addFolder(name)
 	end)
+
+	-- Debounce typing: rebuild() tears down and recreates every card (and
+	-- re-requests every thumbnail), so run it once per typing pause instead of
+	-- on every keystroke.
+	do
+		local pending = 0
+		searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+			if suppressSearchRebuild then
+				suppressSearchRebuild = false
+				return
+			end
+			pending += 1
+			local token = pending
+			task.delay(0.25, function()
+				if token == pending then rebuild() end
+			end)
+		end)
+	end
 
 	library.subscribe(rebuild)
 	rebuild()

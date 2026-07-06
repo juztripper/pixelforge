@@ -54,15 +54,31 @@ local function translateNetworkError(raw: any): string
 	return "Upload helper error: " .. s
 end
 
--- True iff the local Uploader answers on localhost. Used to pick the upload
--- path and to show a live status in the helper dialog.
-function Uploader.isRunning(): boolean
+-- Returns the Uploader's full readiness state. `/ping` deliberately exposes
+-- only non-sensitive local information: whether uploading is configured, the
+-- save folder, and the helper protocol version. Keeping this structured lets
+-- the UI distinguish "offline" from the perfectly valid save-only mode.
+function Uploader.getStatus(): any
 	local ok, resp = pcall(function()
 		return HttpService:RequestAsync({ Url = BASE_URL .. "/ping", Method = "GET" })
 	end)
-	if not ok or not resp.Success then return false end
+	if not ok or not resp.Success then
+		return {
+			running = false,
+			configured = false,
+			error = translateNetworkError(if ok then resp.StatusMessage else resp),
+		}
+	end
 	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
-	return okDec and type(dec) == "table" and dec.ok == true
+	if not okDec or type(dec) ~= "table" or dec.ok ~= true then
+		return { running = false, configured = false, error = "Unexpected response from the PixelForge Uploader." }
+	end
+	return {
+		running = true,
+		configured = dec.configured == true,
+		saveDir = if type(dec.saveDir) == "string" then dec.saveDir else nil,
+		version = if type(dec.version) == "string" then dec.version else nil,
+	}
 end
 
 -- Sends raw RGBA pixels to the Uploader, which encodes the PNG and uploads it.

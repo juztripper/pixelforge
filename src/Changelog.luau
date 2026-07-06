@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.7.0"
+Changelog.VERSION = "1.8.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,23 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "1.8.0",
+		date = "2026-07-06",
+		changes = {
+			"Snappier buttons and status: Upload, Save PNG, and Batch Export now check the Uploader in the background with immediate feedback instead of appearing frozen when it is offline, the readiness label resolves as soon as you open the Finish tab, Library search no longer rebuilds on every keystroke, and Whole view hands the camera back to Studio after reopening the dock.",
+			"Your framing is never thrown away anymore. Selecting a model that is already on screen keeps your exact camera setup (it only auto-fits when the selection is off screen), and reopening the dock no longer snaps the camera back to old slider values.",
+			"What you see is what you capture. Moving the camera with Studio's own controls (scroll, right-drag) now flows into PixelForge's framing sliders live, so captures, presets, and the crop overlay always match the viewport.",
+			"A faster first-icon workflow: the Frame tab now shows when your selection is ready and has a one-click Capture selected button that takes you straight to the finished preview.",
+			"Closing PixelForge no longer throws away your work. Reopen it to resume the same capture, adjustments, framing, and whole-view camera; use the new Start over action when you actually want a clean slate.",
+			"Uploader readiness is visible before you click. PixelForge now distinguishes Ready, Save-only, and Offline, enables Save PNG and Upload independently, and gives the exact next step when setup is incomplete.",
+			"Camera framing is friendlier: new Front, 3/4, Top, and Tilt recipes cover common icon angles, Roll adds precise frame tilt, and the detailed numeric controls now sit under a tidy Advanced camera section.",
+			"Preview transparent edges with confidence against checker, dark, or light backgrounds, and inspect the icon fitted or at 128 px and 64 px without changing the exported image.",
+			"Save PNG is now a clearly labeled action, capture errors catch models outside Workspace or without Parts, and the first-run guide focuses on making an icon before optional Uploader setup.",
+			"Library search finds icons, folders, and asset IDs, including icons inside folders. PixelForge also exposes bindable Studio actions for Capture, Frame selection, and Save last PNG.",
+			"Batch Export now opens immediately when the Uploader is offline. Its setup renders first while localhost is checked in the background, then shows the appropriate ready, save-only, or start-it guidance.",
+		},
+	},
 	{
 		version = "1.7.0",
 		date = "2026-06-23",

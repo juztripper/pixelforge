@@ -136,7 +136,7 @@ function Overlay.create(deps)
 	local gripBR = makeCornerGrip(Vector2.new(r2, r2))
 
 	-- Edge-midpoint grips that ORBIT the camera around the model: drag left/right
-	-- to turn (yaw), up/down to tilt (pitch). Round and tinted so they read as
+	-- to turn (yaw), up/down to orbit vertically (pitch). Round and tinted so they read as
 	-- distinct from the square corner zoom grips. All four behave the same (dx →
 	-- yaw, dy → pitch); four of them just makes the gesture reachable from any
 	-- edge. Selection still works because they are small, like the other grips.
@@ -225,11 +225,11 @@ function Overlay.create(deps)
 			local outward = dx * drag.cornerDir.X + dy * drag.cornerDir.Y
 			hooks.setDistance(drag.startOrbit * math.exp(-outward / ZOOM_PIXELS_PER_EFOLD))
 		elseif drag.kind == "orbit" and hooks.setOrbit then
-			-- Drag right = turn the camera clockwise around the model (yaw); drag
-			-- up = lift the camera (pitch). Orbit stays centred on the model
-			-- because the camera position is derived from yaw/pitch around it.
-			local yaw = drag.startYaw + dx * ORBIT_DEG_PER_PIXEL
-			local pitch = drag.startPitch - dy * ORBIT_DEG_PER_PIXEL
+			-- Match Studio viewport orbit direction: the camera moves opposite the
+			-- pointer around the model on both axes. Drag right -> camera left;
+			-- drag up -> camera down. Orbit stays centred on the model.
+			local yaw = drag.startYaw - dx * ORBIT_DEG_PER_PIXEL
+			local pitch = drag.startPitch + dy * ORBIT_DEG_PER_PIXEL
 			hooks.setOrbit(yaw, pitch)
 		end
 	end
