@@ -152,6 +152,16 @@ local state = {
 	outlineThickness = 0,
 	outlineColor = Color3.fromRGB(0, 0, 0),
 	outlineOpacity = 1.0,
+	-- Layered under-effects (2.0): outer glow, drop shadow, background fill.
+	-- All render-time, non-destructive, preset-persisted like the params above.
+	glowSize = 0,
+	glowOpacity = 0.6,
+	glowColor = Color3.fromRGB(255, 220, 120),
+	shadowOffset = 0,
+	shadowOpacity = 0.5,
+	bgFill = "None", -- "None" / "Color" / "Gradient"
+	bgColor1 = Color3.fromRGB(60, 60, 70),
+	bgColor2 = Color3.fromRGB(20, 20, 28),
 	originalBuffer = nil :: buffer?,
 	originalWidth = 0,
 	originalHeight = 0,
@@ -935,7 +945,7 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	hint.Font = Theme.FONT
 	hint.TextSize = 11
 	hint.TextXAlignment = Enum.TextXAlignment.Left
-	hint.Text = "(click swatch to cycle)"
+	hint.Text = "(click swatch to pick)"
 	hint.Size = UDim2.new(0, 130, 1, 0)
 	hint.Position = UDim2.new(0, 194, 0, 0)
 	hint.Parent = row
@@ -956,11 +966,15 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 		end
 	end)
 
-	-- Click swatch → cycle to next preset
-	local presetIndex = 0
+	-- Click swatch → HSV picker popup (live updates while dragging). The old
+	-- behaviour cycled 8 preset colours blind; those presets survive as the
+	-- picker's quick-swatch row.
 	swatch.MouseButton1Click:Connect(function()
-		presetIndex = (presetIndex % #COLOR_PRESETS) + 1
-		setCurrent(COLOR_PRESETS[presetIndex])
+		UI.makeColorPicker({
+			initial = current,
+			palette = COLOR_PRESETS,
+			onChange = function(c) setCurrent(c) end,
+		})
 	end)
 
 	local function read(): Color3
@@ -1052,14 +1066,39 @@ do
 			buffer.copy(working, 0, src, 0, w * h * 4)
 		end
 
+		local needsBleed = false
 		local scaledRadius = math.floor(state.outlineThickness * outlineScale + 0.5)
 		if state.outlineThickness > 0 and scaledRadius < 1 then scaledRadius = 1 end
 		if scaledRadius > 0 and state.outlineOpacity > 0 then
-			-- applyOutline re-zeroes transparent pixels to black, undoing the
+			working = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
+			needsBleed = true
+		end
+
+		-- Layered under-effects: glow / shadow / background fill. Radii scale
+		-- with the preview like the outline so both renders frame identically.
+		local wantGlow = state.glowSize > 0 and state.glowOpacity > 0
+		local wantShadow = state.shadowOffset > 0 and state.shadowOpacity > 0
+		local wantBg = state.bgFill ~= "None"
+		if wantGlow or wantShadow or wantBg then
+			local c1, c2, gc = state.bgColor1, state.bgColor2, state.glowColor
+			working = CaptureMath.applyEffects(working, w, h, {
+				glowRadius = math.max(if wantGlow then 1 else 0, math.floor(state.glowSize * outlineScale + 0.5)),
+				glowOpacity = if wantGlow then state.glowOpacity else 0,
+				glowR = gc.R * 255, glowG = gc.G * 255, glowB = gc.B * 255,
+				shadowOffset = math.max(if wantShadow then 1 else 0, math.floor(state.shadowOffset * outlineScale + 0.5)),
+				shadowOpacity = if wantShadow then state.shadowOpacity else 0,
+				bgMode = state.bgFill,
+				bgR = c1.R * 255, bgG = c1.G * 255, bgB = c1.B * 255,
+				bg2R = c2.R * 255, bg2G = c2.G * 255, bg2B = c2.B * 255,
+			})
+			needsBleed = true
+		end
+
+		if needsBleed then
+			-- applyOutline/applyEffects zero fully-transparent RGB, undoing the
 			-- capture-time alpha bleed; re-flood so the exported icon keeps clean
 			-- edges. Cheap at preview res (≤128²); a one-shot at full res.
-			local outlined = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
-			return CaptureMath.bleedAlpha(outlined, w, h)
+			return CaptureMath.bleedAlpha(working, w, h)
 		end
 		return working
 	end
@@ -1158,6 +1197,70 @@ do
 		requestEditRender()
 	end)
 
+	-- Layered under-effects: outer glow, drop shadow, background fill. All
+	-- render-time and preset-persisted, like the sliders above.
+	local fxDivider = Instance.new("Frame")
+	fxDivider.BackgroundColor3 = Theme.color("Border")
+	fxDivider.BorderSizePixel = 0
+	fxDivider.Size = UDim2.new(1, 0, 0, 1)
+	fxDivider.Parent = adjustSection
+
+	local glowSizeSlider = makeSlider(adjustSection, {
+		label = "Glow size",
+		min = 0, max = 32, default = state.glowSize,
+		step = 1,
+		suffix = "px",
+		onChange = function(v) state.glowSize = math.floor(v + 0.5); requestEditRender() end,
+	})
+	local glowOpSlider = makeSlider(adjustSection, {
+		label = "Glow opacity",
+		min = 0, max = 1, default = state.glowOpacity,
+		step = 0.05,
+		format = function(v) return string.format("%.2f", v) end,
+		onChange = function(v) state.glowOpacity = v; requestEditRender() end,
+	})
+	local _readGlowColor, setGlowColor = colorRow(adjustSection, "Glow", state.glowColor, function(c)
+		state.glowColor = c
+		requestEditRender()
+	end)
+	local shadowOffSlider = makeSlider(adjustSection, {
+		label = "Shadow offset",
+		min = 0, max = 32, default = state.shadowOffset,
+		step = 1,
+		suffix = "px",
+		onChange = function(v) state.shadowOffset = math.floor(v + 0.5); requestEditRender() end,
+	})
+	local shadowOpSlider = makeSlider(adjustSection, {
+		label = "Shadow opacity",
+		min = 0, max = 1, default = state.shadowOpacity,
+		step = 0.05,
+		format = function(v) return string.format("%.2f", v) end,
+		onChange = function(v) state.shadowOpacity = v; requestEditRender() end,
+	})
+	local bgFillDropdown = UI.makeDropdown(adjustSection, {
+		label = "Background",
+		options = { "None", "Color", "Gradient" },
+		default = state.bgFill,
+		onChange = function(v)
+			state.bgFill = v
+			if editor.refreshBgFillRows then editor.refreshBgFillRows() end
+			requestEditRender()
+		end,
+	})
+	local _readBg1, setBgColor1, bg1Row = colorRow(adjustSection, "Top", state.bgColor1, function(c)
+		state.bgColor1 = c
+		requestEditRender()
+	end)
+	local _readBg2, setBgColor2, bg2Row = colorRow(adjustSection, "Bottom", state.bgColor2, function(c)
+		state.bgColor2 = c
+		requestEditRender()
+	end)
+	editor.refreshBgFillRows = function()
+		bg1Row.Visible = state.bgFill ~= "None"
+		bg2Row.Visible = state.bgFill == "Gradient"
+	end
+	editor.refreshBgFillRows()
+
 	editor.hueSlider = hueSlider
 	editor.satSlider = satSlider
 	editor.brSlider = brSlider
@@ -1165,6 +1268,28 @@ do
 	editor.outlineWidthSlider = outlineWidthSlider
 	editor.outlineOpSlider = outlineOpSlider
 	editor.setOutlineColor = setOutlineColor
+	editor.glowSizeSlider = glowSizeSlider
+	editor.glowOpSlider = glowOpSlider
+	editor.setGlowColor = setGlowColor
+	editor.shadowOffSlider = shadowOffSlider
+	editor.shadowOpSlider = shadowOpSlider
+	editor.bgFillDropdown = bgFillDropdown
+	editor.setBgColor1 = setBgColor1
+	editor.setBgColor2 = setBgColor2
+
+	-- One resync for every effects control from state, shared by preset apply
+	-- and session reset (silent: state is already written).
+	editor.syncEffectsFromState = function()
+		glowSizeSlider.setValue(state.glowSize, false)
+		glowOpSlider.setValue(state.glowOpacity, false)
+		setGlowColor(state.glowColor, true)
+		shadowOffSlider.setValue(state.shadowOffset, false)
+		shadowOpSlider.setValue(state.shadowOpacity, false)
+		bgFillDropdown.setValue(state.bgFill, false)
+		setBgColor1(state.bgColor1, true)
+		setBgColor2(state.bgColor2, true)
+		editor.refreshBgFillRows()
+	end
 
 	local resetEditsBtn = makeButton("Reset adjustments", adjustSection)
 	resetEditsBtn.Size = UDim2.new(1, 0, 0, 28)
@@ -1178,6 +1303,12 @@ do
 		state.outlineThickness = 0
 		state.outlineOpacity = 1.0
 		state.outlineColor = Color3.fromRGB(0, 0, 0)
+		state.glowSize = 0
+		state.glowOpacity = 0.6
+		state.glowColor = Color3.fromRGB(255, 220, 120)
+		state.shadowOffset = 0
+		state.shadowOpacity = 0.5
+		state.bgFill = "None"
 		hueSlider.setValue(0, false)
 		satSlider.setValue(0, false)
 		brSlider.setValue(0, false)
@@ -1185,6 +1316,13 @@ do
 		outlineWidthSlider.setValue(0, false)
 		outlineOpSlider.setValue(1, false)
 		setOutlineColor(state.outlineColor, true)
+		glowSizeSlider.setValue(0, false)
+		glowOpSlider.setValue(0.6, false)
+		setGlowColor(state.glowColor, true)
+		shadowOffSlider.setValue(0, false)
+		shadowOpSlider.setValue(0.5, false)
+		bgFillDropdown.setValue("None", false)
+		editor.refreshBgFillRows()
 		requestEditRender()
 	end)
 
@@ -1194,12 +1332,12 @@ do
 	-- sits close to Preview; user opts in to editing by expanding.
 	local header = adjustSection:FindFirstChildOfClass("TextLabel")
 	local expanded = false
-	local titleText = "ADJUST"
+	local titleText = "Adjust"
 	local function setExpanded(v: boolean)
 		expanded = v
 		if header then
-			-- Full-size triangles (▼ ▶) render in Gotham; the small variants
-			-- (▾ ▸) don't and show as a tofu square.
+			-- Full-size triangles (▼ ▶): the small variants (▾ ▸) render as a
+			-- tofu square in some font sets.
 			header.Text = (if v then "▼ " else "▶ ") .. titleText
 		end
 		for _, c in adjustSection:GetChildren() do
@@ -1890,6 +2028,28 @@ function refreshSelectionLabel()
 		if editor.quickCaptureHint then editor.quickCaptureHint.Text = "Aim the Studio camera exactly as you want it, then capture." end
 		return
 	end
+	if state.captureSource == "UI element" then
+		local g: GuiObject? = nil
+		for _, inst in Selection:Get() do
+			if inst:IsA("GuiObject") then g = inst; break end
+		end
+		if g then
+			selectionLabel.Text = "Selected UI: " .. g.Name .. "  -  ready to capture"
+			selectionLabel.TextColor3 = Theme.color("SuccessText")
+		else
+			selectionLabel.Text = "Select a GuiObject (Frame, ImageLabel, button...) in Explorer"
+			selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
+		end
+		if editor.quickCaptureButton then
+			editor.quickCaptureButton.Text = if g then "Capture UI element" else "Select a GuiObject to capture"
+			editor.quickCaptureButton.AutoButtonColor = g ~= nil
+			editor.quickCaptureButton.TextTransparency = if g then 0 else 0.45
+		end
+		if editor.quickCaptureHint then
+			editor.quickCaptureHint.Text = "Captures the UI element with true transparency — perfect for thumbnails and HUD art."
+		end
+		return
+	end
 	local m = getSelectedModel()
 	if m then
 		selectionLabel.Text = "Selected: " .. m.Name .. "  -  ready to capture"
@@ -2397,14 +2557,14 @@ do
 	modeLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	modeLayout.Parent = modeRow
 
-	local MODES = { "Selected model", "Whole view" }
+	local MODES = { "Selected model", "Whole view", "UI element" }
 	local btns: { [string]: TextButton } = {}
 	for i, name in MODES do
 		local b = makeButton(name, modeRow)
 		b.AutoButtonColor = false
 		b.LayoutOrder = i
-		b.Size = UDim2.new(0.5, -3, 1, 0)
-		b.TextSize = 12
+		b.Size = UDim2.new(1 / 3, -4, 1, 0)
+		b.TextSize = 11
 		btns[name] = b
 	end
 
@@ -2756,6 +2916,14 @@ applyPreset = function(p)
 	state.outlineThickness = v.outlineThickness
 	state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 	state.outlineOpacity = v.outlineOpacity
+	state.glowSize = v.glowSize
+	state.glowOpacity = v.glowOpacity
+	state.glowColor = Presets.color3FromRGB(v.glowColor)
+	state.shadowOffset = v.shadowOffset
+	state.shadowOpacity = v.shadowOpacity
+	state.bgFill = v.bgFill
+	state.bgColor1 = Presets.color3FromRGB(v.bgColor1)
+	state.bgColor2 = Presets.color3FromRGB(v.bgColor2)
 
 	-- 2. UI: sync each control's display without firing onChange (we've already
 	-- written state; avoid re-applying side effects per slider).
@@ -2782,6 +2950,7 @@ applyPreset = function(p)
 	editor.outlineWidthSlider.setValue(state.outlineThickness, false)
 	editor.outlineOpSlider.setValue(state.outlineOpacity, false)
 	editor.setOutlineColor(state.outlineColor, true)
+	editor.syncEffectsFromState()
 	-- If a capture is already on screen, re-render with the new edit params
 	-- so the user immediately sees the preset's grading/outline applied.
 	if state.originalBuffer then
@@ -3009,6 +3178,14 @@ applyScene = function(p)
 	state.outlineThickness = v.outlineThickness
 	state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 	state.outlineOpacity = v.outlineOpacity
+	state.glowSize = v.glowSize
+	state.glowOpacity = v.glowOpacity
+	state.glowColor = Presets.color3FromRGB(v.glowColor)
+	state.shadowOffset = v.shadowOffset
+	state.shadowOpacity = v.shadowOpacity
+	state.bgFill = v.bgFill
+	state.bgColor1 = Presets.color3FromRGB(v.bgColor1)
+	state.bgColor2 = Presets.color3FromRGB(v.bgColor2)
 
 	widthBox.Text = tostring(state.iconWidth)
 	heightBox.Text = tostring(state.iconHeight)
@@ -3021,6 +3198,7 @@ applyScene = function(p)
 	editor.outlineWidthSlider.setValue(state.outlineThickness, false)
 	editor.outlineOpSlider.setValue(state.outlineOpacity, false)
 	editor.setOutlineColor(state.outlineColor, true)
+	editor.syncEffectsFromState()
 	if state.originalBuffer then
 		editor.requestEditRender()
 	end
@@ -3140,6 +3318,13 @@ local captureCtl = CaptureModule.create({
 	getFramingTarget = getFramingTarget,
 	modelBoundingSphere = modelBoundingSphere,
 	getSelectedModel = getSelectedModel,
+	-- UI-element capture target: the first GuiObject in the selection.
+	getSelectedGui = function(): GuiObject?
+		for _, inst in Selection:Get() do
+			if inst:IsA("GuiObject") then return inst end
+		end
+		return nil
+	end,
 	setStatus = setStatus,
 	captureButton = captureButton,
 	uploadButton = uploadButton,
@@ -3409,13 +3594,37 @@ do
 			local has = v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0
 			local wrk = if has then CaptureMath.applyHSV(src, w, h, v.hueShift, v.saturation, v.brightness, v.contrast) else nil
 			if not wrk then wrk = buffer.create(w * h * 4); buffer.copy(wrk, 0, src, 0, w * h * 4) end
+			local needsBleed = false
 			local r = math.floor((v.outlineThickness or 0) + 0.5)
 			if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
 			if r > 0 and (v.outlineOpacity or 0) > 0 then
-				-- applyOutline re-zeroes transparent pixels to black; re-flood so
+				wrk = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
+				needsBleed = true
+			end
+			-- Layered under-effects from the preset (same chain as renderEdits).
+			local wantGlow = (v.glowSize or 0) > 0 and (v.glowOpacity or 0) > 0
+			local wantShadow = (v.shadowOffset or 0) > 0 and (v.shadowOpacity or 0) > 0
+			local wantBg = (v.bgFill or "None") ~= "None"
+			if wantGlow or wantShadow or wantBg then
+				local gc = c3f(v.glowColor)
+				local c1 = c3f(v.bgColor1)
+				local c2 = c3f(v.bgColor2)
+				wrk = CaptureMath.applyEffects(wrk, w, h, {
+					glowRadius = v.glowSize or 0,
+					glowOpacity = if wantGlow then v.glowOpacity else 0,
+					glowR = gc.R * 255, glowG = gc.G * 255, glowB = gc.B * 255,
+					shadowOffset = v.shadowOffset or 0,
+					shadowOpacity = if wantShadow then v.shadowOpacity else 0,
+					bgMode = v.bgFill or "None",
+					bgR = c1.R * 255, bgG = c1.G * 255, bgB = c1.B * 255,
+					bg2R = c2.R * 255, bg2G = c2.G * 255, bg2B = c2.B * 255,
+				})
+				needsBleed = true
+			end
+			if needsBleed then
+				-- applyOutline/applyEffects re-zero transparent RGB; re-flood so
 				-- the exported icon keeps clean edges (see renderEdits).
-				local outlined = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
-				return CaptureMath.bleedAlpha(outlined, w, h)
+				return CaptureMath.bleedAlpha(wrk, w, h)
 			end
 			return wrk
 		end
@@ -4527,6 +4736,14 @@ editor.resetSession = function()
 	state.outlineThickness = 0
 	state.outlineColor = Color3.fromRGB(0, 0, 0)
 	state.outlineOpacity = 1.0
+	state.glowSize = 0
+	state.glowOpacity = 0.6
+	state.glowColor = Color3.fromRGB(255, 220, 120)
+	state.shadowOffset = 0
+	state.shadowOpacity = 0.5
+	state.bgFill = "None"
+	state.bgColor1 = Color3.fromRGB(60, 60, 70)
+	state.bgColor2 = Color3.fromRGB(20, 20, 28)
 	state.captureSource = "Selected model"
 	state.lastFitTarget = nil
 	editor.sessionCameraCFrame = nil
@@ -4559,6 +4776,7 @@ editor.resetSession = function()
 		editor.outlineWidthSlider.setValue(0, false)
 		editor.outlineOpSlider.setValue(1, false)
 		editor.setOutlineColor(state.outlineColor, true)
+		editor.syncEffectsFromState()
 		refreshButtonStates()
 		overlay.refresh()
 	end)

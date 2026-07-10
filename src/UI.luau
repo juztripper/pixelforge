@@ -650,6 +650,245 @@ local function makeDropdownImpl(widget: PluginGui, parent: Instance, opts: {
 	}
 end
 
+-- HSV colour-picker popup: SV square (two stacked UIGradients), hue bar, hex
+-- box, optional quick-swatch palette. Replaces the old "click the swatch to
+-- cycle 8 preset colours" interaction. Fires opts.onChange live while
+-- dragging; the catcher click closes it. Widget-bound (popup parenting +
+-- dock-safe mouse tracking).
+local function makeColorPickerImpl(widget: PluginGui, opts: {
+	initial: Color3,
+	palette: { Color3 }?,
+	onChange: (Color3) -> (),
+})
+	local hue, sat, val = opts.initial:ToHSV()
+
+	local catcher = Instance.new("TextButton")
+	catcher.Text = ""
+	catcher.AutoButtonColor = false
+	catcher.BackgroundColor3 = Color3.new(0, 0, 0)
+	catcher.BackgroundTransparency = 0.45
+	catcher.BorderSizePixel = 0
+	catcher.Size = UDim2.fromScale(1, 1)
+	catcher.ZIndex = 159
+	catcher.Parent = widget
+
+	local card = Instance.new("Frame")
+	card.AnchorPoint = Vector2.new(0.5, 0.5)
+	card.Position = UDim2.fromScale(0.5, 0.5)
+	card.Size = UDim2.fromOffset(216, 236)
+	card.BorderSizePixel = 0
+	card.ZIndex = 160
+	Theme.apply(card, { BackgroundColor3 = "MainBackground" })
+	corner(card, 6)
+	themedStroke(card, "Border", 1)
+	card.Parent = catcher
+
+	-- SV square: white->hue horizontally, black overlay growing downward.
+	local sv = Instance.new("TextButton")
+	sv.Text = ""
+	sv.AutoButtonColor = false
+	sv.BorderSizePixel = 0
+	sv.BackgroundColor3 = Color3.new(1, 1, 1)
+	sv.Position = UDim2.fromOffset(10, 10)
+	sv.Size = UDim2.fromOffset(160, 130)
+	sv.ZIndex = 161
+	sv.Parent = card
+	local svHueGrad = Instance.new("UIGradient")
+	svHueGrad.Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromHSV(hue, 1, 1))
+	svHueGrad.Parent = sv
+	local svBlack = Instance.new("Frame")
+	svBlack.BackgroundColor3 = Color3.new(0, 0, 0)
+	svBlack.BorderSizePixel = 0
+	svBlack.Size = UDim2.fromScale(1, 1)
+	svBlack.ZIndex = 162
+	svBlack.Parent = sv
+	local svBlackGrad = Instance.new("UIGradient")
+	svBlackGrad.Rotation = 90
+	svBlackGrad.Transparency = NumberSequence.new(1, 0)
+	svBlackGrad.Parent = svBlack
+
+	local svCursor = Instance.new("Frame")
+	svCursor.AnchorPoint = Vector2.new(0.5, 0.5)
+	svCursor.Size = UDim2.fromOffset(10, 10)
+	svCursor.BackgroundTransparency = 1
+	svCursor.ZIndex = 163
+	svCursor.Parent = sv
+	stroke(svCursor, Color3.new(1, 1, 1), 2)
+	corner(svCursor, 5)
+
+	-- Hue bar (vertical rainbow).
+	local hueBar = Instance.new("TextButton")
+	hueBar.Text = ""
+	hueBar.AutoButtonColor = false
+	hueBar.BorderSizePixel = 0
+	hueBar.BackgroundColor3 = Color3.new(1, 1, 1)
+	hueBar.Position = UDim2.fromOffset(180, 10)
+	hueBar.Size = UDim2.fromOffset(24, 130)
+	hueBar.ZIndex = 161
+	hueBar.Parent = card
+	local hueGrad = Instance.new("UIGradient")
+	hueGrad.Rotation = 90
+	local stops = {}
+	for i = 0, 6 do
+		table.insert(stops, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i / 6 % 1, 1, 1)))
+	end
+	hueGrad.Color = ColorSequence.new(stops)
+	hueGrad.Parent = hueBar
+	local hueCursor = Instance.new("Frame")
+	hueCursor.AnchorPoint = Vector2.new(0.5, 0.5)
+	hueCursor.Size = UDim2.new(1, 4, 0, 4)
+	hueCursor.Position = UDim2.new(0.5, 0, 0, 0)
+	hueCursor.BackgroundColor3 = Color3.new(1, 1, 1)
+	hueCursor.BorderSizePixel = 0
+	hueCursor.ZIndex = 163
+	hueCursor.Parent = hueBar
+	stroke(hueCursor, Color3.new(0, 0, 0), 1)
+
+	-- Preview + hex.
+	local preview = Instance.new("Frame")
+	preview.BorderSizePixel = 0
+	preview.Position = UDim2.fromOffset(10, 150)
+	preview.Size = UDim2.fromOffset(30, 24)
+	preview.ZIndex = 161
+	corner(preview, 4)
+	themedStroke(preview, "Border", 1)
+	preview.Parent = card
+
+	local hexBox = Instance.new("TextBox")
+	hexBox.BorderSizePixel = 0
+	hexBox.Font = Theme.FONT_CODE
+	hexBox.TextSize = 13
+	hexBox.ClearTextOnFocus = false
+	hexBox.Position = UDim2.fromOffset(48, 150)
+	hexBox.Size = UDim2.fromOffset(90, 24)
+	hexBox.ZIndex = 161
+	Theme.apply(hexBox, { BackgroundColor3 = "InputBackground", TextColor3 = "MainText" })
+	corner(hexBox, 4)
+	hexBox.Parent = card
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.BorderSizePixel = 0
+	closeBtn.Font = Theme.FONT_MED
+	closeBtn.TextSize = 13
+	closeBtn.Text = "Done"
+	closeBtn.Position = UDim2.fromOffset(146, 150)
+	closeBtn.Size = UDim2.fromOffset(60, 24)
+	closeBtn.ZIndex = 161
+	Theme.apply(closeBtn, { BackgroundColor3 = "Accent", TextColor3 = "AccentText" })
+	corner(closeBtn, 4)
+	closeBtn.Parent = card
+
+	local function currentColor(): Color3
+		return Color3.fromHSV(hue, sat, val)
+	end
+
+	local function toHex(c: Color3): string
+		return string.format("#%02X%02X%02X",
+			math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+	end
+
+	local function refreshVisuals()
+		local c = currentColor()
+		svHueGrad.Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromHSV(hue, 1, 1))
+		svCursor.Position = UDim2.new(sat, 0, 1 - val, 0)
+		hueCursor.Position = UDim2.new(0.5, 0, hue, 0)
+		preview.BackgroundColor3 = c
+		if not hexBox:IsFocused() then hexBox.Text = toHex(c) end
+	end
+
+	local function commit()
+		refreshVisuals()
+		opts.onChange(currentColor())
+	end
+
+	-- Quick swatches from the caller's palette (optional).
+	if opts.palette then
+		for i, c in opts.palette do
+			if i > 8 then break end
+			local b = Instance.new("TextButton")
+			b.Text = ""
+			b.AutoButtonColor = false
+			b.BackgroundColor3 = c
+			b.BorderSizePixel = 0
+			b.Size = UDim2.fromOffset(20, 20)
+			b.Position = UDim2.fromOffset(10 + (i - 1) * 25, 184)
+			b.ZIndex = 161
+			corner(b, 3)
+			themedStroke(b, "Border", 1)
+			b.Parent = card
+			b.MouseButton1Click:Connect(function()
+				hue, sat, val = c:ToHSV()
+				commit()
+			end)
+		end
+	end
+
+	hexBox.FocusLost:Connect(function()
+		local hex = string.match(hexBox.Text, "#?(%x%x%x%x%x%x)")
+		if hex then
+			local rN = tonumber(string.sub(hex, 1, 2), 16)
+			local gN = tonumber(string.sub(hex, 3, 4), 16)
+			local bN = tonumber(string.sub(hex, 5, 6), 16)
+			hue, sat, val = Color3.fromRGB(rN, gN, bN):ToHSV()
+			commit()
+		else
+			refreshVisuals()
+		end
+	end)
+
+	-- Dock-safe dragging: Heartbeat + widget-relative mouse (InputChanged does
+	-- not fire over plugin GUIs).
+	local dragTarget: string? = nil
+	local dragConn: RBXScriptConnection? = nil
+	local function updateDrag()
+		local mouse = widget:GetRelativeMousePosition()
+		if dragTarget == "sv" then
+			local p = sv.AbsolutePosition
+			local s = sv.AbsoluteSize
+			sat = math.clamp((mouse.X - p.X) / math.max(1, s.X), 0, 1)
+			val = 1 - math.clamp((mouse.Y - p.Y) / math.max(1, s.Y), 0, 1)
+			commit()
+		elseif dragTarget == "hue" then
+			local p = hueBar.AbsolutePosition
+			local s = hueBar.AbsoluteSize
+			hue = math.clamp((mouse.Y - p.Y) / math.max(1, s.Y), 0, 0.999)
+			commit()
+		end
+	end
+	local function stopDrag()
+		dragTarget = nil
+		if dragConn then dragConn:Disconnect(); dragConn = nil end
+	end
+	local function startDrag(which: string)
+		dragTarget = which
+		updateDrag()
+		if not dragConn then
+			dragConn = RunService.Heartbeat:Connect(function()
+				if dragTarget then updateDrag() end
+			end)
+		end
+	end
+	sv.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then startDrag("sv") end
+	end)
+	hueBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then startDrag("hue") end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then stopDrag() end
+	end)
+
+	local function close()
+		stopDrag()
+		pcall(function() catcher:Destroy() end)
+	end
+	closeBtn.MouseButton1Click:Connect(close)
+	catcher.MouseButton1Click:Connect(close)
+
+	refreshVisuals()
+	return { close = close }
+end
+
 -- Legacy cycle picker (label + ◀ value ▶). Superseded by makeDropdown for
 -- new work; kept only until every call site is migrated.
 local function makeCycle(parent: Instance, opts: {
@@ -749,6 +988,7 @@ function UI.bind(widget: PluginGui)
 	end
 	bound.makeSlider = function(parent, opts) return makeSliderImpl(widget, parent, opts) end
 	bound.makeDropdown = function(parent, opts) return makeDropdownImpl(widget, parent, opts) end
+	bound.makeColorPicker = function(opts) return makeColorPickerImpl(widget, opts) end
 	return bound
 end
 

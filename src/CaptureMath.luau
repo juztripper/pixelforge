@@ -592,4 +592,153 @@ function CaptureMath.computeCrop(srcW: number, srcH: number, iconW: number, icon
 	return cropX, cropY, cropW, cropH
 end
 
+-- Layered under-effects for the post-capture editor: outer glow, drop shadow,
+-- and a background fill (solid or vertical gradient), all composited UNDER the
+-- source in one pass. One chamfer distance transform of the alpha silhouette
+-- powers both the glow (falloff around the silhouette) and the shadow (the
+-- same falloff sampled at an offset), so the cost is O(W*H) regardless of
+-- radius — no per-radius dilation loops.
+--
+-- opts = {
+--   glowRadius: number (px, 0 = off), glowR/G/B: 0..255, glowOpacity: 0..1,
+--   shadowOffset: number (px, 0 = off; applied +x +y), shadowOpacity: 0..1,
+--   bgMode: "None" | "Color" | "Gradient",
+--   bgR/G/B: 0..255, bg2R/G/B: 0..255 (gradient bottom),
+-- }
+-- Returns a new buffer; `src` is untouched.
+function CaptureMath.applyEffects(src: buffer, width: number, height: number, opts: any): buffer
+	local n = width * height
+	local out = buffer.create(n * 4)
+
+	local glowRadius = opts.glowRadius or 0
+	local glowOpacity = opts.glowOpacity or 0
+	local shadowOffset = opts.shadowOffset or 0
+	local shadowOpacity = opts.shadowOpacity or 0
+	local bgMode = opts.bgMode or "None"
+	local wantGlow = glowRadius >= 1 and glowOpacity > 0
+	local wantShadow = shadowOffset >= 1 and shadowOpacity > 0
+	local wantBg = bgMode == "Color" or bgMode == "Gradient"
+
+	-- Chamfer distance to the nearest opaque-ish pixel (3-4 metric, halved to
+	-- ~pixel units). Only needed when glow or shadow is on.
+	local dist: buffer? = nil
+	if wantGlow or wantShadow then
+		local INF = 1e30
+		dist = buffer.create(n * 4)
+		local d = dist :: buffer
+		for i = 0, n - 1 do
+			if buffer.readu8(src, i * 4 + 3) > 8 then
+				buffer.writef32(d, i * 4, 0)
+			else
+				buffer.writef32(d, i * 4, INF)
+			end
+		end
+		-- Forward sweep (W, N, NW, NE), then backward (E, S, SE, SW).
+		for y = 0, height - 1 do
+			local row = y * width
+			for x = 0, width - 1 do
+				local i = row + x
+				local cur = buffer.readf32(d, i * 4)
+				if cur > 0 then
+					if x > 0 then cur = math.min(cur, buffer.readf32(d, (i - 1) * 4) + 1) end
+					if y > 0 then
+						cur = math.min(cur, buffer.readf32(d, (i - width) * 4) + 1)
+						if x > 0 then cur = math.min(cur, buffer.readf32(d, (i - width - 1) * 4) + 1.4) end
+						if x < width - 1 then cur = math.min(cur, buffer.readf32(d, (i - width + 1) * 4) + 1.4) end
+					end
+					buffer.writef32(d, i * 4, cur)
+				end
+			end
+		end
+		for y = height - 1, 0, -1 do
+			local row = y * width
+			for x = width - 1, 0, -1 do
+				local i = row + x
+				local cur = buffer.readf32(d, i * 4)
+				if cur > 0 then
+					if x < width - 1 then cur = math.min(cur, buffer.readf32(d, (i + 1) * 4) + 1) end
+					if y < height - 1 then
+						cur = math.min(cur, buffer.readf32(d, (i + width) * 4) + 1)
+						if x < width - 1 then cur = math.min(cur, buffer.readf32(d, (i + width + 1) * 4) + 1.4) end
+						if x > 0 then cur = math.min(cur, buffer.readf32(d, (i + width - 1) * 4) + 1.4) end
+					end
+					buffer.writef32(d, i * 4, cur)
+				end
+			end
+		end
+	end
+
+	-- Shadow softness scales with its offset so a further shadow reads softer,
+	-- matching the usual design-tool behaviour without a second parameter.
+	local shadowSoft = math.max(2, shadowOffset * 0.75)
+	local offI = math.floor(shadowOffset + 0.5)
+
+	for y = 0, height - 1 do
+		local row = y * width
+		for x = 0, width - 1 do
+			local i = row + x
+			local o = i * 4
+
+			-- Bottom layer: background fill.
+			local accR, accG, accB, accA = 0, 0, 0, 0
+			if wantBg then
+				if bgMode == "Gradient" and height > 1 then
+					local t = y / (height - 1)
+					accR = (opts.bgR or 0) * (1 - t) + (opts.bg2R or 0) * t
+					accG = (opts.bgG or 0) * (1 - t) + (opts.bg2G or 0) * t
+					accB = (opts.bgB or 0) * (1 - t) + (opts.bg2B or 0) * t
+				else
+					accR, accG, accB = opts.bgR or 0, opts.bgG or 0, opts.bgB or 0
+				end
+				accA = 1
+			end
+
+			-- Straight-alpha OVER: fg onto the accumulator.
+			local function over(fr: number, fg: number, fb: number, fa: number)
+				if fa <= 0 then return end
+				local outA = fa + accA * (1 - fa)
+				if outA <= 0 then return end
+				accR = (fr * fa + accR * accA * (1 - fa)) / outA
+				accG = (fg * fa + accG * accA * (1 - fa)) / outA
+				accB = (fb * fa + accB * accA * (1 - fa)) / outA
+				accA = outA
+			end
+
+			if wantShadow then
+				local sx, sy = x - offI, y - offI
+				local sd = 1e30
+				if sx >= 0 and sy >= 0 and sx < width and sy < height then
+					sd = buffer.readf32(dist :: buffer, (sy * width + sx) * 4)
+				end
+				local t = 1 - sd / shadowSoft
+				if t > 0 then
+					over(0, 0, 0, math.min(1, t) * shadowOpacity)
+				end
+			end
+
+			if wantGlow then
+				local gd = buffer.readf32(dist :: buffer, o)
+				local t = 1 - gd / glowRadius
+				if t > 0 then
+					-- Squared falloff: bright core, soft tail.
+					over(opts.glowR or 255, opts.glowG or 255, opts.glowB or 255, t * t * glowOpacity)
+				end
+			end
+
+			over(
+				buffer.readu8(src, o + 0),
+				buffer.readu8(src, o + 1),
+				buffer.readu8(src, o + 2),
+				buffer.readu8(src, o + 3) / 255
+			)
+
+			buffer.writeu8(out, o + 0, math.clamp(math.floor(accR + 0.5), 0, 255))
+			buffer.writeu8(out, o + 1, math.clamp(math.floor(accG + 0.5), 0, 255))
+			buffer.writeu8(out, o + 2, math.clamp(math.floor(accB + 0.5), 0, 255))
+			buffer.writeu8(out, o + 3, math.clamp(math.floor(accA * 255 + 0.5), 0, 255))
+		end
+	end
+	return out
+end
+
 return CaptureMath

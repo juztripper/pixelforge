@@ -32,6 +32,15 @@ export type PresetValues = {
 	outlineThickness: number,   -- pixels, 0..16
 	outlineColor: { number },   -- {R, G, B}
 	outlineOpacity: number,     -- 0..1
+	-- Layered under-effects (2.0). Optional: older presets default to off.
+	glowSize: number,           -- pixels, 0..32 (0 = off)
+	glowOpacity: number,        -- 0..1
+	glowColor: { number },      -- {R, G, B}
+	shadowOffset: number,       -- pixels, 0..32 (0 = off)
+	shadowOpacity: number,      -- 0..1
+	bgFill: string,             -- "None" / "Color" / "Gradient"
+	bgColor1: { number },       -- {R, G, B}
+	bgColor2: { number },       -- {R, G, B} (gradient bottom)
 }
 
 export type Preset = {
@@ -71,6 +80,14 @@ function Presets.fromState(name: string, state: any): Preset
 			outlineThickness = state.outlineThickness,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
+			glowSize = state.glowSize,
+			glowOpacity = state.glowOpacity,
+			glowColor = rgbFromColor3(state.glowColor),
+			shadowOffset = state.shadowOffset,
+			shadowOpacity = state.shadowOpacity,
+			bgFill = state.bgFill,
+			bgColor1 = rgbFromColor3(state.bgColor1),
+			bgColor2 = rgbFromColor3(state.bgColor2),
 		},
 	}
 end
@@ -117,6 +134,14 @@ function Presets.sanitize(raw: any): Preset?
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
+			glowSize = num(v.glowSize, 0),
+			glowOpacity = num(v.glowOpacity, 0.6),
+			glowColor = rgb(v.glowColor, { 1, 220 / 255, 120 / 255 }),
+			shadowOffset = num(v.shadowOffset, 0),
+			shadowOpacity = num(v.shadowOpacity, 0.5),
+			bgFill = str(v.bgFill, "None"),
+			bgColor1 = rgb(v.bgColor1, { 60 / 255, 60 / 255, 70 / 255 }),
+			bgColor2 = rgb(v.bgColor2, { 20 / 255, 20 / 255, 28 / 255 }),
 		},
 	}
 end
@@ -173,6 +198,14 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			outlineThickness = state.outlineThickness,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
+			glowSize = state.glowSize,
+			glowOpacity = state.glowOpacity,
+			glowColor = rgbFromColor3(state.glowColor),
+			shadowOffset = state.shadowOffset,
+			shadowOpacity = state.shadowOpacity,
+			bgFill = state.bgFill,
+			bgColor1 = rgbFromColor3(state.bgColor1),
+			bgColor2 = rgbFromColor3(state.bgColor2),
 		},
 	}
 end
@@ -217,6 +250,14 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
+			glowSize = num(v.glowSize, 0),
+			glowOpacity = num(v.glowOpacity, 0.6),
+			glowColor = rgb(v.glowColor, { 1, 220 / 255, 120 / 255 }),
+			shadowOffset = num(v.shadowOffset, 0),
+			shadowOpacity = num(v.shadowOpacity, 0.5),
+			bgFill = str(v.bgFill, "None"),
+			bgColor1 = rgb(v.bgColor1, { 60 / 255, 60 / 255, 70 / 255 }),
+			bgColor2 = rgb(v.bgColor2, { 20 / 255, 20 / 255, 28 / 255 }),
 		},
 	}
 end
