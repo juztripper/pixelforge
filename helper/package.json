@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "pixelforge-uploader",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Local helper for the PixelForge Roblox Studio plugin: uploads captured icons to Roblox via Open Cloud, or saves them as transparent PNGs. Runs on your own machine, zero dependencies, your API key never leaves your computer.",
   "license": "MIT",
   "author": "juztripper",

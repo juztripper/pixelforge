@@ -151,4 +151,45 @@ function Uploader.save(rgba: string, opts: { width: number, height: number, name
 	return true, tostring(dec.path)
 end
 
+-- Saves plain text (the Batch Export icon-id manifest) as a .txt file via the
+-- Uploader (POST /save-text; needs helper >= 2.5.0). Returns (true, savedPath)
+-- or (false, errorMessage).
+function Uploader.saveText(text: string, opts: { name: string?, subdir: string? }): (boolean, string)
+	local headers = {
+		["Content-Type"] = "text/plain",
+		["x-pf-name"] = headerSafe(opts.name or "Text"),
+	}
+	if opts.subdir and opts.subdir ~= "" then
+		headers["x-pf-subdir"] = headerSafe(opts.subdir)
+	end
+	local ok, resp = pcall(function()
+		return HttpService:RequestAsync({
+			Url = BASE_URL .. "/save-text",
+			Method = "POST",
+			Headers = headers,
+			Body = text,
+		})
+	end)
+	if not ok then
+		return false, translateNetworkError(resp)
+	end
+	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+	if not resp.Success then
+		-- An older helper has no /save-text route: its /save handler catches the
+		-- URL (startsWith match) and 400s "Missing image dimensions.". Translate
+		-- that into an update hint instead of a baffling image error.
+		if okDec and type(dec) == "table" and type(dec.error) == "string" then
+			if string.find(dec.error, "image dimensions", 1, true) then
+				return false, "The Uploader is too old for text saves. Update it (rerun npx pixelforge-uploader@latest)."
+			end
+			return false, dec.error
+		end
+		return false, "Save failed (HTTP " .. tostring(resp.StatusCode) .. ")."
+	end
+	if not okDec or type(dec) ~= "table" or dec.path == nil then
+		return false, "Unexpected response from the PixelForge Uploader."
+	end
+	return true, tostring(dec.path)
+end
+
 return Uploader

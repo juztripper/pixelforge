@@ -3806,7 +3806,11 @@ do
 					libLbl.TextColor3 = Color3.fromRGB(150, 180, 160); libLbl.Size = UDim2.new(1, 0, 0, 22)
 				end
 
-				-- ID table
+				-- ID table. Roblox silently truncates TextBox.Text at 16,384 chars
+				-- (~300 entries), so big exports are written to a .txt on disk via
+				-- the Uploader instead of shown inline (bug: 334-icon export lost
+				-- its last ~50 entries to the cap).
+				local ID_TABLE_INLINE_MAX = 50
 				if showIdTable and uploadedN > 0 then
 					local idSec = bui.makeSection("ID table", cnt, 2)
 					local lines = { "return {" }
@@ -3816,19 +3820,35 @@ do
 						end
 					end
 					table.insert(lines, "}")
-					local idBox = Instance.new("TextBox")
-					idBox.BackgroundColor3 = Color3.fromRGB(30, 32, 40); idBox.BorderSizePixel = 0
-					idBox.TextColor3 = Color3.fromRGB(200, 210, 230); idBox.Font = Enum.Font.Code
-					idBox.TextSize = 12; idBox.ClearTextOnFocus = false; idBox.TextEditable = false
-					idBox.TextXAlignment = Enum.TextXAlignment.Left; idBox.TextYAlignment = Enum.TextYAlignment.Top
-					idBox.TextWrapped = true; idBox.Text = table.concat(lines, "\n")
-					local lineH = 15
-					idBox.Size = UDim2.new(1, 0, 0, math.max(60, (#lines) * lineH + 16))
-					local idp = Instance.new("UIPadding"); idp.PaddingTop = UDim.new(0, 6); idp.PaddingBottom = UDim.new(0, 6)
-					idp.PaddingLeft = UDim.new(0, 8); idp.PaddingRight = UDim.new(0, 8); idp.Parent = idBox
-					bui.corner(idBox, 4); idBox.Parent = idSec
-					local hint = bui.makeLabel("Click the box, Ctrl+A, Ctrl+C to copy.", idSec)
-					hint.TextSize = 11; hint.TextColor3 = Color3.fromRGB(120, 122, 135); hint.Size = UDim2.new(1, 0, 0, 18)
+					if uploadedN > ID_TABLE_INLINE_MAX then
+						local tok, tpath = uploader.saveText(table.concat(lines, "\n"), {
+							name = exportName .. " icon ids",
+							subdir = exportName,
+						})
+						local msgLbl = bui.makeLabel(
+							if tok
+								then string.format("Too many icons to show here — the %d icon IDs were saved to a local file:\n%s", uploadedN, tpath)
+								else "Too many icons to show the ID table here, and saving it to a file failed: " .. tpath,
+							idSec
+						)
+						msgLbl.TextWrapped = true; msgLbl.TextSize = 12
+						msgLbl.Size = UDim2.new(1, 0, 0, 56)
+						msgLbl.TextColor3 = if tok then Color3.fromRGB(150, 180, 160) else Color3.fromRGB(255, 180, 120)
+					else
+						local idBox = Instance.new("TextBox")
+						idBox.BackgroundColor3 = Color3.fromRGB(30, 32, 40); idBox.BorderSizePixel = 0
+						idBox.TextColor3 = Color3.fromRGB(200, 210, 230); idBox.Font = Enum.Font.Code
+						idBox.TextSize = 12; idBox.ClearTextOnFocus = false; idBox.TextEditable = false
+						idBox.TextXAlignment = Enum.TextXAlignment.Left; idBox.TextYAlignment = Enum.TextYAlignment.Top
+						idBox.TextWrapped = true; idBox.Text = table.concat(lines, "\n")
+						local lineH = 15
+						idBox.Size = UDim2.new(1, 0, 0, math.max(60, (#lines) * lineH + 16))
+						local idp = Instance.new("UIPadding"); idp.PaddingTop = UDim.new(0, 6); idp.PaddingBottom = UDim.new(0, 6)
+						idp.PaddingLeft = UDim.new(0, 8); idp.PaddingRight = UDim.new(0, 8); idp.Parent = idBox
+						bui.corner(idBox, 4); idBox.Parent = idSec
+						local hint = bui.makeLabel("Click the box, Ctrl+A, Ctrl+C to copy.", idSec)
+						hint.TextSize = 11; hint.TextColor3 = Color3.fromRGB(120, 122, 135); hint.Size = UDim2.new(1, 0, 0, 18)
+					end
 				end
 
 				-- Failed items with Select in Explorer

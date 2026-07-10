@@ -714,11 +714,14 @@ function safeSubdir(name) {
 	return s;
 }
 
-// First free "<base>.png", then "<base> (2).png", ... so saves never overwrite.
-function uniquePngPath(dir, base) {
-	let p = path.join(dir, base + ".png");
-	for (let i = 2; fs.existsSync(p); i++) p = path.join(dir, base + " (" + i + ").png");
+// First free "<base><ext>", then "<base> (2)<ext>", ... so saves never overwrite.
+function uniquePath(dir, base, ext) {
+	let p = path.join(dir, base + ext);
+	for (let i = 2; fs.existsSync(p); i++) p = path.join(dir, base + " (" + i + ")" + ext);
 	return p;
+}
+function uniquePngPath(dir, base) {
+	return uniquePath(dir, base, ".png");
 }
 
 // Open the OS file browser with the saved PNG highlighted (best effort).
@@ -750,7 +753,7 @@ function revealFileOnce(filePath) {
 function startServer() {
 	server = http.createServer(async (req, res) => {
 		if (req.method === "GET" && req.url === "/ping") {
-			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "5", configured: canUpload(), saveDir: saveDir() });
+			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "6", configured: canUpload(), saveDir: saveDir() });
 		}
 		if (req.method === "POST" && req.url.startsWith("/batch-start")) {
 			await readBody(req);
@@ -779,6 +782,28 @@ function startServer() {
 			await readBody(req);
 			batchEnd();
 			return json(res, 200, { ok: true });
+		}
+		// Plain-text save (e.g. the Batch Export icon-id manifest, too big for a
+		// Studio TextBox). Body is UTF-8 text, written as "<name>.txt" under
+		// saveDir()/<subdir>, collision-safe like PNG saves. Must be matched
+		// before /save, whose startsWith("/save") would swallow this URL.
+		if (req.method === "POST" && req.url.startsWith("/save-text")) {
+			const rawName = req.headers["x-pf-name"] || "Text";
+			try {
+				const body = await readBody(req);
+				if (!body.length) return json(res, 400, { error: "Empty body." });
+				const sub = safeSubdir(req.headers["x-pf-subdir"]);
+				const dir = sub ? path.join(saveDir(), sub) : saveDir();
+				fs.mkdirSync(dir, { recursive: true });
+				const outPath = uniquePath(dir, safeFileName(rawName), ".txt");
+				fs.writeFileSync(outPath, body);
+				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
+				return json(res, 200, { path: outPath });
+			} catch (err) {
+				const msg = err && err.message ? err.message : String(err);
+				log(col("red", "✗ " + rawName + ": " + msg));
+				return json(res, 502, { error: msg });
+			}
 		}
 		if (req.method === "POST" && req.url.startsWith("/save")) {
 			const rawName = req.headers["x-pf-name"] || "Icon";
