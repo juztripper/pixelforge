@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.8.0"
+Changelog.VERSION = "2.0.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,21 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.0.0",
+		date = "2026-07-10",
+		changes = {
+			"PixelForge now looks and feels like part of Studio. Every panel, button, and label follows your Studio theme (light or dark, switching live), uses Studio's own fonts, and option pickers are real dropdowns that show every choice at once instead of arrow-cycling blind.",
+			"Capture UI elements with true transparency. A new 'UI element' capture source turns any selected Frame, ImageLabel, or button into a clean transparent image — perfect for thumbnails, HUD art, and GFX work.",
+			"New layered effects in the editor: outer glow (any color), drop shadow, and a background fill (solid or vertical gradient) — all live-previewed, non-destructive, saved in presets, and applied by Batch Export.",
+			"A proper color picker. Click any color swatch to open an HSV picker with a hue bar, hex entry, and quick swatches — no more cycling through 8 fixed colors.",
+			"Capture history: your last five captures are kept as clickable thumbnails on the Result tab. Retake never destroys work anymore — bring any recent shot back with one click and compare versions freely.",
+			"Frame and shoot without touching the dock: the viewport crop now carries a mini action bar with exact pixel width/height entry and a Capture button. Slider values can also be typed exactly.",
+			"The layout finally matches the workflow: Background moved next to the framing controls (it changes the capture, not the result), and the tabs are now Capture / Result / Presets.",
+			"Faster and safer: the pixel pipeline is natively compiled (several times faster at full resolution), a crash mid-capture can no longer leave your scene invisible or your lighting missing (both self-heal on next open), double-clicking Upload or Save can't create duplicates anymore, and Batch Export retries never re-save files or duplicate Library folders.",
+			"Batch Export ID tables that are too big for Studio's text box are now saved as a .txt next to your exported PNGs, so no ID is ever silently lost.",
+		},
+	},
 	{
 		version = "1.8.0",
 		date = "2026-07-06",

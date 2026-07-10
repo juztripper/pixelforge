@@ -112,7 +112,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
-	body.Text = "Anything visible in the viewport when you press Capture ends up in the icon: other plugin widgets, gizmos from non-PixelForge tools, Studio overlays, etc.\n\nPixelForge already hides your model's selection box and its own crop overlay during capture, but it can't touch other plugins or Studio chrome. Move or hide them first if needed.\n\nThis notice won't show again after you continue."
+	body.Text = "Anything visible in the viewport when you press Capture ends up in the icon: other plugin widgets, gizmos from non-PixelForge tools, Studio overlays, etc.\n\nPixelForge already hides your model's selection box and its own crop overlay during capture, but it can't touch other plugins or Studio chrome. Move or hide them first if needed.\n\nHeads up for photosensitive users: transparent captures briefly flash the viewport (the background switches between white and black for a few frames).\n\nThis notice won't show again after you continue."
 	body.Size = UDim2.new(1, 0, 0, 0)
 	body.AutomaticSize = Enum.AutomaticSize.Y
 	body.Parent = card
@@ -613,6 +613,19 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, osScale: number?
 	if opts.osScale and math.abs(opts.osScale - 1) > 0.01 then
 		subtitle.Text ..= string.format("  ·  Display scale %d%%", math.floor(opts.osScale * 100 + 0.5))
 	end
+
+	local shortcutsNote = Instance.new("TextLabel")
+	shortcutsNote.BackgroundTransparency = 1
+	shortcutsNote.Font = Theme.FONT
+	shortcutsNote.TextSize = 12
+	shortcutsNote.TextColor3 = Theme.color("SubText")
+	shortcutsNote.TextXAlignment = Enum.TextXAlignment.Center
+	shortcutsNote.TextWrapped = true
+	shortcutsNote.Text = "Keyboard shortcuts: PixelForge exposes Capture, Frame selection, and Save last PNG as bindable Studio actions — File → Advanced → Customize Shortcuts, search \"PixelForge\"."
+	shortcutsNote.Size = UDim2.new(1, 0, 0, 0)
+	shortcutsNote.AutomaticSize = Enum.AutomaticSize.Y
+	shortcutsNote.LayoutOrder = 2
+	shortcutsNote.Parent = bg
 	subtitle.Size = UDim2.new(1, 0, 0, 0)
 	subtitle.AutomaticSize = Enum.AutomaticSize.Y
 	subtitle.LayoutOrder = 2

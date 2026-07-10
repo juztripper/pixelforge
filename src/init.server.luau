@@ -1859,6 +1859,29 @@ versionLabel.TextSize = 11
 versionLabel.Text = "v" .. Changelog.VERSION
 versionLabel.Parent = statusBar
 
+-- Update beacon: Creator Store installs are named "cloud_<assetId>", and the
+-- store listing's Description carries the latest version string (kept current
+-- as a release step, see CLAUDE.md). MarketplaceService is an engine API, so
+-- this stays within the only-localhost HTTP constraint. Zero infrastructure —
+-- the same technique PhotoBooth uses. Local installs (no cloud_ prefix) skip.
+task.spawn(function()
+	local assetId = tonumber(string.match(plugin.Name, "^cloud_(%d+)"))
+	if not assetId then return end
+	local ok, info = pcall(function()
+		return game:GetService("MarketplaceService"):GetProductInfoAsync(assetId)
+	end)
+	if not ok or type(info) ~= "table" then return end
+	local latest = string.match(tostring(info.Description or ""), "%d+%.%d+%.%d+")
+	if not latest then return end
+	if Changelog.compareVersions(Changelog.VERSION, latest) < 0 then
+		versionLabel.Text = string.format("v%s → v%s", Changelog.VERSION, latest)
+		versionLabel.TextColor3 = Theme.color("WarningText")
+		pcall(function()
+			UI.addTooltip(versionLabel :: any, ("PixelForge %s is available. Update from Studio's Manage Plugins window."):format(latest))
+		end)
+	end
+end)
+
 local function setStatus(text: string, isError: boolean?)
 	status.Text = text
 	status.TextColor3 = if isError then Theme.color("ErrorText") else Theme.color("SubText")
