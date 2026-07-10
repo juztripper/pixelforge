@@ -503,9 +503,12 @@ end
 -- Like Studio's own tab strips: the active tab takes the content background,
 -- inactive tabs stay on the titlebar colour (re-applied on theme flips).
 local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
+-- Tabs are named by TASK (set up the shot / polish + publish the result),
+-- not by wizard step — the old "1 Frame / 2 Finish" numbering broke at the
+-- unnumbered Presets tab and mislabeled where Background lived.
 local tabBtns = {
-	Setup = makeTabButton("1  Frame", 1),
-	Capture = makeTabButton("2  Finish", 2),
+	Setup = makeTabButton("Capture", 1),
+	Capture = makeTabButton("Result", 2),
 	Presets = makeTabButton("Presets", 3),
 }
 local function setActiveTab(which: string)
@@ -870,7 +873,11 @@ fovHint.LayoutOrder = 4
 fovHint.Parent = cameraSection
 
 -- Background mode section
-local bgSection = makeSection("Background", tabCapture, 1)
+-- Background is a CAPTURE-TIME input (it decides how the shot is matted), so
+-- it lives with the framing controls. It used to sit on the results tab,
+-- where toggling it did nothing until a retake — the clearest IA inversion
+-- flagged by the 2.0 review.
+local bgSection = makeSection("Background", tabSetup, 5)
 local bgRow = Instance.new("Frame")
 bgRow.BackgroundTransparency = 1
 bgRow.Size = UDim2.new(1, 0, 0, 32)
@@ -1216,7 +1223,7 @@ end
 -- Fast path on the Frame tab: a new user can select something and capture
 -- without discovering that the action lives on another tab first.
 do
-	local section = makeSection("Ready", tabSetup, 5)
+	local section = makeSection("Ready", tabSetup, 6)
 	local hint = makeLabel("Select a Model or Part, adjust it in the viewport, then capture.", section)
 	hint.TextSize = 12
 	hint.TextWrapped = true
@@ -2504,6 +2511,18 @@ overlay.bindFraming({
 		cameraSliders.yaw.setValue(state.orbitYaw, false)
 		cameraSliders.pitch.setValue(state.orbitPitch, false)
 		applyOrbit()
+	end,
+	-- In-viewport action bar: typed exact pixel size routed through the same
+	-- commit path as the dock's size boxes (aspect lock included), and the
+	-- capture trigger, so a shot can be framed and taken without the dock.
+	setIconSize = function(w, h)
+		widthBox.Text = tostring(w)
+		heightBox.Text = tostring(h)
+		readSizes(if h ~= state.iconHeight and w == state.iconWidth then heightBox else widthBox)
+		overlay.refresh()
+	end,
+	requestCapture = function()
+		if editor.requestCapture then editor.requestCapture() end
 	end,
 })
 

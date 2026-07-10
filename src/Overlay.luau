@@ -234,6 +234,85 @@ function Overlay.create(deps)
 		end
 	end
 
+	-- --- In-viewport action bar ----------------------------------------------
+	-- Lives under the crop rectangle: exact pixel size (typed W × H) and the
+	-- capture trigger, so a shot can be framed AND taken without touching the
+	-- dock (the PhotoBooth-style flow). Deliberately theme-stable dark chrome:
+	-- it draws over the 3D viewport, not over Studio panels.
+	local actionBar = Instance.new("Frame")
+	actionBar.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
+	actionBar.BackgroundTransparency = 0.08
+	actionBar.BorderSizePixel = 0
+	actionBar.AnchorPoint = Vector2.new(0.5, 0)
+	actionBar.Size = UDim2.fromOffset(190, 28)
+	actionBar.Visible = false
+	do
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 5)
+		c.Parent = actionBar
+	end
+	actionBar.Parent = overlayFrame
+
+	local function sizeBox(x: number): TextBox
+		local tb = Instance.new("TextBox")
+		tb.BackgroundColor3 = Color3.fromRGB(45, 47, 54)
+		tb.BorderSizePixel = 0
+		tb.TextColor3 = Color3.fromRGB(235, 235, 240)
+		tb.Font = Enum.Font.Code
+		tb.TextSize = 12
+		tb.ClearTextOnFocus = false
+		tb.Size = UDim2.fromOffset(44, 20)
+		tb.Position = UDim2.fromOffset(x, 4)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 3)
+		c.Parent = tb
+		tb.Parent = actionBar
+		return tb
+	end
+	local wBox = sizeBox(6)
+	local xLabel = Instance.new("TextLabel")
+	xLabel.BackgroundTransparency = 1
+	xLabel.TextColor3 = Color3.fromRGB(160, 162, 170)
+	xLabel.Font = Enum.Font.Code
+	xLabel.TextSize = 12
+	xLabel.Text = "×"
+	xLabel.Size = UDim2.fromOffset(12, 20)
+	xLabel.Position = UDim2.fromOffset(50, 4)
+	xLabel.Parent = actionBar
+	local hBox = sizeBox(62)
+
+	local shootBtn = Instance.new("TextButton")
+	shootBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
+	shootBtn.BorderSizePixel = 0
+	shootBtn.TextColor3 = Color3.fromRGB(245, 248, 250)
+	shootBtn.Font = Enum.Font.SourceSansSemibold
+	shootBtn.TextSize = 13
+	shootBtn.Text = "Capture"
+	shootBtn.Size = UDim2.fromOffset(72, 20)
+	shootBtn.Position = UDim2.new(1, -78, 0, 4)
+	do
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 3)
+		c.Parent = shootBtn
+	end
+	shootBtn.Parent = actionBar
+
+	local function commitTypedSize()
+		if not hooks or not hooks.setIconSize then return end
+		local w = tonumber(string.match(wBox.Text, "%d+"))
+		local h = tonumber(string.match(hBox.Text, "%d+"))
+		if w or h then
+			hooks.setIconSize(w or state.iconWidth, h or state.iconHeight)
+		end
+		wBox.Text = tostring(state.iconWidth)
+		hBox.Text = tostring(state.iconHeight)
+	end
+	wBox.FocusLost:Connect(commitTypedSize)
+	hBox.FocusLost:Connect(commitTypedSize)
+	shootBtn.MouseButton1Click:Connect(function()
+		if hooks and hooks.requestCapture then hooks.requestCapture() end
+	end)
+
 	local function refresh()
 		local cam = Workspace.CurrentCamera
 		if not cam then return end
@@ -288,6 +367,22 @@ function Overlay.create(deps)
 			gripB.Position = UDim2.fromOffset(cropX + cropW / 2, cropY + cropH)
 			gripL.Position = UDim2.fromOffset(cropX, cropY + cropH / 2)
 			gripR.Position = UDim2.fromOffset(cropX + cropW, cropY + cropH / 2)
+		end
+
+		-- Action bar: centred under the crop rect, tucked inside it when the
+		-- crop touches the viewport bottom. Works in every capture mode (it
+		-- needs no framing info, just the capture + size hooks). The size boxes
+		-- mirror live state except while the user is typing in them.
+		local showBar = hooks ~= nil and hooks.requestCapture ~= nil
+		actionBar.Visible = showBar
+		if showBar then
+			local barY = cropY + cropH + 8
+			if barY + 32 > vp.Y then
+				barY = cropY + cropH - 36
+			end
+			actionBar.Position = UDim2.fromOffset(cropX + cropW / 2, barY)
+			if not wBox:IsFocused() then wBox.Text = tostring(state.iconWidth) end
+			if not hBox:IsFocused() then hBox.Text = tostring(state.iconHeight) end
 		end
 	end
 
