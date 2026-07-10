@@ -21,9 +21,9 @@ export type PresetValues = {
 	panY: number,
 	centerMode: string,     -- "Model" / "PrimaryPart" / "Custom"
 	backgroundMode: string, -- "Transparent" / "Solid"
-	keyA: { number },       -- {R, G, B} floats 0..1
-	keyB: { number },
-	solidBg: { number },
+	-- (Older presets may also carry keyA/keyB from the retired chroma-key
+	-- capture; sanitize simply drops them.)
+	solidBg: { number },    -- {R, G, B} floats 0..1
 	-- Post-capture editor. All optional: older presets default these to no-op.
 	hueShift: number,           -- degrees, -180..180
 	saturation: number,         -- -1..1 (0 = no change)
@@ -63,8 +63,6 @@ function Presets.fromState(name: string, state: any): Preset
 			panY = state.panY,
 			centerMode = state.centerMode,
 			backgroundMode = state.backgroundMode,
-			keyA = rgbFromColor3(state.keyA),
-			keyB = rgbFromColor3(state.keyB),
 			solidBg = rgbFromColor3(state.solidBg),
 			hueShift = state.hueShift,
 			saturation = state.saturation,
@@ -111,8 +109,6 @@ function Presets.sanitize(raw: any): Preset?
 			panY = num(v.panY, 0),
 			centerMode = str(v.centerMode, "Model"),
 			backgroundMode = str(v.backgroundMode, "Transparent"),
-			keyA = rgb(v.keyA, { 1, 0, 1 }),
-			keyB = rgb(v.keyB, { 0, 1, 0 }),
 			solidBg = rgb(v.solidBg, { 40 / 255, 44 / 255, 52 / 255 }),
 			hueShift = num(v.hueShift, 0),
 			saturation = num(v.saturation, 0),

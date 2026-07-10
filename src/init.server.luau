@@ -26,14 +26,11 @@ if not plugin then
 	return
 end
 
-local CaptureService = game:GetService("CaptureService")
 local AssetService = game:GetService("AssetService")
 local HttpService = game:GetService("HttpService")
 local Selection = game:GetService("Selection")
-local CoreGui = game:GetService("CoreGui")
 local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
-local StudioService = game:GetService("StudioService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
@@ -114,8 +111,6 @@ local function aspectRatioValue(name: string): number?
 	else return nil end
 end
 
-local DEFAULT_KEY_A = Color3.fromRGB(255, 0, 255)
-local DEFAULT_KEY_B = Color3.fromRGB(0, 255, 0)
 local DEFAULT_SOLID_BG = Color3.fromRGB(40, 44, 52)
 
 -- Settings persistence keys
@@ -145,8 +140,6 @@ local state = {
 	captureSource = "Selected model",
 	backgroundMode = "Transparent", -- or "Solid"
 	solidBg = DEFAULT_SOLID_BG,
-	keyA = DEFAULT_KEY_A,
-	keyB = DEFAULT_KEY_B,
 	-- Post-capture editor: HSV-style colour grading + outline. Stored on the
 	-- state so presets can capture them. They apply on top of the immutable
 	-- `originalBuffer` (full-res capture) for upload, and on top of the
@@ -162,6 +155,12 @@ local state = {
 	originalBuffer = nil :: buffer?,
 	originalWidth = 0,
 	originalHeight = 0,
+	-- Name of the target at CAPTURE time; Upload/Save name the asset from this
+	-- (never from the live selection, which may have changed since).
+	capturedName = nil :: string?,
+	-- Async re-entrancy guards for the Upload / Save PNG buttons.
+	uploadBusy = false,
+	saveBusy = false,
 	previewBuffer = nil :: buffer?,
 	previewWidth = 0,
 	previewHeight = 0,
@@ -176,67 +175,10 @@ local state = {
 -- Persistence (plugin:GetSetting / SetSetting)
 -- =====================================================================
 
-local function loadSettings()
-	local function get(key: string, default: any): any
-		local ok, v = pcall(function() return plugin:GetSetting(SETTING_PREFIX .. key) end)
-		if not ok or v == nil then return default end
-		return v
-	end
-	local function asColor3(t: any, default: Color3): Color3
-		if type(t) == "table" and t[1] and t[2] and t[3] then
-			return Color3.new(t[1], t[2], t[3])
-		end
-		return default
-	end
-	state.iconWidth = get("iconWidth", DEFAULT_ICON_SIZE)
-	state.iconHeight = get("iconHeight", DEFAULT_ICON_SIZE)
-	state.fov = get("fov", DEFAULT_FOV)
-	state.orbitYaw = get("orbitYaw", DEFAULT_ORBIT_YAW)
-	state.orbitPitch = get("orbitPitch", DEFAULT_ORBIT_PITCH)
-	state.orbitRoll = get("orbitRoll", DEFAULT_ORBIT_ROLL)
-	state.orbitDistance = get("orbitDistance", DEFAULT_ORBIT_DISTANCE)
-	state.panX = get("panX", DEFAULT_PAN_X)
-	state.panY = get("panY", DEFAULT_PAN_Y)
-	local mode = get("centerMode", "Model")
-	-- Coming back as "Custom" is fine; with no part picked yet we just fall
-	-- back to Model framing inside getFramingTarget.
-	if mode == "Model" or mode == "PrimaryPart" or mode == "Custom" then
-		state.centerMode = mode
-	end
-	state.aspectRatio = get("aspectRatio", "1:1")
-	state.backgroundMode = get("backgroundMode", "Transparent")
-	state.keyA = asColor3(get("keyA", nil), DEFAULT_KEY_A)
-	state.keyB = asColor3(get("keyB", nil), DEFAULT_KEY_B)
-	state.solidBg = asColor3(get("solidBg", nil), DEFAULT_SOLID_BG)
-end
-
-local function saveSettings()
-	local function set(key: string, value: any)
-		pcall(function() plugin:SetSetting(SETTING_PREFIX .. key, value) end)
-	end
-	local function fromColor3(c: Color3): { number }
-		return { c.R, c.G, c.B }
-	end
-	set("iconWidth", state.iconWidth)
-	set("iconHeight", state.iconHeight)
-	set("fov", state.fov)
-	set("orbitYaw", state.orbitYaw)
-	set("orbitPitch", state.orbitPitch)
-	set("orbitRoll", state.orbitRoll)
-	set("orbitDistance", state.orbitDistance)
-	set("panX", state.panX)
-	set("panY", state.panY)
-	set("centerMode", state.centerMode)
-	set("aspectRatio", state.aspectRatio)
-	set("backgroundMode", state.backgroundMode)
-	set("keyA", fromColor3(state.keyA))
-	set("keyB", fromColor3(state.keyB))
-	set("solidBg", fromColor3(state.solidBg))
-end
-
--- Legacy persisted UI state is intentionally not loaded. The live session now
--- survives a dock close in memory; explicit Start over returns to defaults.
--- Saved presets are still loaded because they are user-authored data.
+-- Legacy persisted UI state is intentionally not loaded or saved anymore (the
+-- old loadSettings/saveSettings pair is gone). The live session survives a dock
+-- close in memory; explicit Start over returns to defaults and also wipes the
+-- legacy backing keys. Saved presets are still loaded: user-authored data.
 
 -- Presets are stored as a single JSON-encoded list under one settings key.
 -- Each entry is a `Presets.Preset` (name + serialized values).
@@ -422,6 +364,7 @@ do
 			-- camera immediately but keep the capture, edits, and framing in memory
 			-- so reopening the dock resumes exactly where the user left off.
 			if editor.rememberCamera then editor.rememberCamera() end
+			if editor.cancelCameraTween then editor.cancelCameraTween() end
 			studio.restore()
 			if hasBeenOpened then hasBeenOpened = false end
 		end
@@ -615,6 +558,8 @@ local selSection = makeSection("Selection", tabSetup, 2)
 local selectionLabel = makeLabel("(nothing selected)", selSection)
 selectionLabel.LayoutOrder = 1
 selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
+-- Long model names get an ellipsis instead of clipping mid-word.
+selectionLabel.TextTruncate = Enum.TextTruncate.AtEnd
 
 -- Size section
 local sizeSection = makeSection("Icon size", tabSetup, 3)
@@ -1008,14 +953,6 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	return read, setCurrent, row
 end
 
--- The transparent-mode chroma keys (Key A/B) are an internal detail of the
--- two-pass capture; users never need to pick them, so they get no UI and just
--- keep their defaults. These shims keep the capture deps + preset-apply paths
--- working unchanged without the two color rows taking up space.
-local function readKeyA(): Color3 return state.keyA end
-local function readKeyB(): Color3 return state.keyB end
-local function setKeyA(c: Color3) state.keyA = c end
-local function setKeyB(c: Color3) state.keyB = c end
 -- Only the Solid background colour needs a picker, and only in Solid mode (the
 -- row is shown/hidden by refreshButtonStates).
 local readSolid, setSolid, solidColorRow = colorRow(bgSection, "Color", state.solidBg, function(c) state.solidBg = c end)
@@ -1892,8 +1829,7 @@ heightBox.FocusLost:Connect(function() readSizes(heightBox) end)
 local overlay = OverlayModule.create({ state = state, stroke = stroke })
 
 -- Closing the widget only restores Studio state; the PixelForge session remains
--- in memory until Start over or plugin unload. saveSettings remains only for
--- legacy compatibility with settings written by older versions.
+-- in memory until Start over or plugin unload.
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	overlay.setActive(widget.Enabled)
 end)
@@ -2013,6 +1949,18 @@ local function getFramingTarget(target: Instance, v: any?): (Vector3, number)
 end
 
 local activeCameraTween: Tween? = nil
+
+-- Cancel any in-flight camera tween. MUST run before the Studio-snapshot
+-- camera restore on dock close/unload: a still-playing 0.45s tween keeps
+-- writing cam.CFrame after the restore, silently overriding the user's camera
+-- with the preset/fit position. Exposed on `editor` because the widget's
+-- Enabled handler is wired before this local exists.
+editor.cancelCameraTween = function()
+	if activeCameraTween then
+		pcall(function() (activeCameraTween :: Tween):Cancel() end)
+		activeCameraTween = nil
+	end
+end
 
 local function orbitTargetCFrame(model: Model, v: any?): (CFrame, number, Vector3, number)
 	v = v or state
@@ -2512,13 +2460,19 @@ end
 -- are anonymous closures (no new main-chunk locals) so they don't count against
 -- the 200-local register budget.
 overlay.bindFraming({
+	-- Returning nil hides the grips and disables wheel-zoom (the overlay gates
+	-- everything on it). Whole view is the free-camera workflow: the orbit state
+	-- these grips write belongs to Selected-model mode, and applying it there
+	-- yanked the camera to stale framing and locked it Scriptable.
 	getFrameInfo = function()
+		if state.captureSource ~= "Selected model" then return nil end
 		local m = getSelectedModel()
 		if not m then return nil end
 		local _, dist, _, radius = orbitTargetCFrame(m)
 		return dist, radius
 	end,
 	setPan = function(x, y)
+		if state.captureSource ~= "Selected model" then return end
 		state.panX = math.clamp(x, PAN_MIN, PAN_MAX)
 		state.panY = math.clamp(y, PAN_MIN, PAN_MAX)
 		cameraSliders.panX.setValue(state.panX, false)
@@ -2526,6 +2480,7 @@ overlay.bindFraming({
 		applyOrbit()
 	end,
 	setDistance = function(d)
+		if state.captureSource ~= "Selected model" then return end
 		state.orbitDistance = math.clamp(d, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
 		cameraSliders.distance.setValue(state.orbitDistance, false)
 		applyOrbit()
@@ -2534,6 +2489,7 @@ overlay.bindFraming({
 	-- selected model by setting yaw/pitch (clamped to the slider range), then
 	-- re-frame via the same applyOrbit the sliders use.
 	setOrbit = function(yaw, pitch)
+		if state.captureSource ~= "Selected model" then return end
 		state.orbitYaw = math.clamp(yaw, ORBIT_YAW_MIN, ORBIT_YAW_MAX)
 		state.orbitPitch = math.clamp(pitch, ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
 		cameraSliders.yaw.setValue(state.orbitYaw, false)
@@ -2763,8 +2719,6 @@ applyPreset = function(p)
 	state.panY = v.panY
 	state.centerMode = v.centerMode
 	state.backgroundMode = v.backgroundMode
-	state.keyA = Presets.color3FromRGB(v.keyA)
-	state.keyB = Presets.color3FromRGB(v.keyB)
 	state.solidBg = Presets.color3FromRGB(v.solidBg)
 	state.hueShift = v.hueShift
 	state.saturation = v.saturation
@@ -2787,12 +2741,10 @@ applyPreset = function(p)
 	cameraSliders.panX.setValue(state.panX, false)
 	cameraSliders.panY.setValue(state.panY, false)
 	targetCycle.setValue(state.centerMode, false)
-	-- targetCycle's onChange normally toggles customRow + applies orbit; mirror
-	-- the visibility bit here since we passed silent=false.
+	-- targetCycle's onChange normally toggles customRow + applies orbit; we
+	-- called setValue with fireChange=false, so mirror the visibility bit here.
 	if customRow then customRow.Visible = (state.centerMode == "Custom") end
 	updateCustomLabel()
-	setKeyA(state.keyA, true)
-	setKeyB(state.keyB, true)
 	setSolid(state.solidBg, true)
 	editor.hueSlider.setValue(state.hueShift, false)
 	editor.satSlider.setValue(state.saturation, false)
@@ -3108,8 +3060,6 @@ local captureCtl = CaptureModule.create({
 	previewImage = previewImage,
 	overlayGui = overlay.gui,
 	editor = editor,
-	readKeyA = readKeyA,
-	readKeyB = readKeyB,
 	readSolid = readSolid,
 	-- Capture calls this when the user tries to capture during a playtest, which
 	-- Roblox does not allow; we explain the editor-only workflow instead.
@@ -3346,6 +3296,15 @@ do
 		end
 
 		local buildSetup
+		-- Which pane the dock currently shows ("setup" / "capturing" / "review" /
+		-- "done"). Reopening the dock only re-renders the setup pane; rebuilding
+		-- mid-flow would destroy the Review grid or the Done report (IDs, errors,
+		-- retry actions) with no way back.
+		local batchStage = "setup"
+		-- Library folder for the current export, created once at first publish and
+		-- reused by retries/re-captures so one export never creates duplicate
+		-- Library folders. Reset when a new export is set up.
+		local batchFolderId = nil
 
 		local function stageModel(t)
 			local par, piv = t.Parent, t:GetPivot()
@@ -3409,9 +3368,11 @@ do
 			end
 
 			batchRunning = true; batchCancel = false
+			batchStage = "capturing"
 			clearCnt()
 			local sec = bui.makeSection("Capturing", cnt, 1)
 			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			big.TextTruncate = Enum.TextTruncate.AtEnd
 			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
 			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
 			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
@@ -3421,7 +3382,7 @@ do
 			local opts = {
 				iconWidth = v.iconWidth, iconHeight = v.iconHeight,
 				backgroundMode = v.backgroundMode,
-				keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+				solidBg = c3f(v.solidBg),
 				frameValues = v,
 			}
 			local cam = Workspace.CurrentCamera
@@ -3501,6 +3462,7 @@ do
 		end
 
 		buildReview = function(items, v, doSave, doUpload)
+			batchStage = "review"
 			clearCnt()
 			local THUMB = 96
 
@@ -3703,9 +3665,11 @@ do
 
 		buildDone = function(kept, allItems, v, doSave, doUpload)
 			batchRunning = true; batchCancel = false
+			batchStage = "done"
 			clearCnt()
 			local sec = bui.makeSection("Publishing", cnt, 1)
 			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			big.TextTruncate = Enum.TextTruncate.AtEnd
 			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
 			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
 			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
@@ -3719,13 +3683,16 @@ do
 				})
 
 				local results = {}
-				local folderId = nil
-				if doUpload then
+				-- One Library folder per export, created lazily and REUSED by
+				-- retries (batchFolderId) so retrying failures cannot create a
+				-- duplicate folder next to the one already holding successes.
+				if doUpload and not batchFolderId then
 					pcall(function()
 						local f = library.addFolder(exportName)
-						folderId = f.id
+						batchFolderId = f.id
 					end)
 				end
+				local folderId = batchFolderId
 				local pubT0 = os.clock()
 				for i, it in kept do
 					if batchCancel then break end
@@ -3734,21 +3701,30 @@ do
 						local rem = (os.clock() - pubT0) / (i - 1) * (#kept - i + 1)
 						eta.Text = string.format("About %ds left", math.ceil(rem))
 					end
-					local r = { name = it.name, model = it.model, saved = false, uploaded = false, imageId = nil, error = nil }
-					if doSave then
+					-- Per-step progress lives on the item record itself (savedOk /
+					-- uploadedOk survive into "Retry failed", which passes the same
+					-- records back). Without this, retrying a failed upload in
+					-- "Both" mode re-saved the already-written PNG as "name (2).png".
+					local r = {
+						name = it.name, model = it.model,
+						saved = it.savedOk == true, uploaded = it.uploadedOk == true,
+						imageId = it.imageId, error = nil,
+					}
+					if doSave and not it.savedOk then
 						local sok, sp = uploader.save(it.buf, {
 							width = v.iconWidth, height = v.iconHeight,
 							name = it.name, subdir = exportName,
 						})
-						if sok then r.saved = true; r.path = sp
+						if sok then it.savedOk = true; r.saved = true; r.path = sp
 						else r.error = sp end
 					end
-					if doUpload and not r.error then
+					if doUpload and not r.error and not it.uploadedOk then
 						local uok, uid = uploader.upload(it.buf, {
 							width = v.iconWidth, height = v.iconHeight,
 							name = it.name,
 						})
 						if uok then
+							it.uploadedOk = true; it.imageId = uid
 							r.uploaded = true; r.imageId = uid
 							pcall(function() library.addItem(uid, it.name, folderId) end)
 						else
@@ -3806,11 +3782,13 @@ do
 					libLbl.TextColor3 = Color3.fromRGB(150, 180, 160); libLbl.Size = UDim2.new(1, 0, 0, 22)
 				end
 
-				-- ID table. Roblox silently truncates TextBox.Text at 16,384 chars
-				-- (~300 entries), so big exports are written to a .txt on disk via
-				-- the Uploader instead of shown inline (bug: 334-icon export lost
-				-- its last ~50 entries to the cap).
-				local ID_TABLE_INLINE_MAX = 50
+				-- ID table. Roblox silently truncates TextBox.Text at 16,384 chars,
+				-- so the table is shown inline only when the ACTUAL text fits (with
+				-- headroom) — an entry count is the wrong proxy: 50 long-named icons
+				-- can bust the cap while 300 short ones fit. Oversized tables are
+				-- written to a .txt on disk via the Uploader instead (bug: a 334-icon
+				-- export lost its last ~50 entries to the cap).
+				local ID_TABLE_INLINE_MAX_CHARS = 15000
 				if showIdTable and uploadedN > 0 then
 					local idSec = bui.makeSection("ID table", cnt, 2)
 					local lines = { "return {" }
@@ -3820,27 +3798,31 @@ do
 						end
 					end
 					table.insert(lines, "}")
-					if uploadedN > ID_TABLE_INLINE_MAX then
-						local tok, tpath = uploader.saveText(table.concat(lines, "\n"), {
+					local idText = table.concat(lines, "\n")
+					if #idText > ID_TABLE_INLINE_MAX_CHARS then
+						local tok, pathOrErr = uploader.saveText(idText, {
 							name = exportName .. " icon ids",
 							subdir = exportName,
 						})
-						local msgLbl = bui.makeLabel(
-							if tok
-								then string.format("Too many icons to show here — the %d icon IDs were saved to a local file:\n%s", uploadedN, tpath)
-								else "Too many icons to show the ID table here, and saving it to a file failed: " .. tpath,
-							idSec
-						)
+						local msgLbl = bui.makeLabel("", idSec)
 						msgLbl.TextWrapped = true; msgLbl.TextSize = 12
-						msgLbl.Size = UDim2.new(1, 0, 0, 56)
-						msgLbl.TextColor3 = if tok then Color3.fromRGB(150, 180, 160) else Color3.fromRGB(255, 180, 120)
+						-- Auto-height: a long save path (or error) must never clip.
+						msgLbl.AutomaticSize = Enum.AutomaticSize.Y
+						msgLbl.Size = UDim2.new(1, 0, 0, 0)
+						if tok then
+							msgLbl.Text = string.format("Too many icons to show here — the %d icon IDs were saved to a local file:\n%s", uploadedN, pathOrErr)
+							msgLbl.TextColor3 = Color3.fromRGB(150, 180, 160)
+						else
+							msgLbl.Text = "Too many icons to show the ID table here, and saving it to a file failed: " .. pathOrErr
+							msgLbl.TextColor3 = Color3.fromRGB(255, 180, 120)
+						end
 					else
 						local idBox = Instance.new("TextBox")
 						idBox.BackgroundColor3 = Color3.fromRGB(30, 32, 40); idBox.BorderSizePixel = 0
 						idBox.TextColor3 = Color3.fromRGB(200, 210, 230); idBox.Font = Enum.Font.Code
 						idBox.TextSize = 12; idBox.ClearTextOnFocus = false; idBox.TextEditable = false
 						idBox.TextXAlignment = Enum.TextXAlignment.Left; idBox.TextYAlignment = Enum.TextYAlignment.Top
-						idBox.TextWrapped = true; idBox.Text = table.concat(lines, "\n")
+						idBox.TextWrapped = true; idBox.Text = idText
 						local lineH = 15
 						idBox.Size = UDim2.new(1, 0, 0, math.max(60, (#lines) * lineH + 16))
 						local idp = Instance.new("UIPadding"); idp.PaddingTop = UDim.new(0, 6); idp.PaddingBottom = UDim.new(0, 6)
@@ -3912,7 +3894,11 @@ do
 						for _, r in failedItems do
 							for _, it in allItems do
 								if it.model == r.model and it.buf then
-									table.insert(retryItems, { name = r.name, model = it.model, buf = it.buf, ok = true, keep = true })
+									-- Pass the ORIGINAL record (not a copy) so its
+									-- savedOk/uploadedOk progress carries into the
+									-- retry and completed steps are not redone.
+									it.keep = true
+									table.insert(retryItems, it)
 									break
 								end
 							end
@@ -3944,6 +3930,8 @@ do
 		end
 
 		buildSetup = function()
+			batchStage = "setup"
+			batchFolderId = nil
 			clearCnt(); batchCancel = false
 			local helperSec = bui.makeSection("Uploader", cnt, 0)
 			local helperLabel = bui.makeLabel("Checking Uploader in the background...", helperSec)
@@ -4141,7 +4129,12 @@ do
 		end
 
 		batchHandle.onClose = function() batchCancel = true end
-		batchHandle.rebuild = buildSetup
+		-- Reopening the dock refreshes ONLY the setup pane (Uploader banner,
+		-- selection state). Mid-flow panes are left alone: rebuilding used to
+		-- wipe the Review grid and the Done report (IDs, errors, retry actions).
+		batchHandle.rebuild = function()
+			if batchStage == "setup" then buildSetup() end
+		end
 		buildSetup()
 	end
 
@@ -4193,6 +4186,11 @@ uploadButton.MouseButton1Click:Connect(function()
 		setStatus("Capture an icon first, then Upload to Roblox.", true)
 		return
 	end
+	-- Re-entrancy guard: the async flow below spans seconds, and the button
+	-- still receives clicks while it runs -- each one used to start ANOTHER
+	-- upload, creating duplicate Roblox assets + Library entries.
+	if state.uploadBusy then return end
+	state.uploadBusy = true
 	uploadButton.AutoButtonColor = false
 	uploadButton.Text = "Uploading..."
 	-- Readiness check runs async: the localhost probe can take seconds to fail
@@ -4201,6 +4199,9 @@ uploadButton.MouseButton1Click:Connect(function()
 	setStatus("Checking the Uploader…")
 
 	task.spawn(function()
+		-- pcall'd so an unexpected error can never strand the busy flag and a
+		-- permanently dead "Uploading..." button.
+		local okRun, runErr = pcall(function()
 		local readiness = uploader.getStatus()
 		editor.applyUploaderState(readiness)
 		if not readiness.running or not readiness.configured then
@@ -4224,8 +4225,10 @@ uploadButton.MouseButton1Click:Connect(function()
 			return
 		end
 
-		local model = getSelectedModel()
-		local assetName = if model then model.Name else "Icon"
+		-- Name the asset after what was actually CAPTURED, not whatever happens
+		-- to be selected now -- clicking another model between capture and
+		-- upload used to mislabel the asset (and its Library entry).
+		local assetName = state.capturedName or "Icon"
 
 		local function finishUI()
 			uploadButton.Text = "Upload to Roblox"
@@ -4260,6 +4263,13 @@ uploadButton.MouseButton1Click:Connect(function()
 			return
 		end
 		onSuccess(imageIdOrErr, "the PixelForge Uploader", decalId)
+		end)
+		state.uploadBusy = false
+		if not okRun then
+			uploadButton.AutoButtonColor = true
+			uploadButton.Text = "Upload to Roblox"
+			setStatus("Upload error: " .. tostring(runErr), true)
+		end
 	end)
 end)
 
@@ -4277,12 +4287,17 @@ editor.requestSave = function()
 		setStatus("Capture an icon first, then Save PNG.", true)
 		return
 	end
+	-- Re-entrancy guard, same as Upload: clicks during the async save used to
+	-- start parallel saves and write duplicate "name (2).png" files.
+	if state.saveBusy then return end
+	state.saveBusy = true
 	savePngButton.AutoButtonColor = false
 	-- Async readiness check, same reasoning as Upload: an offline localhost
 	-- probe can take seconds to fail and must not freeze the click handler.
 	setStatus("Checking the Uploader…")
 
 	task.spawn(function()
+		local okRun, runErr = pcall(function()
 		local function finishUI()
 			editor.refreshActionStates()
 		end
@@ -4304,8 +4319,8 @@ editor.requestSave = function()
 			return
 		end
 
-		local model = getSelectedModel()
-		local assetName = if model then model.Name else "Icon"
+		-- Same capture-time name as Upload (see the note there).
+		local assetName = state.capturedName or "Icon"
 
 		local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
 			width = fullW,
@@ -4319,6 +4334,12 @@ editor.requestSave = function()
 			return
 		end
 		setStatus("Saved PNG to " .. tostring(pathOrErr))
+		end)
+		state.saveBusy = false
+		if not okRun then
+			editor.refreshActionStates()
+			setStatus("Save error: " .. tostring(runErr), true)
+		end
 	end)
 end
 savePngButton.MouseButton1Click:Connect(editor.requestSave)
@@ -4359,9 +4380,10 @@ end
 -- =====================================================================
 
 editor.resetSession = function()
-	-- Persisted-setting keys wiped here. Keep this list in sync with
-	-- saveSettings (we are intentionally not wiping `presets`,
-	-- `WelcomeShown`, or `CaptureWarningShown`). Defined inside the
+	-- Legacy persisted-setting keys wiped here: older plugin versions saved
+	-- these per-control values (including the retired chroma keyA/keyB), and
+	-- Start over is where we clear them out. We are intentionally not wiping
+	-- `presets`, `WelcomeShown`, or `CaptureWarningShown`. Defined inside the
 	-- function rather than at file scope to spare a main-chunk local slot.
 	local RESET_SETTING_KEYS = {
 		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch", "orbitRoll",
@@ -4385,6 +4407,7 @@ editor.resetSession = function()
 	state.originalHeight = 0
 	state.previewWidth = 0
 	state.previewHeight = 0
+	state.capturedName = nil
 
 	-- 2. Reset every user-tweakable value back to its compile-time default.
 	state.iconWidth = DEFAULT_ICON_SIZE
@@ -4400,8 +4423,6 @@ editor.resetSession = function()
 	state.centerMode = "Model"
 	state.centerCustomPart = nil
 	state.backgroundMode = "Transparent"
-	state.keyA = DEFAULT_KEY_A
-	state.keyB = DEFAULT_KEY_B
 	state.solidBg = DEFAULT_SOLID_BG
 	state.hueShift = 0
 	state.saturation = 0
@@ -4434,8 +4455,6 @@ editor.resetSession = function()
 		cameraSliders.advancedToggle.Text = "Advanced camera  >"
 		if customRow then customRow.Visible = (state.centerMode == "Custom") end
 		updateCustomLabel()
-		setKeyA(state.keyA, true)
-		setKeyB(state.keyB, true)
 		setSolid(state.solidBg, true)
 		editor.hueSlider.setValue(0, false)
 		editor.satSlider.setValue(0, false)
@@ -4481,6 +4500,7 @@ editor.startOverButton.MouseButton1Click:Connect(editor.resetSession)
 plugin.Unloading:Connect(function()
 	-- Final safety net: undo any live Studio modifications. Covers Studio
 	-- close, plugin uninstall/update, and any other reason we get unloaded.
+	if editor.cancelCameraTween then pcall(editor.cancelCameraTween) end
 	pcall(studio.restore)
 	if overlay then overlay.destroy() end
 	-- Destroy the EditableImages but don't run a full resetSession here: it

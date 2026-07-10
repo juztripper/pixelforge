@@ -490,20 +490,22 @@ function LibraryUI.create(deps: {
 	local function openMenu(anchor: GuiObject, entries: { { label: string, onClick: () -> (), danger: boolean? } })
 		closePopup()
 
+		-- ZIndex above the tooltips (100) so an open menu always draws over the
+		-- hover tip still attached to the kebab that opened it.
 		local catcher = Instance.new("TextButton")
 		catcher.Text = ""
 		catcher.AutoButtonColor = false
 		catcher.BackgroundTransparency = 1
 		catcher.BorderSizePixel = 0
 		catcher.Size = UDim2.fromScale(1, 1)
-		catcher.ZIndex = 50
+		catcher.ZIndex = 149
 		catcher.Parent = root
 		catcher.MouseButton1Click:Connect(closePopup)
 
 		local menu = Instance.new("Frame")
 		menu.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
 		menu.BorderSizePixel = 0
-		menu.ZIndex = 51
+		menu.ZIndex = 150
 		menu.AutomaticSize = Enum.AutomaticSize.Y
 		menu.AnchorPoint = Vector2.new(1, 0)
 		corner(menu, 4)
@@ -518,6 +520,9 @@ function LibraryUI.create(deps: {
 		list.SortOrder = Enum.SortOrder.LayoutOrder
 		list.Parent = menu
 
+		-- Shared with the flip-up height estimate below: they must agree or
+		-- near-bottom menus stop flipping when they should.
+		local MENU_ROW_H, MENU_PAD = 24, 4
 		for i, entry in entries do
 			local restColor = if entry.danger then Color3.fromRGB(220, 130, 130) else Color3.fromRGB(230, 230, 240)
 			local hoverColor = if entry.danger then Color3.fromRGB(80, 40, 40) else Color3.fromRGB(55, 60, 75)
@@ -530,8 +535,8 @@ function LibraryUI.create(deps: {
 			b.TextSize = 12
 			b.TextXAlignment = Enum.TextXAlignment.Left
 			b.Text = "  " .. entry.label
-			b.Size = UDim2.new(1, 0, 0, 24)
-			b.ZIndex = 52
+			b.Size = UDim2.new(1, 0, 0, MENU_ROW_H)
+			b.ZIndex = 151
 			b.LayoutOrder = i
 			b.Parent = menu
 			b.MouseEnter:Connect(function() b.BackgroundColor3 = hoverColor end)
@@ -545,13 +550,20 @@ function LibraryUI.create(deps: {
 		-- Position the menu so its right edge aligns with the anchor's right
 		-- edge (kebab buttons live near the right of the row; this keeps the
 		-- menu inside the widget rather than spilling past the right margin).
+		-- Vertically it opens below the anchor, or FLIPS ABOVE it when there is
+		-- not enough room underneath (a kebab on the last visible card used to
+		-- push "Remove" off the bottom of the widget, unclickable).
 		local anchorPos = anchor.AbsolutePosition
 		local anchorSize = anchor.AbsoluteSize
 		local rootPos = root.AbsolutePosition
-		menu.Position = UDim2.fromOffset(
-			anchorPos.X + anchorSize.X - rootPos.X,
-			anchorPos.Y + anchorSize.Y - rootPos.Y + 2
-		)
+		local estHeight = #entries * MENU_ROW_H + MENU_PAD * 2
+		local yBelow = anchorPos.Y + anchorSize.Y - rootPos.Y + 2
+		local y = yBelow
+		if yBelow + estHeight > root.AbsoluteSize.Y then
+			menu.AnchorPoint = Vector2.new(1, 1)
+			y = math.max(0, anchorPos.Y - rootPos.Y - 2)
+		end
+		menu.Position = UDim2.fromOffset(anchorPos.X + anchorSize.X - rootPos.X, y)
 		menu.Size = UDim2.new(0, 140, 0, 0)
 		menu.Parent = root
 
@@ -662,18 +674,27 @@ function LibraryUI.create(deps: {
 			drag.hoveredBack = false
 		end
 
-		for folderId, entry in folderRowsByFolderId do
-			-- Skip the item's current folder — dropping there is a no-op, and
-			-- the lack of highlight is the cue.
-			if folderId ~= drag.item.folderId then
-				local pos = entry.row.AbsolutePosition - rootPos
-				local size = entry.row.AbsoluteSize
-				if mouse.X >= pos.X and mouse.X < pos.X + size.X
-					and mouse.Y >= pos.Y and mouse.Y < pos.Y + size.Y
-				then
-					drag.hoveredFolderId = folderId
-					entry.setDragHover(true)
-					return
+		-- Folder rows live inside the clipped scroll viewport. A row scrolled
+		-- up under the header still reports header-overlapping bounds, so only
+		-- accept row drops while the mouse is inside the scroll window itself.
+		local scrollPos = scroll.AbsolutePosition - rootPos
+		local scrollSize = scroll.AbsoluteSize
+		local inScroll = mouse.X >= scrollPos.X and mouse.X < scrollPos.X + scrollSize.X
+			and mouse.Y >= scrollPos.Y and mouse.Y < scrollPos.Y + scrollSize.Y
+		if inScroll then
+			for folderId, entry in folderRowsByFolderId do
+				-- Skip the item's current folder — dropping there is a no-op, and
+				-- the lack of highlight is the cue.
+				if folderId ~= drag.item.folderId then
+					local pos = entry.row.AbsolutePosition - rootPos
+					local size = entry.row.AbsoluteSize
+					if mouse.X >= pos.X and mouse.X < pos.X + size.X
+						and mouse.Y >= pos.Y and mouse.Y < pos.Y + size.Y
+					then
+						drag.hoveredFolderId = folderId
+						entry.setDragHover(true)
+						return
+					end
 				end
 			end
 		end
@@ -1257,7 +1278,7 @@ function LibraryUI.create(deps: {
 		if query ~= "" then
 			emptyLabel.Text = "No matches for \"" .. searchBox.Text .. "\"."
 		elseif currentFolderId ~= nil then
-			emptyLabel.Text = "This folder is empty.\n\nUse Move on any icon to add it here."
+			emptyLabel.Text = "This folder is empty.\n\nGo Back and drag an icon's thumbnail onto this folder to move it here."
 		else
 			emptyLabel.Text = "No icons yet.\n\nUpload one from PixelForge to start your library."
 		end

@@ -56,6 +56,34 @@ local RETRO_NAME = "PixelForgeRetroGrading"
 local FOG_NAME = "PixelForgeFogBackground"
 local STASH_NAME = "PixelForgeLightingStash"
 
+-- Crash safety for hidden geometry, mirroring the lighting stash: every
+-- property hideOtherGeometry changes is also recorded in an attribute on the
+-- instance itself (attributes persist in the place file), plus a marker on
+-- Workspace while a capture is mid-flight. If Studio crashes/force-closes
+-- between hide and restore, the next plugin load sees the marker and sweeps
+-- the attributes back into the properties -- without this, a crash left the
+-- user's scene saved with everything near the subject invisible.
+local GEOM_ATTR_PREFIX = "PixelForgeRestore_"
+local GEOM_ATTR_PATTERN = "^" .. GEOM_ATTR_PREFIX .. "(%w+)$"
+local GEOM_MARKER = "PixelForgeCaptureInProgress"
+
+local function recoverHiddenGeometry()
+	local okMarker, marker = pcall(function() return Workspace:GetAttribute(GEOM_MARKER) end)
+	if not okMarker or not marker then return end
+	pcall(function()
+		for _, d in Workspace:GetDescendants() do
+			for name, value in d:GetAttributes() do
+				local prop = string.match(name, GEOM_ATTR_PATTERN)
+				if prop then
+					pcall(function() (d :: any)[prop] = value end)
+					pcall(function() d:SetAttribute(name, nil) end)
+				end
+			end
+		end
+		Workspace:SetAttribute(GEOM_MARKER, nil)
+	end)
+end
+
 -- A hidden holder where we PARK (never orphan) the user's lighting instances
 -- while a matte capture runs. The old code reparented them to `nil` and held
 -- only a Lua reference -- if the capture errored or Studio closed before
@@ -227,11 +255,21 @@ end
 local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphere, cutoff: number): GeometrySnapshot
 	local snap: GeometrySnapshot = { restorations = {} }
 	local function record(obj: Instance, prop: string)
-		table.insert(snap.restorations, { obj = obj, prop = prop, value = (obj :: any)[prop] })
+		local value = (obj :: any)[prop]
+		table.insert(snap.restorations, { obj = obj, prop = prop, value = value })
+		-- Crash safety: persist the original value on the instance itself so
+		-- recoverHiddenGeometry can heal the scene after a crash (see above).
+		local attrName = GEOM_ATTR_PREFIX .. prop
+		pcall(function()
+			if obj:GetAttribute(attrName) == nil then
+				obj:SetAttribute(attrName, value)
+			end
+		end)
 	end
 
 	local cam = Workspace.CurrentCamera
 	if not cam then return snap end
+	pcall(function() Workspace:SetAttribute(GEOM_MARKER, true) end)
 
 	local modelCenter, radius = modelBoundingSphere(model)
 	local camPos = cam.CFrame.Position
@@ -310,8 +348,14 @@ end
 
 local function restoreGeometry(snap: GeometrySnapshot)
 	for _, r in snap.restorations do
-		pcall(function() (r.obj :: any)[r.prop] = r.value end)
+		-- One pcall for both: if the property restore throws, the attribute is
+		-- deliberately KEPT so recoverHiddenGeometry can still heal it later.
+		pcall(function()
+			(r.obj :: any)[r.prop] = r.value
+			r.obj:SetAttribute(GEOM_ATTR_PREFIX .. r.prop, nil)
+		end)
 	end
+	pcall(function() Workspace:SetAttribute(GEOM_MARKER, nil) end)
 end
 
 -- Fog-driven background. Instead of a near coloured Part (which GI-bounces its
@@ -431,8 +475,7 @@ end
 
 -- deps: state, CaptureMath, modelBoundingSphere,
 --       getSelectedModel, setStatus, captureButton, uploadButton,
---       previewImage, overlayGui, editor,
---       readKeyA, readKeyB, readSolid
+--       previewImage, overlayGui, editor, readSolid
 function Capture.create(deps)
 	local state = deps.state
 	local CaptureMath = deps.CaptureMath
@@ -444,8 +487,6 @@ function Capture.create(deps)
 	local previewImage = deps.previewImage
 	local overlayGui = deps.overlayGui
 	local editor = deps.editor
-	local readKeyA = deps.readKeyA
-	local readKeyB = deps.readKeyB
 	local readSolid = deps.readSolid
 	-- Optional: called when the user tries to capture during a playtest (not
 	-- supported; Roblox blocks reading the screen at runtime) so the entry point
@@ -456,8 +497,10 @@ function Capture.create(deps)
 	local onCaptureReady = deps.onCaptureReady
 
 	-- On load, repair anything a previously crashed/force-closed capture left in
-	-- the scene (parked Atmosphere/ColorCorrection, stray fog plane or grading).
+	-- the scene (parked Atmosphere/ColorCorrection, stray fog plane or grading,
+	-- geometry hidden mid-capture).
 	recoverStashedLighting()
+	recoverHiddenGeometry()
 
 	-- Headless capture core. Assumes the camera is ALREADY framed on `target`
 	-- (the single flow lets the user aim; the batch flow frames each model
@@ -495,6 +538,7 @@ function Capture.create(deps)
 		-- the scene, so two capture cycles can never compound.
 		if not sceneMode then
 			recoverStashedLighting()
+			recoverHiddenGeometry()
 		end
 		local snap = if sceneMode then nil else neutralizeLighting()
 		local vfxSnap = if sceneMode then nil else freezeVFX()
@@ -588,7 +632,10 @@ function Capture.create(deps)
 		if vfxSnap then restoreVFX(vfxSnap) end
 		if snap then restoreLighting(snap) end
 		overlayGui.Enabled = hadOverlay
-		Selection:Set(prevSelection)
+		-- Guarded: the user can delete a previously-selected instance during the
+		-- ~0.5s capture (Explorer stays interactive); a destroyed entry must not
+		-- skip the ShowDevelopmentGui restore below.
+		pcall(function() Selection:Set(prevSelection) end)
 		if prevDevGui ~= nil then
 			pcall(function() starterGui.ShowDevelopmentGui = prevDevGui end)
 		end
@@ -637,17 +684,21 @@ function Capture.create(deps)
 		captureButton.AutoButtonColor = false
 		captureButton.Text = "Capturing..."
 
-		state.keyA = readKeyA()
-		state.keyB = readKeyB()
 		state.solidBg = readSolid()
+
+		-- Snapshot the dimensions for this run: the UI stays interactive during
+		-- the multi-frame capture, and a size-preset click mid-flight would make
+		-- the post-capture bookkeeping disagree with the returned buffer.
+		local capW, capH = state.iconWidth, state.iconHeight
+		-- Remember what was actually shot, so Upload/Save name the asset after
+		-- the captured target even if the Explorer selection changes afterwards.
+		state.capturedName = if model then model.Name else nil
 
 		local capturedBuf, err = captureTarget((model :: any), {
 			sceneMode = sceneMode,
-			iconWidth = state.iconWidth,
-			iconHeight = state.iconHeight,
+			iconWidth = capW,
+			iconHeight = capH,
 			backgroundMode = state.backgroundMode,
-			keyA = state.keyA,
-			keyB = state.keyB,
 			solidBg = state.solidBg,
 		})
 
@@ -659,12 +710,12 @@ function Capture.create(deps)
 			return
 		end
 
-		state.originalWidth = state.iconWidth
-		state.originalHeight = state.iconHeight
+		state.originalWidth = capW
+		state.originalHeight = capH
 		state.originalBuffer = capturedBuf
 
 		local PREVIEW_MAX = 128
-		local prevW, prevH = state.iconWidth, state.iconHeight
+		local prevW, prevH = capW, capH
 		local maxDim = math.max(prevW, prevH)
 		if maxDim > PREVIEW_MAX then
 			local s = PREVIEW_MAX / maxDim
@@ -674,8 +725,8 @@ function Capture.create(deps)
 		state.previewWidth = prevW
 		state.previewHeight = prevH
 		state.previewBuffer = CaptureMath.resizeAndCrop(
-			capturedBuf, state.iconWidth, state.iconHeight,
-			0, 0, state.iconWidth, state.iconHeight,
+			capturedBuf, capW, capH,
+			0, 0, capW, capH,
 			prevW, prevH
 		)
 
@@ -691,8 +742,8 @@ function Capture.create(deps)
 		local imgOk = pcall(function()
 			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
 			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
-			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
-			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), capturedBuf)
+			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(capW, capH) })
+			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(capW, capH), capturedBuf)
 		end)
 		if not imgOk then
 			setStatus("Could not build the preview image.", true)
@@ -716,7 +767,7 @@ function Capture.create(deps)
 		uploadButton.TextTransparency = 0
 		captureButton.Text = "Retake"
 		if onCaptureReady then onCaptureReady() end
-		setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
+		setStatus(string.format("Captured %d×%d. Preview ready.", capW, capH))
 	end
 
 	-- Wrapper enforcing the guard: a click while capturing is a no-op, and the

@@ -84,6 +84,14 @@ local function addTooltip(target: GuiObject, text: string)
 	tip.Parent = target
 	target.MouseEnter:Connect(function() tip.Visible = true end)
 	target.MouseLeave:Connect(function() tip.Visible = false end)
+	-- A click means the user acted on the control: hide the tip immediately so
+	-- it never lingers over a popup the click just opened (the Library kebab
+	-- menu used to render under its own tooltip).
+	target.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			tip.Visible = false
+		end
+	end)
 	return tip
 end
 
@@ -408,6 +416,9 @@ local function makeCycle(parent: Instance, opts: {
 	valueText.Font = Enum.Font.GothamMedium
 	valueText.TextSize = 14
 	valueText.Text = opts.default
+	-- Long option names (user preset names in Batch Export) must show an
+	-- ellipsis, not clip silently on both sides.
+	valueText.TextTruncate = Enum.TextTruncate.AtEnd
 	valueText.Size = UDim2.new(1, -90 - 26 - 26 - 8, 0, 26)
 	valueText.Position = UDim2.new(0, 90 + 26 + 4, 0, 2)
 	corner(valueText, 4)

@@ -129,18 +129,39 @@ function CaptureMath.reverseBlend(
 	local n = width * height
 	local out = buffer.create(n * 4)
 
-	-- Sample the colour pass's background pedestal from the four corner patches.
+	-- Below SNAP_LO -> fully transparent, above SNAP_HI -> fully opaque (used by
+	-- the main loop below; SNAP_LO doubles as the pedestal sampler's definition
+	-- of "background" so the two can never disagree).
+	local SNAP_LO, SNAP_HI = 0.02, 0.98
+
+	-- Sample the colour pass's background pedestal -- but only from pixels the
+	-- matte pair says ARE background (alpha ~ 0). A tight framing can push the
+	-- subject into the frame corners; blindly averaging corner patches then mixes
+	-- subject colour into the pedestal and skews every anti-aliased edge. The
+	-- matte is already in hand, so filter by it: corners first, then the whole
+	-- 1px border ring if the corners are covered, then pedestal 0 (plain unmix)
+	-- if the subject touches the entire border.
 	local bgR, bgG, bgB, bgN = 0, 0, 0, 0
 	do
+		local function tryAdd(x: number, y: number)
+			local i = (y * width + x) * 4
+			local dR = buffer.readu8(whiteBuf, i + 0) - buffer.readu8(blackBuf, i + 0)
+			local dG = buffer.readu8(whiteBuf, i + 1) - buffer.readu8(blackBuf, i + 1)
+			local dB = buffer.readu8(whiteBuf, i + 2) - buffer.readu8(blackBuf, i + 2)
+			-- Most-opaque channel: max over c of (1 - d_c/255) = 1 - min(d)/255,
+			-- the same alpha the main loop below computes per channel.
+			local alpha = 1 - math.min(dR, dG, dB) / 255
+			if alpha > SNAP_LO then return end
+			bgR += buffer.readu8(colorBuf, i + 0)
+			bgG += buffer.readu8(colorBuf, i + 1)
+			bgB += buffer.readu8(colorBuf, i + 2)
+			bgN += 1
+		end
 		local PATCH, MARGIN = 8, 2
 		local function patch(x0: number, y0: number)
 			for y = math.max(0, y0), math.min(height - 1, y0 + PATCH - 1) do
 				for x = math.max(0, x0), math.min(width - 1, x0 + PATCH - 1) do
-					local i = (y * width + x) * 4
-					bgR += buffer.readu8(colorBuf, i + 0)
-					bgG += buffer.readu8(colorBuf, i + 1)
-					bgB += buffer.readu8(colorBuf, i + 2)
-					bgN += 1
+					tryAdd(x, y)
 				end
 			end
 		end
@@ -148,16 +169,24 @@ function CaptureMath.reverseBlend(
 		patch(width - MARGIN - PATCH, MARGIN)
 		patch(MARGIN, height - MARGIN - PATCH)
 		patch(width - MARGIN - PATCH, height - MARGIN - PATCH)
+		if bgN == 0 then
+			for x = 0, width - 1 do
+				tryAdd(x, 0)
+				tryAdd(x, height - 1)
+			end
+			for y = 1, height - 2 do
+				tryAdd(0, y)
+				tryAdd(width - 1, y)
+			end
+		end
 	end
 	local pedR = if bgN > 0 then bgR / bgN else 0
 	local pedG = if bgN > 0 then bgG / bgN else 0
 	local pedB = if bgN > 0 then bgB / bgN else 0
 
-	-- Below SNAP_LO -> fully transparent, above SNAP_HI -> fully opaque. A gentle
-	-- snap only (the linear/fog setup yields clean mattes) so genuine
+	-- The snap is gentle (the linear/fog setup yields clean mattes) so genuine
 	-- anti-aliased edges survive; it just kills sensor-noise speckle that would
 	-- otherwise leave near-0 alpha in the background or near-1 holes in the body.
-	local SNAP_LO, SNAP_HI = 0.02, 0.98
 	for i = 0, n - 1 do
 		local o = i * 4
 		local wR = buffer.readu8(whiteBuf, o + 0)
