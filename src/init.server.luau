@@ -449,20 +449,19 @@ root.Size = UDim2.fromScale(1, 1)
 Theme.apply(root, { BackgroundColor3 = "MainBackground" })
 root.Parent = widget
 
--- Layout: tab bar (top) + tab content (fills) + status bar (bottom, persistent).
-local TAB_BAR_H = 34
+-- Single-page dock (the PhotoBooth model, adopted in the 2.0 redesign): the
+-- VIEWPORT is where you frame and shoot (crop grips + action bar); the dock is
+-- ONE scroll surface ordered by workflow — pinned preview on top, then
+-- actions, then setup, then editing, then presets. The old three-tab layout
+-- forced setup/result ping-pong on every iteration and hid capture-time
+-- inputs on the results page.
+--
+-- `TAB_BAR_H = 0` and the three page aliases below are the minimal-diff
+-- mechanism: hundreds of `Parent = tabSetup/tabCapture/tabPresets` sites and
+-- the pinned-preview offset math keep working unchanged, all landing on the
+-- single page; explicit LayoutOrders sequence the sections.
+local TAB_BAR_H = 0
 local STATUS_BAR_H = 44
-
-local tabBar = Instance.new("Frame")
-tabBar.BorderSizePixel = 0
-tabBar.Size = UDim2.new(1, 0, 0, TAB_BAR_H)
-Theme.apply(tabBar, { BackgroundColor3 = "Titlebar" })
-tabBar.Parent = root
-
-local tabBarList = Instance.new("UIListLayout")
-tabBarList.FillDirection = Enum.FillDirection.Horizontal
-tabBarList.SortOrder = Enum.SortOrder.LayoutOrder
-tabBarList.Parent = tabBar
 
 local function makeTabPage(): ScrollingFrame
 	local s = Instance.new("ScrollingFrame")
@@ -489,59 +488,15 @@ local function makeTabPage(): ScrollingFrame
 end
 
 local tabSetup = makeTabPage()
-local tabCapture = makeTabPage()
-tabCapture.Visible = false
-local tabPresets = makeTabPage()
-tabPresets.Visible = false
+local tabCapture = tabSetup
+local tabPresets = tabSetup
 
-local function makeTabButton(text: string, order: number): TextButton
-	local b = Instance.new("TextButton")
-	b.AutoButtonColor = false
-	b.Text = text
-	b.Font = Theme.FONT_MED
-	b.TextSize = 13
-	b.BorderSizePixel = 0
-	b.Size = UDim2.new(1 / 3, 0, 1, 0)
-	b.LayoutOrder = order
-	Theme.apply(b, { TextColor3 = "MainText" })
-	b.Parent = tabBar
-	return b
-end
-
--- Tables (not per-tab locals) so adding a tab costs no extra main-chunk
--- register. setActiveTab toggles page visibility + button highlight by name.
--- Like Studio's own tab strips: the active tab takes the content background,
--- inactive tabs stay on the titlebar colour (re-applied on theme flips).
-local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
--- Tabs are named by TASK (set up the shot / polish + publish the result),
--- not by wizard step — the old "1 Frame / 2 Finish" numbering broke at the
--- unnumbered Presets tab and mislabeled where Background lived.
-local tabBtns = {
-	Setup = makeTabButton("Capture", 1),
-	Capture = makeTabButton("Result", 2),
-	Presets = makeTabButton("Presets", 3),
-}
-local function setActiveTab(which: string)
-	for name, page in tabPages do
-		page.Visible = (name == which)
-	end
-	for name, btn in tabBtns do
-		btn.BackgroundColor3 = if name == which
-			then Theme.color("MainBackground")
-			else Theme.color("Titlebar")
-	end
-end
-for name, btn in tabBtns do
-	btn.MouseButton1Click:Connect(function() setActiveTab(name) end)
-end
+-- Single page: tab navigation is gone. Kept as a no-op so the capture/upload
+-- flows that used to jump tabs need no changes.
+local function setActiveTab(_which: string) end
 setActiveTab("Setup")
-Theme.onChanged(function()
-	for name, page in tabPages do
-		if page.Visible then setActiveTab(name) end
-	end
-end)
 
--- Persistent status bar pinned to the bottom of the dock, visible on both tabs.
+-- Persistent status bar pinned to the bottom of the dock.
 local statusBar = Instance.new("Frame")
 statusBar.AnchorPoint = Vector2.new(0, 1)
 statusBar.Position = UDim2.new(0, 0, 1, 0)
@@ -559,7 +514,7 @@ statusPad.Parent = statusBar
 -- Presets section lives on its own tab (populated later, once all dependencies
 -- exist). It carries the full icon recipe -- camera, size, background AND the
 -- Adjust grade/outline -- so it gets a dedicated page rather than sharing Setup.
-local presetsSection = makeSection("Presets", tabPresets, 1)
+local presetsSection = makeSection("Presets", tabPresets, 30)
 
 -- Selection section
 -- Forward-declared so the capture-source cycle's onChange (built here) can call
@@ -568,7 +523,7 @@ local presetsSection = makeSection("Presets", tabPresets, 1)
 -- unchanged (the later definition drops its own `local`).
 local refreshSelectionLabel: () -> ()
 
-local selSection = makeSection("Selection", tabSetup, 2)
+local selSection = makeSection("Selection", tabSetup, 10)
 -- The capture-mode segmented control (Selected model / Whole view) is built
 -- LATE, in a do-block after the camera section + framing function exist, so its
 -- handler can show/hide them and trigger a fit without forward declarations or
@@ -581,7 +536,7 @@ selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
 selectionLabel.TextTruncate = Enum.TextTruncate.AtEnd
 
 -- Size section
-local sizeSection = makeSection("Icon size", tabSetup, 3)
+local sizeSection = makeSection("Icon size", tabSetup, 11)
 
 local SIZE_PRESETS = { 64, 128, 256, 512, 1024 }
 local presetRow = Instance.new("Frame")
@@ -682,7 +637,7 @@ local applyOrbit: () -> ()
 local function fovStepDegrees(): number
 	return math.deg(STEP_SCREEN_FRACTION * 2 * math.tan(math.rad(state.fov) / 2))
 end
-local cameraSection = makeSection("Camera", tabSetup, 4)
+local cameraSection = makeSection("Camera", tabSetup, 13)
 
 -- Keep the common path calm: FOV, the viewport handles, and one-click framing
 -- are enough for most icons. Numeric orbit/target controls remain available in
@@ -759,7 +714,6 @@ local pickBtn = makeButton("Pick selected", customRow)
 pickBtn.Size = UDim2.new(0, 106, 1, 0)
 pickBtn.Position = UDim2.new(1, -106, 0, 0)
 pickBtn.TextSize = 12
-pickBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 addLeftIcon(pickBtn, "97526291255414", { size = 14, leftInset = 6 })
 pickBtn.MouseButton1Click:Connect(function()
 	for _, inst in Selection:Get() do
@@ -790,7 +744,9 @@ cameraSliders.fov = makeSlider(cameraSection, {
 		end
 	end,
 })
-cameraSliders.fov.frame.LayoutOrder = 1
+-- The 90% flow leads the section: pick a view, hit Center, done. The lens
+-- (FOV) comes after; numbers live under the Advanced disclosure.
+cameraSliders.fov.frame.LayoutOrder = 3
 cameraSliders.yaw = makeSlider(cameraSliders.advanced, {
 	label = "Yaw",
 	min = ORBIT_YAW_MIN,
@@ -867,7 +823,6 @@ cameraSliders.panY = makeSlider(cameraSliders.advanced, {
 local centerButton = makeButton("Center camera on selection", cameraSection)
 centerButton.Size = UDim2.new(1, 0, 0, 32)
 centerButton.LayoutOrder = 2
-centerButton.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 addLeftIcon(centerButton, "127849871856182", { size = 16, leftInset = 10 })
 
 local fovHint = Instance.new("TextLabel")
@@ -887,7 +842,7 @@ fovHint.Parent = cameraSection
 -- it lives with the framing controls. It used to sit on the results tab,
 -- where toggling it did nothing until a retake — the clearest IA inversion
 -- flagged by the 2.0 review.
-local bgSection = makeSection("Background", tabSetup, 5)
+local bgSection = makeSection("Background", tabSetup, 12)
 local bgRow = Instance.new("Frame")
 bgRow.BackgroundTransparency = 1
 bgRow.Size = UDim2.new(1, 0, 0, 32)
@@ -1008,7 +963,10 @@ do
 	-- capture. Sits below the Preview card in the dock via LayoutOrder = 4.
 	-- LayoutOrder 2: Adjust sits above the Capture button (just under Background),
 	-- so the post-capture sliders are right under the pinned preview.
-	local adjustSection = makeSection("Adjust", tabCapture, 2)
+	local adjustSection = makeSection("Adjust color", tabCapture, 20)
+	-- Outline/glow/shadow/background live in their own collapsed section so the
+	-- editing area reads as two small groups instead of one 14-row wall.
+	local fxSection = makeSection("Effects", tabCapture, 21)
 	adjustSection.Visible = false
 	editor.section = adjustSection
 
@@ -1172,27 +1130,21 @@ do
 		onChange = function(v) state.contrast = v; requestEditRender() end,
 	})
 
-	local adjustDivider = Instance.new("Frame")
-	adjustDivider.BackgroundColor3 = Theme.color("Border")
-	adjustDivider.BorderSizePixel = 0
-	adjustDivider.Size = UDim2.new(1, 0, 0, 1)
-	adjustDivider.Parent = adjustSection
-
-	local outlineWidthSlider = makeSlider(adjustSection, {
+	local outlineWidthSlider = makeSlider(fxSection, {
 		label = "Outline width",
 		min = 0, max = 16, default = state.outlineThickness,
 		step = 1,
 		suffix = "px",
 		onChange = function(v) state.outlineThickness = math.floor(v + 0.5); requestEditRender() end,
 	})
-	local outlineOpSlider = makeSlider(adjustSection, {
+	local outlineOpSlider = makeSlider(fxSection, {
 		label = "Outline opacity",
 		min = 0, max = 1, default = state.outlineOpacity,
 		step = 0.01,
 		format = function(v) return string.format("%.2f", v) end,
 		onChange = function(v) state.outlineOpacity = v; requestEditRender() end,
 	})
-	local _readOutlineColor, setOutlineColor = colorRow(adjustSection, "Outline", state.outlineColor, function(c)
+	local _readOutlineColor, setOutlineColor = colorRow(fxSection, "Outline", state.outlineColor, function(c)
 		state.outlineColor = c
 		requestEditRender()
 	end)
@@ -1203,41 +1155,41 @@ do
 	fxDivider.BackgroundColor3 = Theme.color("Border")
 	fxDivider.BorderSizePixel = 0
 	fxDivider.Size = UDim2.new(1, 0, 0, 1)
-	fxDivider.Parent = adjustSection
+	fxDivider.Parent = fxSection
 
-	local glowSizeSlider = makeSlider(adjustSection, {
+	local glowSizeSlider = makeSlider(fxSection, {
 		label = "Glow size",
 		min = 0, max = 32, default = state.glowSize,
 		step = 1,
 		suffix = "px",
 		onChange = function(v) state.glowSize = math.floor(v + 0.5); requestEditRender() end,
 	})
-	local glowOpSlider = makeSlider(adjustSection, {
+	local glowOpSlider = makeSlider(fxSection, {
 		label = "Glow opacity",
 		min = 0, max = 1, default = state.glowOpacity,
 		step = 0.05,
 		format = function(v) return string.format("%.2f", v) end,
 		onChange = function(v) state.glowOpacity = v; requestEditRender() end,
 	})
-	local _readGlowColor, setGlowColor = colorRow(adjustSection, "Glow", state.glowColor, function(c)
+	local _readGlowColor, setGlowColor = colorRow(fxSection, "Glow", state.glowColor, function(c)
 		state.glowColor = c
 		requestEditRender()
 	end)
-	local shadowOffSlider = makeSlider(adjustSection, {
+	local shadowOffSlider = makeSlider(fxSection, {
 		label = "Shadow offset",
 		min = 0, max = 32, default = state.shadowOffset,
 		step = 1,
 		suffix = "px",
 		onChange = function(v) state.shadowOffset = math.floor(v + 0.5); requestEditRender() end,
 	})
-	local shadowOpSlider = makeSlider(adjustSection, {
+	local shadowOpSlider = makeSlider(fxSection, {
 		label = "Shadow opacity",
 		min = 0, max = 1, default = state.shadowOpacity,
 		step = 0.05,
 		format = function(v) return string.format("%.2f", v) end,
 		onChange = function(v) state.shadowOpacity = v; requestEditRender() end,
 	})
-	local bgFillDropdown = UI.makeDropdown(adjustSection, {
+	local bgFillDropdown = UI.makeDropdown(fxSection, {
 		label = "Background",
 		options = { "None", "Color", "Gradient" },
 		default = state.bgFill,
@@ -1247,17 +1199,21 @@ do
 			requestEditRender()
 		end,
 	})
-	local _readBg1, setBgColor1, bg1Row = colorRow(adjustSection, "Top", state.bgColor1, function(c)
+	local _readBg1, setBgColor1, bg1Row = colorRow(fxSection, "Top", state.bgColor1, function(c)
 		state.bgColor1 = c
 		requestEditRender()
 	end)
-	local _readBg2, setBgColor2, bg2Row = colorRow(adjustSection, "Bottom", state.bgColor2, function(c)
+	local _readBg2, setBgColor2, bg2Row = colorRow(fxSection, "Bottom", state.bgColor2, function(c)
 		state.bgColor2 = c
 		requestEditRender()
 	end)
+	-- Gated on the Effects section being expanded: the collapse hides every
+	-- child, and a later refresh must not resurrect the bg rows inside a
+	-- collapsed section.
+	local fxOpen = false
 	editor.refreshBgFillRows = function()
-		bg1Row.Visible = state.bgFill ~= "None"
-		bg2Row.Visible = state.bgFill == "Gradient"
+		bg1Row.Visible = fxOpen and state.bgFill ~= "None"
+		bg2Row.Visible = fxOpen and state.bgFill == "Gradient"
 	end
 	editor.refreshBgFillRows()
 
@@ -1294,7 +1250,6 @@ do
 	local resetEditsBtn = makeButton("Reset adjustments", adjustSection)
 	resetEditsBtn.Size = UDim2.new(1, 0, 0, 28)
 	resetEditsBtn.TextSize = 13
-	resetEditsBtn.BackgroundColor3 = Color3.fromRGB(80, 60, 100)
 	resetEditsBtn.MouseButton1Click:Connect(function()
 		state.hueShift = 0
 		state.saturation = 0
@@ -1326,61 +1281,62 @@ do
 		requestEditRender()
 	end)
 
-	-- Collapsible: clicking the section header toggles visibility of every
+	-- Collapsible sections: clicking a header toggles visibility of every
 	-- non-header child (UIListLayout already skips invisible children, so the
-	-- frame auto-shrinks to just the header). Default collapsed so Upload
-	-- sits close to Preview; user opts in to editing by expanding.
-	local header = adjustSection:FindFirstChildOfClass("TextLabel")
-	local expanded = false
-	local titleText = "Adjust"
-	local function setExpanded(v: boolean)
-		expanded = v
+	-- frame auto-shrinks to just the header). Both groups default collapsed so
+	-- Upload sits close to Preview; the user opts into editing by expanding.
+	local function makeCollapsible(section: Frame, titleText: string, onToggle: ((boolean) -> ())?): (boolean) -> ()
+		local header = section:FindFirstChildOfClass("TextLabel")
+		local expanded = false
+		local function setExpanded(v: boolean)
+			expanded = v
+			if header then
+				-- Full-size triangles (▼ ▶): the small variants (▾ ▸) render as
+				-- a tofu square in some font sets.
+				header.Text = (if v then "▼ " else "▶ ") .. titleText
+			end
+			for _, c in section:GetChildren() do
+				if c ~= header and c:IsA("GuiObject") then
+					c.Visible = v
+				end
+			end
+			if onToggle then onToggle(v) end
+		end
 		if header then
-			-- Full-size triangles (▼ ▶): the small variants (▾ ▸) render as a
-			-- tofu square in some font sets.
-			header.Text = (if v then "▼ " else "▶ ") .. titleText
+			header.Active = true
+			header.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					setExpanded(not expanded)
+				end
+			end)
 		end
-		for _, c in adjustSection:GetChildren() do
-			if c ~= header and c:IsA("GuiObject") then
-				c.Visible = v
-			end
-		end
+		setExpanded(false)
+		return setExpanded
 	end
-	if header then
-		header.Active = true
-		header.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 then
-				setExpanded(not expanded)
-			end
-		end)
+	local setColorExpanded = makeCollapsible(adjustSection, "Adjust color")
+	local setFxExpanded = makeCollapsible(fxSection, "Effects", function(v)
+		-- The blanket child-visibility toggle above would show the bg colour
+		-- rows even in "None" mode; re-apply the real rule after every toggle.
+		fxOpen = v
+		editor.refreshBgFillRows()
+	end)
+	editor.setAdjustExpanded = function(v: boolean)
+		setColorExpanded(v)
+		setFxExpanded(v)
 	end
-	editor.setAdjustExpanded = setExpanded
-	setExpanded(false)
 end
 
--- Fast path on the Frame tab: a new user can select something and capture
--- without discovering that the action lives on another tab first.
-do
-	local section = makeSection("Ready", tabSetup, 6)
-	local hint = makeLabel("Select a Model or Part, adjust it in the viewport, then capture.", section)
-	hint.TextSize = 12
-	hint.TextWrapped = true
-	hint.Size = UDim2.new(1, 0, 0, 32)
-	local button = makeButton("Capture selected", section, Color3.fromRGB(80, 140, 90))
-	button.Size = UDim2.new(1, 0, 0, 42)
-	button.TextSize = 15
-	addLeftIcon(button, "128491199435496", { size = 18, leftInset = 12 })
-	editor.quickCaptureButton = button
-	editor.quickCaptureHint = hint
-end
-
--- Capture button on the Capture tab. LayoutOrder 3 keeps it below Adjust (2),
--- which sits just under Background (1).
-local captureButton = makeButton("Capture now", tabCapture)
-captureButton.LayoutOrder = 3
+-- THE capture button: the single primary action of the dock, first thing
+-- under the pinned preview (the viewport action bar triggers the same flow).
+-- It doubles as Retake after a shot; the old separate "Ready" quick-capture
+-- section and duplicate Retake button are gone.
+local captureButton = makeButton("Capture", tabCapture)
+captureButton.LayoutOrder = 1
 captureButton.Size = UDim2.new(1, 0, 0, 44)
 captureButton.TextSize = 16
-captureButton.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+captureButton.BackgroundColor3 = Theme.color("Accent")
+captureButton.TextColor3 = Theme.color("AccentText")
+Theme.apply(captureButton, { BackgroundColor3 = "Accent", TextColor3 = "AccentText" })
 addLeftIcon(captureButton, "128491199435496", { size = 20, leftInset = 12 })
 
 -- Preview: PINNED to the top of the Capture tab so it stays on screen while you
@@ -1394,7 +1350,7 @@ capturePinned.BackgroundColor3 = Theme.color("MainBackground")
 capturePinned.BorderSizePixel = 0
 capturePinned.Position = UDim2.new(0, 0, 0, TAB_BAR_H)
 capturePinned.Size = UDim2.new(1, 0, 0, PINNED_PREVIEW_H)
-capturePinned.Visible = tabCapture.Visible
+capturePinned.Visible = true
 capturePinned.Parent = root
 do
 	local pad = Instance.new("UIPadding")
@@ -1404,17 +1360,15 @@ do
 	pad.PaddingRight = UDim.new(0, 12)
 	pad.Parent = capturePinned
 end
--- Track the Capture tab's visibility (set by setActiveTab) so the pinned preview
--- only shows on that tab. Avoids a forward-declared local in setActiveTab.
-tabCapture:GetPropertyChangedSignal("Visible"):Connect(function()
-	capturePinned.Visible = tabCapture.Visible
-	-- Refresh readiness whenever the tab is shown (not only after a capture);
-	-- otherwise the label sticks on "Checking Uploader..." until first capture.
-	if tabCapture.Visible and editor.refreshUploaderReadiness then
+-- Single-page dock: the preview is ALWAYS pinned on top (PhotoBooth's
+-- result-first layout). Refresh Uploader readiness whenever the dock opens so
+-- the label never sticks on "Checking Uploader...".
+widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	if widget.Enabled and editor.refreshUploaderReadiness then
 		editor.refreshUploaderReadiness()
 	end
 end)
--- Push the Capture tab's scroll area down below the pinned preview.
+-- Push the scroll area down below the pinned preview.
 tabCapture.Position = UDim2.new(0, 0, 0, TAB_BAR_H + PINNED_PREVIEW_H)
 tabCapture.Size = UDim2.new(1, 0, 1, -(TAB_BAR_H + PINNED_PREVIEW_H + STATUS_BAR_H))
 
@@ -1538,13 +1492,14 @@ end
 local actionsRow = Instance.new("Frame")
 actionsRow.BackgroundTransparency = 1
 actionsRow.Size = UDim2.new(1, 0, 0, 32)
-actionsRow.LayoutOrder = 5
+actionsRow.LayoutOrder = 2
 actionsRow.Parent = tabCapture
 
 local uploadButton = makeButton("Upload to Roblox", actionsRow)
 uploadButton.Size = UDim2.new(0.56, -3, 0, 32)
 uploadButton.Position = UDim2.new(0, 0, 0, 0)
-uploadButton.BackgroundColor3 = Color3.fromRGB(140, 100, 60)
+-- Upload is the page's publish-primary; Save PNG beside it stays neutral.
+Theme.apply(uploadButton, { BackgroundColor3 = "Accent", TextColor3 = "AccentText" })
 uploadButton.AutoButtonColor = false
 uploadButton.TextTransparency = 0.5
 
@@ -1553,7 +1508,6 @@ uploadButton.TextTransparency = 0.5
 local savePngButton = makeButton("Save PNG", actionsRow)
 savePngButton.Size = UDim2.new(0.44, -3, 0, 32)
 savePngButton.Position = UDim2.new(0.56, 3, 0, 0)
-savePngButton.BackgroundColor3 = Color3.fromRGB(70, 90, 110)
 savePngButton.AutoButtonColor = false
 savePngButton.TextTransparency = 0.5
 
@@ -1567,7 +1521,7 @@ uploadSettingsBtn.Font = Theme.FONT
 uploadSettingsBtn.TextSize = 12
 uploadSettingsBtn.Text = "Checking Uploader...  |  Settings"
 uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
-uploadSettingsBtn.LayoutOrder = 7
+uploadSettingsBtn.LayoutOrder = 4
 uploadSettingsBtn.Parent = tabCapture
 uploadSettingsBtn.MouseEnter:Connect(function()
 	uploadSettingsBtn.TextColor3 = Theme.color("MainText")
@@ -1584,26 +1538,20 @@ uploadSettingsBtn.MouseButton1Click:Connect(function()
 	if openConfigureUpload then openConfigureUpload() end
 end)
 
--- Post-capture recovery actions. Retake uses the main Capture button above;
--- Start over is deliberately explicit now that closing the dock preserves work.
+-- Start over: the single explicit destructive action, parked at the very
+-- bottom of the page. (Retake is the Capture button itself; the old duplicate
+-- Retake here confused every surface it touched.)
 do
 	local row = Instance.new("Frame")
 	row.BackgroundTransparency = 1
 	row.Size = UDim2.new(1, 0, 0, 26)
-	row.LayoutOrder = 8
+	row.LayoutOrder = 40
 	row.Visible = false
 	row.Parent = tabCapture
-	local retake = makeButton("Retake", row)
-	retake.Size = UDim2.new(0.5, -3, 1, 0)
-	retake.TextSize = 12
-	retake.BackgroundColor3 = Color3.fromRGB(65, 85, 110)
-	local reset = makeButton("Start over", row)
-	reset.Size = UDim2.new(0.5, -3, 1, 0)
-	reset.Position = UDim2.new(0.5, 3, 0, 0)
+	local reset = makeButton("Start over (clear capture and settings)", row)
+	reset.Size = UDim2.new(1, 0, 1, 0)
 	reset.TextSize = 12
-	reset.BackgroundColor3 = Color3.fromRGB(90, 65, 70)
 	editor.recoveryRow = row
-	editor.retakeButton = retake
 	editor.startOverButton = reset
 end
 
@@ -1618,7 +1566,7 @@ end
 local setResult: (string?, string?) -> ()
 local tryClipboard: (string) -> boolean
 do
-local resultSection = makeSection("Last upload", tabCapture, 6)
+local resultSection = makeSection("Last upload", tabCapture, 5)
 resultSection.Visible = false
 local RESULT_BG = Color3.fromRGB(33, 44, 38) -- subtle green-tinted card
 resultSection.BackgroundColor3 = RESULT_BG
@@ -1924,15 +1872,20 @@ end
 
 editor.applyUploaderState = function(helper)
 	editor.uploaderState = helper
+	-- The chip only exists when something needs the user's attention: a ready
+	-- Uploader is the normal state and deserves zero chrome (settings remain
+	-- reachable from the About panel). Save-only and offline get one line with
+	-- the next step in it.
 	if helper.running and helper.configured then
-			uploadSettingsBtn.Text = "Uploader ready  |  Settings"
-			uploadSettingsBtn.TextColor3 = Theme.color("SuccessText")
+		uploadSettingsBtn.Visible = false
 	elseif helper.running then
-			uploadSettingsBtn.Text = "Uploader: Save only  |  Set up uploading"
-			uploadSettingsBtn.TextColor3 = Theme.color("SaveOnlyText")
+		uploadSettingsBtn.Visible = true
+		uploadSettingsBtn.Text = "Uploader is save-only — click to set up Roblox uploading"
+		uploadSettingsBtn.TextColor3 = Theme.color("SaveOnlyText")
 	else
-			uploadSettingsBtn.Text = "Uploader offline  |  How to start"
-			uploadSettingsBtn.TextColor3 = Theme.color("WarningText")
+		uploadSettingsBtn.Visible = true
+		uploadSettingsBtn.Text = "Uploader offline — click to see how to start it"
+		uploadSettingsBtn.TextColor3 = Theme.color("WarningText")
 	end
 	editor.refreshActionStates()
 end
@@ -2049,28 +2002,6 @@ function refreshSelectionLabel()
 			editor.quickCaptureButton.TextTransparency = 0
 		end
 		if editor.quickCaptureHint then editor.quickCaptureHint.Text = "Aim the Studio camera exactly as you want it, then capture." end
-		return
-	end
-	if state.captureSource == "UI element" then
-		local g: GuiObject? = nil
-		for _, inst in Selection:Get() do
-			if inst:IsA("GuiObject") then g = inst; break end
-		end
-		if g then
-			selectionLabel.Text = "Selected UI: " .. g.Name .. "  -  ready to capture"
-			selectionLabel.TextColor3 = Theme.color("SuccessText")
-		else
-			selectionLabel.Text = "Select a GuiObject (Frame, ImageLabel, button...) in Explorer"
-			selectionLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
-		end
-		if editor.quickCaptureButton then
-			editor.quickCaptureButton.Text = if g then "Capture UI element" else "Select a GuiObject to capture"
-			editor.quickCaptureButton.AutoButtonColor = g ~= nil
-			editor.quickCaptureButton.TextTransparency = if g then 0 else 0.45
-		end
-		if editor.quickCaptureHint then
-			editor.quickCaptureHint.Text = "Captures the UI element with true transparency — perfect for thumbnails and HUD art."
-		end
 		return
 	end
 	local m = getSelectedModel()
@@ -2528,7 +2459,7 @@ do
 	row.Name = "ViewRecipes"
 	row.BackgroundTransparency = 1
 	row.Size = UDim2.new(1, 0, 0, 28)
-	row.LayoutOrder = 3
+	row.LayoutOrder = 1
 	row.Parent = cameraSection
 	local list = Instance.new("UIListLayout")
 	list.FillDirection = Enum.FillDirection.Horizontal
@@ -2549,7 +2480,6 @@ do
 		button.LayoutOrder = i
 		button.Size = UDim2.new(0.25, -3, 1, 0)
 		button.TextSize = 11
-		button.BackgroundColor3 = Color3.fromRGB(55, 67, 82)
 		button.MouseButton1Click:Connect(function()
 			state.orbitYaw = recipe[2]
 			state.orbitPitch = recipe[3]
@@ -2580,14 +2510,14 @@ do
 	modeLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	modeLayout.Parent = modeRow
 
-	local MODES = { "Selected model", "Whole view", "UI element" }
+	local MODES = { "Selected model", "Whole view" }
 	local btns: { [string]: TextButton } = {}
 	for i, name in MODES do
 		local b = makeButton(name, modeRow)
 		b.AutoButtonColor = false
 		b.LayoutOrder = i
-		b.Size = UDim2.new(1 / 3, -4, 1, 0)
-		b.TextSize = 11
+		b.Size = UDim2.new(0.5, -3, 1, 0)
+		b.TextSize = 12
 		btns[name] = b
 	end
 
@@ -2809,7 +2739,6 @@ nameBox.Parent = saveRow
 local savePresetBtn = makeButton("Save", saveRow)
 savePresetBtn.Size = UDim2.new(0, 72, 0, 26)
 savePresetBtn.Position = UDim2.new(1, -72, 0, 1)
-savePresetBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 savePresetBtn.TextSize = 13
 
 -- Make it clear a preset captures everything, including the Adjust grade (which
@@ -2857,7 +2786,6 @@ rebuildPresetsList = function()
 
 		local applyBtn = Instance.new("TextButton")
 		applyBtn.AutoButtonColor = true
-		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 		applyBtn.BorderSizePixel = 0
 		applyBtn.TextColor3 = Theme.color("MainText")
 		applyBtn.Font = Theme.FONT_MED
@@ -2875,7 +2803,6 @@ rebuildPresetsList = function()
 		-- "edit" users were missing -- tweak camera/Adjust, then re-save here).
 		local updateBtn = Instance.new("TextButton")
 		updateBtn.AutoButtonColor = true
-		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
 		updateBtn.BorderSizePixel = 0
 		updateBtn.TextColor3 = Theme.color("MainText")
 		updateBtn.Font = Theme.FONT_MED
@@ -3033,7 +2960,7 @@ local function saveScenePresets()
 	pcall(function() plugin:SetSetting(SETTING_PREFIX .. SETTING_SCENE, scenePresets) end)
 end
 
-local sceneSection = makeSection("Whole view presets", tabPresets, 2)
+local sceneSection = makeSection("Whole view presets", tabPresets, 31)
 
 local sceneList = Instance.new("Frame")
 sceneList.BackgroundTransparency = 1
@@ -3087,7 +3014,6 @@ sceneNameBox.Parent = sceneSaveRow
 local sceneSaveBtn = makeButton("Save view", sceneSaveRow)
 sceneSaveBtn.Size = UDim2.new(0, 104, 0, 26)
 sceneSaveBtn.Position = UDim2.new(1, -104, 0, 1)
-sceneSaveBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 sceneSaveBtn.TextSize = 13
 
 local sceneHint = makeLabel("Saves the current camera position, size and Adjust as a whole-view shot. Switch to Whole view to use these.", sceneSection)
@@ -3129,7 +3055,6 @@ rebuildSceneList = function()
 
 		local applyBtn = Instance.new("TextButton")
 		applyBtn.AutoButtonColor = true
-		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 		applyBtn.BorderSizePixel = 0
 		applyBtn.TextColor3 = Theme.color("MainText")
 		applyBtn.Font = Theme.FONT_MED
@@ -3144,7 +3069,6 @@ rebuildSceneList = function()
 		-- Update: overwrite this view with the current camera + size + Adjust.
 		local updateBtn = Instance.new("TextButton")
 		updateBtn.AutoButtonColor = true
-		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
 		updateBtn.BorderSizePixel = 0
 		updateBtn.TextColor3 = Theme.color("MainText")
 		updateBtn.Font = Theme.FONT_MED
@@ -3276,7 +3200,7 @@ end -- scene-presets subsystem
 -- budget. editor.adoptHistory is wired to captureCtl.adopt right below.
 -- =====================================================================
 do
-	local section = makeSection("History", tabCapture, 9)
+	local section = makeSection("History", tabCapture, 3)
 	section.Visible = false
 	local strip = Instance.new("Frame")
 	strip.BackgroundTransparency = 1
@@ -3341,13 +3265,6 @@ local captureCtl = CaptureModule.create({
 	getFramingTarget = getFramingTarget,
 	modelBoundingSphere = modelBoundingSphere,
 	getSelectedModel = getSelectedModel,
-	-- UI-element capture target: the first GuiObject in the selection.
-	getSelectedGui = function(): GuiObject?
-		for _, inst in Selection:Get() do
-			if inst:IsA("GuiObject") then return inst end
-		end
-		return nil
-	end,
 	setStatus = setStatus,
 	captureButton = captureButton,
 	uploadButton = uploadButton,
@@ -3807,9 +3724,9 @@ do
 			toggleRow.BackgroundTransparency = 1
 			toggleRow.Size = UDim2.new(1, 0, 0, 26)
 			toggleRow.Parent = section
-			local allBtn = bui.makeButton("Keep all", toggleRow, Color3.fromRGB(60, 90, 70))
+			local allBtn = bui.makeButton("Keep all", toggleRow)
 			allBtn.Size = UDim2.new(0.5, -3, 1, 0)
-			local noneBtn = bui.makeButton("Keep none", toggleRow, Color3.fromRGB(80, 70, 70))
+			local noneBtn = bui.makeButton("Keep none", toggleRow)
 			noneBtn.Size = UDim2.new(0.5, -3, 1, 0)
 			noneBtn.Position = UDim2.new(0.5, 3, 0, 0)
 
@@ -3958,7 +3875,7 @@ do
 			end)
 
 			local actSec = bui.makeSection("Export", cnt, 2)
-			local go = bui.makeButton("Export kept", actSec, Color3.fromRGB(140, 100, 60))
+			local go = bui.makeButton("Export kept", actSec, Theme.color("Accent"))
 			go.Size = UDim2.new(1, 0, 0, 38); go.TextSize = 15
 			go.MouseButton1Click:Connect(function()
 				if batchRunning then return end
@@ -3972,7 +3889,7 @@ do
 				buildDone(kept, items, v, doSave, doUpload)
 			end)
 
-			local backBtn = bui.makeButton("Back to setup", actSec, Color3.fromRGB(60, 60, 70))
+			local backBtn = bui.makeButton("Back to setup", actSec)
 			backBtn.MouseButton1Click:Connect(function()
 				for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
 				if checkerImg then pcall(function() checkerImg:Destroy() end) end
@@ -4005,10 +3922,21 @@ do
 				-- One Library folder per export, created lazily and REUSED by
 				-- retries (batchFolderId) so retrying failures cannot create a
 				-- duplicate folder next to the one already holding successes.
+				-- An EXISTING folder with the export's name is adopted instead of
+				-- duplicated, so re-running an export (new models, same name)
+				-- merges into the same Library folder.
 				if doUpload and not batchFolderId then
 					pcall(function()
-						local f = library.addFolder(exportName)
-						batchFolderId = f.id
+						for _, f in library.getFolders() do
+							if f.name == exportName then
+								batchFolderId = f.id
+								break
+							end
+						end
+						if not batchFolderId then
+							local f = library.addFolder(exportName)
+							batchFolderId = f.id
+						end
 					end)
 				end
 				local folderId = batchFolderId
@@ -4206,7 +4134,7 @@ do
 				-- Actions
 				local actSec = bui.makeSection("", cnt, 5)
 				if failedN > 0 then
-					local retryBtn = bui.makeButton("Retry failed", actSec, Color3.fromRGB(140, 100, 60))
+					local retryBtn = bui.makeButton("Retry failed", actSec, Theme.color("Accent"))
 					retryBtn.MouseButton1Click:Connect(function()
 						if batchRunning then return end
 						local retryItems = {}
@@ -4227,7 +4155,7 @@ do
 					end)
 				end
 				if #skipped > 0 then
-					local recapBtn = bui.makeButton("Re-capture skipped", actSec, Color3.fromRGB(90, 100, 130))
+					local recapBtn = bui.makeButton("Re-capture skipped", actSec)
 					recapBtn.MouseButton1Click:Connect(function()
 						if batchRunning then return end
 						sources = {}
@@ -4238,7 +4166,7 @@ do
 						runBatch()
 					end)
 				end
-				local newBtn = bui.makeButton("New export", actSec, Color3.fromRGB(70, 130, 90))
+				local newBtn = bui.makeButton("New export", actSec)
 				newBtn.MouseButton1Click:Connect(function()
 					sources = {}; exportName = ""; presetName = nil
 					namingMode = "Model name"; customFormat = "{name}"; showIdTable = true; autoFit = false
@@ -4255,10 +4183,10 @@ do
 			local helperSec = bui.makeSection("Uploader", cnt, 0)
 			local helperLabel = bui.makeLabel("Checking Uploader in the background...", helperSec)
 			helperLabel.TextWrapped = true; helperLabel.Size = UDim2.new(1, 0, 0, 44)
-			local helperSetup = bui.makeButton("Uploader setup help", helperSec, Color3.fromRGB(120, 100, 60))
+			local helperSetup = bui.makeButton("Uploader setup help", helperSec)
 			helperSetup.Visible = false
 			helperSetup.MouseButton1Click:Connect(openConfigureUpload)
-			local helperRetry = bui.makeButton("I started it, re-check", helperSec, Color3.fromRGB(70, 100, 130))
+			local helperRetry = bui.makeButton("I started it, re-check", helperSec)
 			helperRetry.Visible = false
 			local function showHelper(helper)
 				helperState = helper
@@ -4298,21 +4226,32 @@ do
 			if helperState then showHelper(helperState) else checkHelper() end
 			local refreshNaming = nil
 			local srcSec = bui.makeSection("Models", cnt, 1)
-			local srcLbl = bui.makeLabel("Select a folder or models in Explorer, then click below.", srcSec)
+			local srcLbl = bui.makeLabel("Select a folder or models in Explorer.", srcSec)
 			srcLbl.TextWrapped = true; srcLbl.Size = UDim2.new(1, 0, 0, 32)
+			-- LIVE selection binding: the pane mirrors the Explorer selection the
+			-- whole time setup is visible (the old flow required a manual "Use
+			-- Explorer selection" click after every change — pure friction).
 			local function refreshSrc()
+				sources = gatherTargets(Selection:Get())
 				if #sources == 0 then
-					srcLbl.Text = "Select a folder or models in Explorer, then click below."
+					srcLbl.Text = "Select a folder or models in Explorer."
 					srcLbl.TextColor3 = Color3.fromRGB(180, 180, 190)
 				else
-					srcLbl.Text = string.format("%d model%s ready.", #sources, if #sources == 1 then "" else "s")
-					srcLbl.TextColor3 = Color3.fromRGB(190, 220, 190)
+					srcLbl.Text = string.format("%d model%s ready from your selection.", #sources, if #sources == 1 then "" else "s")
+					srcLbl.TextColor3 = Theme.color("SuccessText")
 				end
 				if refreshNaming then refreshNaming() end
 			end
-			local rb = bui.makeButton("Use Explorer selection", srcSec, Color3.fromRGB(70, 100, 130))
-			rb.MouseButton1Click:Connect(function()
-				sources = gatherTargets(Selection:Get()); refreshSrc()
+			local srcConn
+			srcConn = Selection.SelectionChanged:Connect(function()
+				-- Self-disposing: the connection dies with the setup pane (the
+				-- other panes must keep their captured list stable regardless of
+				-- what the user clicks in Explorer mid-run).
+				if batchStage ~= "setup" or not srcLbl.Parent then
+					if srcConn then srcConn:Disconnect(); srcConn = nil end
+					return
+				end
+				refreshSrc()
 			end)
 			refreshSrc()
 
@@ -4433,7 +4372,7 @@ do
 			rSec.Size = UDim2.new(1, 0, 0, 0)
 			rSec.LayoutOrder = 6
 			rSec.Parent = cnt
-			local go = bui.makeButton("Capture all", rSec, Color3.fromRGB(80, 140, 90))
+			local go = bui.makeButton("Capture all", rSec, Theme.color("Accent"))
 			go.Size = UDim2.new(1, 0, 0, 40); go.TextSize = 16
 			go.MouseButton1Click:Connect(function()
 				if batchRunning then return end
@@ -4487,8 +4426,6 @@ editor.requestCapture = function()
 	end
 end
 captureButton.MouseButton1Click:Connect(editor.requestCapture)
-editor.quickCaptureButton.MouseButton1Click:Connect(editor.requestCapture)
-editor.retakeButton.MouseButton1Click:Connect(editor.requestCapture)
 
 -- =====================================================================
 -- Upload to Roblox

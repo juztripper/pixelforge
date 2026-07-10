@@ -107,6 +107,20 @@ function Overlay.create(deps)
 		}
 	end
 
+	-- Hover feedback shared by every grip: slight grow + full opacity so the
+	-- handles telegraph that they are draggable (they used to sit inert until
+	-- you happened to click one).
+	local function addGripHover(g: Frame, baseSize: number, baseTransparency: number)
+		g.MouseEnter:Connect(function()
+			g.Size = UDim2.fromOffset(baseSize + 4, baseSize + 4)
+			g.BackgroundTransparency = 0
+		end)
+		g.MouseLeave:Connect(function()
+			g.Size = UDim2.fromOffset(baseSize, baseSize)
+			g.BackgroundTransparency = baseTransparency
+		end)
+	end
+
 	local function makeCornerGrip(cornerDir)
 		local g = Instance.new("Frame")
 		g.Size = UDim2.fromOffset(GRIP, GRIP)
@@ -121,6 +135,7 @@ function Overlay.create(deps)
 		c.CornerRadius = UDim.new(0, 3)
 		c.Parent = g
 		stroke(g, Color3.fromRGB(40, 40, 40), 1)
+		addGripHover(g, GRIP, 0)
 		g.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.MouseButton1 then
 				beginDrag("zoom", cornerDir)
@@ -155,6 +170,7 @@ function Overlay.create(deps)
 		c.CornerRadius = UDim.new(1, 0)
 		c.Parent = g
 		stroke(g, Color3.fromRGB(40, 40, 40), 1)
+		addGripHover(g, ORBIT_GRIP, 0.1)
 		g.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.MouseButton1 then
 				beginDrag("orbit", nil)
@@ -193,6 +209,7 @@ function Overlay.create(deps)
 		glyph.ZIndex = 11
 		glyph.Parent = moveGrip
 	end
+	addGripHover(moveGrip, MOVE_GRIP, 0.45)
 	moveGrip.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
 			beginDrag("pan", nil)

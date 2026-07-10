@@ -15,7 +15,6 @@ local Selection = game:GetService("Selection")
 local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
-local CoreGui = game:GetService("CoreGui")
 
 local Capture = {}
 
@@ -482,7 +481,6 @@ function Capture.create(deps)
 	local CaptureMath = deps.CaptureMath
 	local modelBoundingSphere = deps.modelBoundingSphere
 	local getSelectedModel = deps.getSelectedModel
-	local getSelectedGui = deps.getSelectedGui
 	local setStatus = deps.setStatus
 	local captureButton = deps.captureButton
 	local uploadButton = deps.uploadButton
@@ -533,25 +531,21 @@ function Capture.create(deps)
 		-- Scene (whole-view) capture takes the scene exactly as the user framed
 		-- it, so we do NOT neutralise lighting (bloom/DOF are part of the look),
 		-- do NOT freeze VFX (a single screenshot, so nothing to line up), and use
-		-- no background (the live view IS the icon). UI capture renders a clone
-		-- of a GuiObject over a full-screen backdrop, so it also skips all
-		-- scene/lighting work.
+		-- no background (the live view IS the icon).
 		local sceneMode = opts.sceneMode == true
-		local uiMode = opts.uiMode == true
 		-- Defensive: undo anything a prior interrupted capture left behind (a
 		-- parked Atmosphere, a stray Retro grading or fog plane) before we touch
 		-- the scene, so two capture cycles can never compound.
-		if not sceneMode and not uiMode then
+		if not sceneMode then
 			recoverStashedLighting()
 			recoverHiddenGeometry()
 		end
-		local snap = if (sceneMode or uiMode) then nil else neutralizeLighting()
-		local vfxSnap = if (sceneMode or uiMode) then nil else freezeVFX()
+		local snap = if sceneMode then nil else neutralizeLighting()
+		local vfxSnap = if sceneMode then nil else freezeVFX()
 		local fog: FogBackground? = nil
 		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
-		local uiCaptureGui: ScreenGui? = nil
 
 		-- Grab the current frame at full viewport resolution as an RGBA buffer.
 		local function grabFullRes(): (buffer, Vector2)
@@ -593,104 +587,22 @@ function Capture.create(deps)
 		end
 
 		local ok, err = pcall(function()
-			if uiMode then
-				-- UI capture with true per-pixel alpha: clone the GuiObject into
-				-- an isolated ScreenGui in CoreGui over a full-screen backdrop,
-				-- shoot it on white then black, and reverse-blend. UI rendering
-				-- is linear, so the two-shot matte is exact and the on-black shot
-				-- doubles as the colour source (background pedestal = true zero).
-				local guiTarget = target :: GuiObject
-				local gui = Instance.new("ScreenGui")
-				gui.Name = "PixelForgeUICapture"
-				-- false so coordinates match Camera.ViewportSize (same reason as
-				-- the crop overlay); the uncovered topbar strip is cropped away.
-				gui.IgnoreGuiInset = false
-				gui.DisplayOrder = 2 ^ 30
-				gui.ResetOnSpawn = false
-				uiCaptureGui = gui
-
-				local bgFrame = Instance.new("Frame")
-				bgFrame.BorderSizePixel = 0
-				bgFrame.Size = UDim2.fromScale(1, 1)
-				bgFrame.BackgroundColor3 = Color3.new(1, 1, 1)
-				bgFrame.Parent = gui
-
-				-- Container pinned to the element's on-screen pixel size (scaled
-				-- down uniformly if it exceeds the viewport), so scale-based
-				-- children of the clone lay out exactly as they do live.
-				local cam = Workspace.CurrentCamera
-				local vp = if cam then cam.ViewportSize else Vector2.new(1920, 1080)
-				local absSize = guiTarget.AbsoluteSize
-				local fit = math.min(1, (vp.X - 40) / math.max(1, absSize.X), (vp.Y - 40) / math.max(1, absSize.Y))
-				local cw0 = math.max(1, math.floor(absSize.X * fit + 0.5))
-				local ch0 = math.max(1, math.floor(absSize.Y * fit + 0.5))
-				local container = Instance.new("Frame")
-				container.BackgroundTransparency = 1
-				container.AnchorPoint = Vector2.new(0.5, 0.5)
-				container.Position = UDim2.fromScale(0.5, 0.5)
-				container.Size = UDim2.fromOffset(cw0, ch0)
-				container.Parent = bgFrame
-
-				local clone = guiTarget:Clone()
-				-- Never run code from the cloned tree (a user's UI may carry
-				-- LocalScripts; we only want the visuals).
-				for _, d in clone:GetDescendants() do
-					if d:IsA("LuaSourceContainer") then
-						pcall(function() d:Destroy() end)
-					end
-				end
-				clone.Visible = true
-				clone.AnchorPoint = Vector2.new(0, 0)
-				clone.Position = UDim2.fromScale(0, 0)
-				clone.Size = UDim2.fromScale(1, 1)
-				clone.Parent = container
-				gui.Parent = CoreGui
-
-				-- Give images/text inside the clone a beat to load.
-				task.wait(0.2)
-				local whiteBuf, szW = grabFullRes()
-				bgFrame.BackgroundColor3 = Color3.new(0, 0, 0)
-				task.wait(0.05)
-				local blackBuf, szB = grabFullRes()
-				if szW ~= szB then
-					error("Captured frames differ in size")
-				end
-
-				-- Crop both shots to the container (viewport units -> physical
-				-- pixels; the ratio also absorbs OS display scaling).
-				local scaleX = szW.X / math.max(1, vp.X)
-				local scaleY = szW.Y / math.max(1, vp.Y)
-				local pad = 2
-				local pos = container.AbsolutePosition
-				local cx = math.max(0, math.floor((pos.X - pad) * scaleX))
-				local cy = math.max(0, math.floor((pos.Y - pad) * scaleY))
-				local cw = math.min(szW.X - cx, math.ceil((cw0 + pad * 2) * scaleX))
-				local ch = math.min(szW.Y - cy, math.ceil((ch0 + pad * 2) * scaleY))
-				local whiteCrop = CaptureMath.resizeAndCrop(whiteBuf, szW.X, szW.Y, cx, cy, cw, ch, cw, ch)
-				local blackCrop = CaptureMath.resizeAndCrop(blackBuf, szB.X, szB.Y, cx, cy, cw, ch, cw, ch)
-
-				local combined = CaptureMath.reverseBlend(whiteCrop, blackCrop, blackCrop, cw, ch)
-				capturedBuf = cropToIcon(combined, Vector2.new(cw, ch))
-				CaptureMath.bleedAlpha(capturedBuf, iconWidth, iconHeight)
-			elseif sceneMode then
+			if sceneMode then
 				-- Just grab the current view, crop to the icon aspect, opaque.
 				task.wait(0.05)
 				local pixels, sz = grabFullRes()
 				capturedBuf = cropToIcon(pixels, sz)
 				forceOpaque(capturedBuf)
-			elseif opts.backgroundMode == "Solid" then
-				-- One shot against a fog background of the chosen colour, opaque.
-				local cutoff = fogCutoff()
-				fog = spawnFogBackground(cutoff)
-				;(fog :: FogBackground).setColor(opts.solidBg)
-				geomSnap = hideOtherGeometry(target, (fog :: FogBackground).part, modelBoundingSphere, cutoff)
-				task.wait(0.1)
-				local pixels, sz = grabFullRes()
-				capturedBuf = cropToIcon(pixels, sz)
-				forceOpaque(capturedBuf)
 			else
-				-- Transparent: matte from a linear white/black fog pair, colour
-				-- from a normally-lit "graded" on-black pass (see reverseBlend).
+				-- Transparent AND Solid both run the matte pipeline. Solid used
+				-- to be one shot against a fog-painted backdrop, but Roblox
+				-- IGNORES legacy Lighting.Fog while an Atmosphere exists, so the
+				-- "solid" background silently stayed sky in atmospheric scenes.
+				-- Matting first and compositing the colour in pixel space (at the
+				-- end, below) guarantees the exact colour in every scene and
+				-- blends anti-aliased edges onto it properly.
+				-- Matte from a linear white/black fog pair, colour from a
+				-- normally-lit "graded" on-black pass (see reverseBlend).
 				local cutoff = fogCutoff()
 				fog = spawnFogBackground(cutoff)
 				local f = fog :: FogBackground
@@ -718,10 +630,17 @@ function Capture.create(deps)
 				-- Flood edge colour into the transparent region so the engine's
 				-- render-time downscale does not ring the icon with a halo.
 				CaptureMath.bleedAlpha(capturedBuf, iconWidth, iconHeight)
+				if opts.backgroundMode == "Solid" then
+					-- Flatten onto the chosen colour (exact, Atmosphere-proof).
+					local c = opts.solidBg or Color3.new(0, 0, 0)
+					capturedBuf = CaptureMath.applyEffects(capturedBuf, iconWidth, iconHeight, {
+						bgMode = "Color",
+						bgR = c.R * 255, bgG = c.G * 255, bgB = c.B * 255,
+					})
+				end
 			end
 		end)
 
-		if uiCaptureGui then pcall(function() (uiCaptureGui :: ScreenGui):Destroy() end) end
 		if retroRestore then retroRestore() end
 		if fog then (fog :: FogBackground).destroy() end
 		if geomSnap then restoreGeometry(geomSnap) end
@@ -865,14 +784,8 @@ function Capture.create(deps)
 		end
 
 		local sceneMode = state.captureSource == "Whole view"
-		local uiMode = state.captureSource == "UI element"
-		local model = if (sceneMode or uiMode) then nil else getSelectedModel()
-		local guiTarget: GuiObject? = if uiMode and getSelectedGui then getSelectedGui() else nil
-		if uiMode and not guiTarget then
-			setStatus("Select a GuiObject (a Frame, ImageLabel, button...) in Explorer, then capture.", true)
-			return
-		end
-		if not sceneMode and not uiMode and not model then
+		local model = if sceneMode then nil else getSelectedModel()
+		if not sceneMode and not model then
 			setStatus("Select a Model or Part first.", true)
 			return
 		end
@@ -895,11 +808,10 @@ function Capture.create(deps)
 		local capW, capH = state.iconWidth, state.iconHeight
 		-- Remember what was actually shot, so Upload/Save name the asset after
 		-- the captured target even if the Explorer selection changes afterwards.
-		state.capturedName = if guiTarget then guiTarget.Name elseif model then model.Name else nil
+		state.capturedName = if model then model.Name else nil
 
-		local capturedBuf, err = captureTarget((model or guiTarget) :: any, {
+		local capturedBuf, err = captureTarget((model :: any), {
 			sceneMode = sceneMode,
-			uiMode = uiMode,
 			iconWidth = capW,
 			iconHeight = capH,
 			backgroundMode = state.backgroundMode,

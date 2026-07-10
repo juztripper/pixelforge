@@ -140,7 +140,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	local proceedBtn = makeButton("Capture now", row)
 	proceedBtn.LayoutOrder = 2
 	proceedBtn.Size = UDim2.new(0, 140, 0, 36)
-	proceedBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	proceedBtn.BackgroundColor3 = Theme.color("Accent")
 	proceedBtn.MouseButton1Click:Connect(function()
 		pcall(function() plugin:SetSetting(captureWarningSetting, true) end)
 		w.Enabled = false
