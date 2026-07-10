@@ -1,6 +1,13 @@
+--!native
+--!optimize 2
 -- Pure pixel-buffer operations used by the capture pipeline. No plugin state;
 -- all inputs/outputs are explicit. Kept in one place so the math is easy to
 -- audit independently of the UI / orchestration code in init.server.luau.
+--
+-- `--!native` requests Luau native codegen for this module: everything here is
+-- tight buffer math (the ideal native target), and it makes full-res
+-- reverse-blend / bleed / HSV / outline passes several times faster with zero
+-- semantic change — the same lever PhotoBooth pulls with per-worker @native.
 
 local CaptureMath = {}
 

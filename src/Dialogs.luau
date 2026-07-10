@@ -552,7 +552,7 @@ end
 -- support contact, an upload-setup note, and third-party icon attribution. `opts.onViewChangelog` is invoked when the user clicks the
 -- "View changelog" button — the caller wires this back to Dialogs.showChangelog
 -- so changelog state lives in one place (Changelog.luau via init.server.luau).
-function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
+function Dialogs.showAbout(plugin, ui, opts: { version: string, osScale: number?, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
 	local corner = ui.corner
 	local stroke = ui.stroke
 	local makeButton = ui.makeButton
@@ -607,6 +607,12 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
 	subtitle.Text = "Version " .. opts.version .. "  ·  Made by Ripper"
+	-- Show the measured OS display scale once a capture has recorded it —
+	-- captures happen at PHYSICAL resolution, so on scaled displays the
+	-- screenshots carry more pixels than logical viewport units suggest.
+	if opts.osScale and math.abs(opts.osScale - 1) > 0.01 then
+		subtitle.Text ..= string.format("  ·  Display scale %d%%", math.floor(opts.osScale * 100 + 0.5))
+	end
 	subtitle.Size = UDim2.new(1, 0, 0, 0)
 	subtitle.AutomaticSize = Enum.AutomaticSize.Y
 	subtitle.LayoutOrder = 2

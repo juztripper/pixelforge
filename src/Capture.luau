@@ -554,6 +554,16 @@ function Capture.create(deps)
 			local srcEdit = loadEditableFromContent(contentId)
 			if not srcEdit then error("Failed to load capture into EditableImage") end
 			local sz = srcEdit.Size
+			-- Measure the OS display scale: CaptureScreenshot returns PHYSICAL
+			-- pixels while Camera.ViewportSize is logical units, so on a 125/150%
+			-- Windows display these differ. Our crop math is proportional and the
+			-- output is resampled to the exact icon size, so nothing corrupts —
+			-- this is recorded so the About panel can surface it (informational;
+			-- scaled displays actually capture MORE source pixels).
+			local cam = Workspace.CurrentCamera
+			if cam and cam.ViewportSize.X > 0 then
+				state.osScale = sz.X / cam.ViewportSize.X
+			end
 			local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
 			srcEdit:Destroy()
 			return pixels, sz
@@ -649,6 +659,104 @@ function Capture.create(deps)
 		return capturedBuf, nil
 	end
 
+	-- Capture history: every successful capture is kept (buffer + dims + name +
+	-- a small thumbnail) so Retake never destroys work — the strip on the
+	-- Result tab restores any recent shot for A/B comparison. Buffers are
+	-- immutable post-capture (edits render into copies), so entries share the
+	-- live buffer with zero copying.
+	local HISTORY_MAX = 5
+	local function pushHistory(buf: buffer, w: number, h: number, name: string?)
+		state.history = state.history or {}
+		local entry: any = { buf = buf, w = w, h = h, name = name }
+		pcall(function()
+			local tw, th = w, h
+			local m = math.max(tw, th)
+			if m > 48 then
+				local s = 48 / m
+				tw = math.max(1, math.floor(tw * s + 0.5))
+				th = math.max(1, math.floor(th * s + 0.5))
+			end
+			local thumbBuf = CaptureMath.resizeAndCrop(buf, w, h, 0, 0, w, h, tw, th)
+			local img = AssetService:CreateEditableImage({ Size = Vector2.new(tw, th) })
+			img:WritePixelsBuffer(Vector2.zero, Vector2.new(tw, th), thumbBuf)
+			entry.thumbImage = img
+			entry.thumbContent = Content.fromObject(img)
+		end)
+		table.insert(state.history, 1, entry)
+		while #state.history > HISTORY_MAX do
+			local dead = table.remove(state.history)
+			if dead and dead.thumbImage then
+				pcall(function() dead.thumbImage:Destroy() end)
+			end
+		end
+		if editor.refreshHistory then editor.refreshHistory() end
+	end
+
+	-- Everything that happens to a freshly captured (or history-restored)
+	-- buffer: bookkeeping, preview downsample, EditableImages, editor wiring.
+	-- Shared by doRun and the history-restore path.
+	local function adoptCapture(capturedBuf: buffer, capW: number, capH: number, statusText: string): boolean
+		state.originalWidth = capW
+		state.originalHeight = capH
+		state.originalBuffer = capturedBuf
+
+		local PREVIEW_MAX = 128
+		local prevW, prevH = capW, capH
+		local maxDim = math.max(prevW, prevH)
+		if maxDim > PREVIEW_MAX then
+			local s = PREVIEW_MAX / maxDim
+			prevW = math.max(1, math.floor(prevW * s + 0.5))
+			prevH = math.max(1, math.floor(prevH * s + 0.5))
+		end
+		state.previewWidth = prevW
+		state.previewHeight = prevH
+		state.previewBuffer = CaptureMath.resizeAndCrop(
+			capturedBuf, capW, capH,
+			0, 0, capW, capH,
+			prevW, prevH
+		)
+
+		if state.previewEditableImage then
+			pcall(function() state.previewEditableImage:Destroy() end)
+		end
+		if state.fullEditableImage then
+			pcall(function() state.fullEditableImage:Destroy() end)
+		end
+
+		-- Build the preview/full EditableImages defensively so an unexpected
+		-- failure surfaces cleanly instead of erroring the whole handler.
+		local imgOk = pcall(function()
+			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
+			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
+			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(capW, capH) })
+			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(capW, capH), capturedBuf)
+		end)
+		if not imgOk then
+			setStatus("Could not build the preview image.", true)
+			return false
+		end
+
+		previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
+		if editor.refreshPreviewDisplay then editor.refreshPreviewDisplay() end
+
+		editor.section.Visible = true
+		local hasEdits = state.hueShift ~= 0 or state.saturation ~= 0
+			or state.brightness ~= 0 or state.contrast ~= 0
+			or state.outlineThickness > 0
+		if hasEdits then
+			editor.applyEdits()
+			previewImage.ImageContent = Content.fromObject(state.previewEditableImage)
+			editor.scheduleFullResRender()
+		end
+
+		uploadButton.AutoButtonColor = true
+		uploadButton.TextTransparency = 0
+		captureButton.Text = "Retake"
+		if onCaptureReady then onCaptureReady() end
+		setStatus(statusText)
+		return true
+	end
+
 	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a fog
 	-- background, retunes lighting, hides geometry, freezes VFX, clears
 	-- Selection) and yields across several frames before restoring it. A second
@@ -710,64 +818,8 @@ function Capture.create(deps)
 			return
 		end
 
-		state.originalWidth = capW
-		state.originalHeight = capH
-		state.originalBuffer = capturedBuf
-
-		local PREVIEW_MAX = 128
-		local prevW, prevH = capW, capH
-		local maxDim = math.max(prevW, prevH)
-		if maxDim > PREVIEW_MAX then
-			local s = PREVIEW_MAX / maxDim
-			prevW = math.max(1, math.floor(prevW * s + 0.5))
-			prevH = math.max(1, math.floor(prevH * s + 0.5))
-		end
-		state.previewWidth = prevW
-		state.previewHeight = prevH
-		state.previewBuffer = CaptureMath.resizeAndCrop(
-			capturedBuf, capW, capH,
-			0, 0, capW, capH,
-			prevW, prevH
-		)
-
-		if state.previewEditableImage then
-			pcall(function() state.previewEditableImage:Destroy() end)
-		end
-		if state.fullEditableImage then
-			pcall(function() state.fullEditableImage:Destroy() end)
-		end
-
-		-- Build the preview/full EditableImages defensively so an unexpected
-		-- failure surfaces cleanly instead of erroring the whole handler.
-		local imgOk = pcall(function()
-			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
-			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
-			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(capW, capH) })
-			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(capW, capH), capturedBuf)
-		end)
-		if not imgOk then
-			setStatus("Could not build the preview image.", true)
-			return
-		end
-
-		previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
-		if editor.refreshPreviewDisplay then editor.refreshPreviewDisplay() end
-
-		editor.section.Visible = true
-		local hasEdits = state.hueShift ~= 0 or state.saturation ~= 0
-			or state.brightness ~= 0 or state.contrast ~= 0
-			or state.outlineThickness > 0
-		if hasEdits then
-			editor.applyEdits()
-			previewImage.ImageContent = Content.fromObject(state.previewEditableImage)
-			editor.scheduleFullResRender()
-		end
-
-		uploadButton.AutoButtonColor = true
-		uploadButton.TextTransparency = 0
-		captureButton.Text = "Retake"
-		if onCaptureReady then onCaptureReady() end
-		setStatus(string.format("Captured %d×%d. Preview ready.", capW, capH))
+		pushHistory(capturedBuf, capW, capH, state.capturedName)
+		adoptCapture(capturedBuf, capW, capH, string.format("Captured %d×%d. Preview ready.", capW, capH))
 	end
 
 	-- Wrapper enforcing the guard: a click while capturing is a no-op, and the
@@ -786,7 +838,16 @@ function Capture.create(deps)
 		end
 	end
 
-	return { run = run, captureTarget = captureTarget }
+	-- adopt(entry): restore a history entry as the live capture (used by the
+	-- Result tab's history strip). Entries come from state.history.
+	local function adopt(entry: any)
+		if capturing then return end
+		state.capturedName = entry.name
+		adoptCapture(entry.buf, entry.w, entry.h,
+			string.format("Restored %d×%d from history.", entry.w, entry.h))
+	end
+
+	return { run = run, captureTarget = captureTarget, adopt = adopt }
 end
 
 return Capture

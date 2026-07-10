@@ -1697,6 +1697,7 @@ infoButton.MouseButton1Click:Connect(function()
 	pcall(function()
 		Dialogs.showAbout(plugin, UI, {
 			version = Changelog.VERSION,
+			osScale = state.osScale,
 			onViewChangelog = function()
 				pcall(function()
 					Dialogs.showChangelog(plugin, UI, Changelog.ENTRIES, Changelog.VERSION)
@@ -3068,6 +3069,63 @@ editor.refreshPresetVisibility(state.captureSource)
 end -- scene-presets subsystem
 
 -- =====================================================================
+-- Capture history strip (Result tab): every capture survives Retake; click a
+-- thumbnail to restore it as the live capture. Rendered from state.history
+-- (owned by Capture.luau's pushHistory); wrapped in do/end for the register
+-- budget. editor.adoptHistory is wired to captureCtl.adopt right below.
+-- =====================================================================
+do
+	local section = makeSection("History", tabCapture, 9)
+	section.Visible = false
+	local strip = Instance.new("Frame")
+	strip.BackgroundTransparency = 1
+	strip.Size = UDim2.new(1, 0, 0, 52)
+	strip.Parent = section
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 6)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = strip
+	local hint = makeLabel("Click a shot to bring it back. Retake never discards work.", section)
+	hint.TextSize = 11
+	hint.TextColor3 = Theme.color("DimText")
+	hint.Size = UDim2.new(1, 0, 0, 16)
+
+	editor.refreshHistory = function()
+		for _, c in strip:GetChildren() do
+			if c:IsA("GuiObject") then c:Destroy() end
+		end
+		local history = state.history or {}
+		section.Visible = #history > 0
+		for i, entry in history do
+			local b = Instance.new("ImageButton")
+			b.BackgroundColor3 = Theme.color("InputBackground")
+			b.BorderSizePixel = 0
+			b.Size = UDim2.fromOffset(48, 48)
+			b.LayoutOrder = i
+			b.ScaleType = Enum.ScaleType.Fit
+			if entry.thumbContent then
+				b.ImageContent = entry.thumbContent
+			end
+			corner(b, 4)
+			-- The live capture is history[1] right after a shot, but any entry
+			-- can be adopted; a stroke marks the one currently on the canvas.
+			if entry.buf == state.originalBuffer then
+				stroke(b, Theme.color("SelectedBorder"), 2)
+			end
+			UI.addTooltip(b, (entry.name or "Scene") .. string.format("  (%d×%d)", entry.w, entry.h))
+			b.MouseButton1Click:Connect(function()
+				if editor.adoptHistory then
+					editor.adoptHistory(entry)
+					editor.refreshHistory()
+				end
+			end)
+			b.Parent = strip
+		end
+	end
+end
+
+-- =====================================================================
 -- Capture pipeline (lives in src/Capture.luau)
 --
 -- All the lighting/geometry-hiding/backdrop-spawning/two-pass chroma math
@@ -3099,6 +3157,7 @@ local captureCtl = CaptureModule.create({
 		if editor.refreshUploaderReadiness then editor.refreshUploaderReadiness() end
 	end,
 })
+editor.adoptHistory = captureCtl.adopt
 
 -- =====================================================================
 -- Batch Export: batch-capture many models from a folder/selection with a saved
@@ -4436,6 +4495,15 @@ editor.resetSession = function()
 	state.previewWidth = 0
 	state.previewHeight = 0
 	state.capturedName = nil
+	-- Drop the capture history too (Start over means START OVER); the thumb
+	-- EditableImages are real GPU-backed objects, so destroy them explicitly.
+	if state.history then
+		for _, entry in state.history do
+			if entry.thumbImage then pcall(function() entry.thumbImage:Destroy() end) end
+		end
+		state.history = nil
+	end
+	if editor.refreshHistory then editor.refreshHistory() end
 
 	-- 2. Reset every user-tweakable value back to its compile-time default.
 	state.iconWidth = DEFAULT_ICON_SIZE
