@@ -69,7 +69,7 @@ local function makeButton(text: string, parent: Instance, color: Color3?)
 		Theme.apply(b, { BackgroundColor3 = "Button", TextColor3 = "ButtonText" })
 		themedStroke(b, "ButtonBorder", 1)
 	end
-	corner(b, 4)
+	corner(b, 2)
 	b.Parent = parent
 	return b
 end
@@ -159,7 +159,7 @@ local function makeTextBox(default: string, parent: Instance, width: number?)
 	tb.ClearTextOnFocus = false
 	tb.Size = UDim2.new(0, width or 60, 0, 26)
 	Theme.apply(tb, { BackgroundColor3 = "InputBackground", TextColor3 = "MainText" })
-	corner(tb, 4)
+	corner(tb, 2)
 	themedStroke(tb, "InputBorder", 1)
 	tb.Parent = parent
 	return tb
@@ -172,7 +172,8 @@ local function makeSection(title: string, parent: Instance, order: number)
 	frame.AutomaticSize = Enum.AutomaticSize.Y
 	frame.LayoutOrder = order
 	Theme.apply(frame, { BackgroundColor3 = "PanelBackground" })
-	corner(frame, 4)
+	-- Square, 1px-bordered panels: Studio's own visual language (the old
+	-- rounded cards read as game UI).
 	themedStroke(frame, "Border", 1)
 
 	local pad = Instance.new("UIPadding")
@@ -521,7 +522,7 @@ local function makeDropdownImpl(widget: PluginGui, parent: Instance, opts: {
 	button.Size = UDim2.new(1, if opts.label == "" then 0 else -LABEL_W, 0, 26)
 	button.Position = UDim2.new(0, if opts.label == "" then 0 else LABEL_W, 0, 2)
 	Theme.apply(button, { BackgroundColor3 = "InputBackground", TextColor3 = "MainText" })
-	corner(button, 4)
+	corner(button, 2)
 	themedStroke(button, "InputBorder", 1)
 	local bpad = Instance.new("UIPadding")
 	bpad.PaddingLeft = UDim.new(0, 8)

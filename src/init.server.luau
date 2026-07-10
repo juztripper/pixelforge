@@ -1511,6 +1511,19 @@ savePngButton.Position = UDim2.new(0.56, 3, 0, 0)
 savePngButton.AutoButtonColor = false
 savePngButton.TextTransparency = 0.5
 
+-- Gateway to the Capture settings overlay: the ONLY setup control that lives
+-- on the result surface. Everything else (mode/size/background/camera/
+-- presets) is inside the overlay, PhotoBooth-style.
+do
+	local b = makeButton("Capture settings…", tabCapture)
+	b.LayoutOrder = 6
+	b.Size = UDim2.new(1, 0, 0, 28)
+	b.TextSize = 13
+	b.MouseButton1Click:Connect(function()
+		if editor.openCaptureSettings then editor.openCaptureSettings() end
+	end)
+end
+
 -- "Upload settings" link sits right beneath the Upload button, secondary
 -- styling. Opens the Open Cloud settings dialog (api key + creator config).
 local uploadSettingsBtn = Instance.new("TextButton")
@@ -2345,7 +2358,8 @@ end
 
 -- Explicit closure (not a direct connect) so the button-click never passes
 -- arguments into deriveAngle. The Center button keeps the user's chosen angle.
-centerButton.MouseButton1Click:Connect(function() frameCameraOnSelection(false) end)
+editor.centerCamera = function() frameCameraOnSelection(false) end
+centerButton.MouseButton1Click:Connect(editor.centerCamera)
 
 -- =====================================================================
 -- Camera truth: state mirrors the LIVE camera, never the other way round.
@@ -2475,19 +2489,30 @@ do
 		{ "Top", 180, 65, 0 },
 		{ "Tilt", 150, 12, -8 },
 	}
+	-- Shared by the settings-overlay buttons here AND the viewport action bar
+	-- (recipes belong at the point of use — the camera is aimed while looking
+	-- at the viewport, not at a dock).
+	editor.applyViewRecipe = function(name: string)
+		for _, recipe in recipes do
+			if recipe[1] == name then
+				state.orbitYaw = recipe[2]
+				state.orbitPitch = recipe[3]
+				state.orbitRoll = recipe[4]
+				cameraSliders.yaw.setValue(state.orbitYaw, false)
+				cameraSliders.pitch.setValue(state.orbitPitch, false)
+				cameraSliders.roll.setValue(state.orbitRoll, false)
+				frameCameraOnSelection(false)
+				return
+			end
+		end
+	end
 	for i, recipe in recipes do
 		local button = makeButton(recipe[1], row)
 		button.LayoutOrder = i
 		button.Size = UDim2.new(0.25, -3, 1, 0)
 		button.TextSize = 11
 		button.MouseButton1Click:Connect(function()
-			state.orbitYaw = recipe[2]
-			state.orbitPitch = recipe[3]
-			state.orbitRoll = recipe[4]
-			cameraSliders.yaw.setValue(state.orbitYaw, false)
-			cameraSliders.pitch.setValue(state.orbitPitch, false)
-			cameraSliders.roll.setValue(state.orbitRoll, false)
-			frameCameraOnSelection(false)
+			editor.applyViewRecipe(recipe[1])
 		end)
 	end
 end
@@ -2637,6 +2662,15 @@ overlay.bindFraming({
 	end,
 	requestCapture = function()
 		if editor.requestCapture then editor.requestCapture() end
+	end,
+	-- View recipes + Fit at the point of use (the viewport bar's second row).
+	applyView = function(name)
+		if state.captureSource ~= "Selected model" then return end
+		if editor.applyViewRecipe then editor.applyViewRecipe(name) end
+	end,
+	requestFit = function()
+		if state.captureSource ~= "Selected model" then return end
+		if editor.centerCamera then editor.centerCamera() end
 	end,
 })
 
@@ -3192,6 +3226,90 @@ editor.refreshPresetVisibility = function(mode: string)
 end
 editor.refreshPresetVisibility(state.captureSource)
 end -- scene-presets subsystem
+
+-- =====================================================================
+-- Capture settings overlay (the PhotoBooth ConfigurationWindow pattern).
+--
+-- The dock proper is a RESULT surface: preview, actions, history, editing.
+-- Every capture-time input — mode, size, background, camera, presets — lives
+-- in this full-dock overlay, opened on demand and dismissed with Done. The
+-- sections are the SAME instances built above; they are simply reparented
+-- into the overlay's scroll, so all existing state wiring keeps working.
+-- =====================================================================
+do
+	local settingsOverlay = Instance.new("Frame")
+	settingsOverlay.BorderSizePixel = 0
+	settingsOverlay.Size = UDim2.fromScale(1, 1)
+	settingsOverlay.ZIndex = 60
+	settingsOverlay.Visible = false
+	Theme.apply(settingsOverlay, { BackgroundColor3 = "MainBackground" })
+	settingsOverlay.Parent = root
+
+	local titleBar = Instance.new("Frame")
+	titleBar.BorderSizePixel = 0
+	titleBar.Size = UDim2.new(1, 0, 0, 34)
+	titleBar.ZIndex = 61
+	Theme.apply(titleBar, { BackgroundColor3 = "Titlebar" })
+	titleBar.Parent = settingsOverlay
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Font = Theme.FONT_BOLD
+	titleLbl.TextSize = 14
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = "Capture settings"
+	titleLbl.Size = UDim2.new(1, -100, 1, 0)
+	titleLbl.Position = UDim2.new(0, 12, 0, 0)
+	titleLbl.ZIndex = 62
+	Theme.apply(titleLbl, { TextColor3 = "MainText" })
+	titleLbl.Parent = titleBar
+
+	local doneBtn = makeButton("Done", titleBar)
+	doneBtn.Size = UDim2.new(0, 76, 0, 24)
+	doneBtn.AnchorPoint = Vector2.new(1, 0.5)
+	doneBtn.Position = UDim2.new(1, -8, 0.5, 0)
+	doneBtn.TextSize = 13
+	doneBtn.ZIndex = 62
+	Theme.apply(doneBtn, { BackgroundColor3 = "Accent", TextColor3 = "AccentText" })
+
+	local settingsScroll = Instance.new("ScrollingFrame")
+	settingsScroll.BackgroundTransparency = 1
+	settingsScroll.BorderSizePixel = 0
+	settingsScroll.Position = UDim2.new(0, 0, 0, 34)
+	settingsScroll.Size = UDim2.new(1, 0, 1, -34)
+	settingsScroll.CanvasSize = UDim2.new()
+	settingsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	settingsScroll.ScrollBarThickness = 6
+	settingsScroll.ZIndex = 61
+	Theme.apply(settingsScroll, { ScrollBarImageColor3 = "ScrollBar" })
+	settingsScroll.Parent = settingsOverlay
+	do
+		local p = Instance.new("UIPadding")
+		p.PaddingTop = UDim.new(0, 12)
+		p.PaddingBottom = UDim.new(0, 12)
+		p.PaddingLeft = UDim.new(0, 12)
+		p.PaddingRight = UDim.new(0, 12)
+		p.Parent = settingsScroll
+		local l = Instance.new("UIListLayout")
+		l.Padding = UDim.new(0, 10)
+		l.SortOrder = Enum.SortOrder.LayoutOrder
+		l.Parent = settingsScroll
+	end
+
+	-- Adopt the setup sections built earlier (LayoutOrders 10..31 already
+	-- sequence them: Selection, Icon size, Background, Camera, Presets, Scene
+	-- presets).
+	for _, s in { selSection, sizeSection, bgSection, cameraSection, presetsSection, sceneSection } do
+		s.Parent = settingsScroll
+	end
+
+	editor.openCaptureSettings = function()
+		settingsOverlay.Visible = true
+	end
+	doneBtn.MouseButton1Click:Connect(function()
+		settingsOverlay.Visible = false
+	end)
+end
 
 -- =====================================================================
 -- Capture history strip (Result tab): every capture survives Retake; click a

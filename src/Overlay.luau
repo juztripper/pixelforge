@@ -261,7 +261,7 @@ function Overlay.create(deps)
 	actionBar.BackgroundTransparency = 0.08
 	actionBar.BorderSizePixel = 0
 	actionBar.AnchorPoint = Vector2.new(0.5, 0)
-	actionBar.Size = UDim2.fromOffset(190, 28)
+	actionBar.Size = UDim2.fromOffset(240, 28)
 	actionBar.Visible = false
 	do
 		local c = Instance.new("UICorner")
@@ -269,6 +269,55 @@ function Overlay.create(deps)
 		c.Parent = actionBar
 	end
 	actionBar.Parent = overlayFrame
+
+	-- Second row: view recipes + Fit, shown only in Selected-model mode. The
+	-- camera is aimed while LOOKING AT the viewport, so the angle controls
+	-- live here rather than in a dock section.
+	local viewRow = Instance.new("Frame")
+	viewRow.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
+	viewRow.BackgroundTransparency = 0.08
+	viewRow.BorderSizePixel = 0
+	viewRow.AnchorPoint = Vector2.new(0.5, 0)
+	viewRow.Size = UDim2.fromOffset(240, 24)
+	viewRow.Visible = false
+	do
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 5)
+		c.Parent = viewRow
+		local l = Instance.new("UIListLayout")
+		l.FillDirection = Enum.FillDirection.Horizontal
+		l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		l.VerticalAlignment = Enum.VerticalAlignment.Center
+		l.Padding = UDim.new(0, 4)
+		l.SortOrder = Enum.SortOrder.LayoutOrder
+		l.Parent = viewRow
+	end
+	viewRow.Parent = overlayFrame
+	local function viewBtn(order: number, text: string, onClick: () -> ())
+		local b = Instance.new("TextButton")
+		b.BackgroundColor3 = Color3.fromRGB(45, 47, 54)
+		b.BorderSizePixel = 0
+		b.TextColor3 = Color3.fromRGB(225, 226, 232)
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 12
+		b.Text = text
+		b.Size = UDim2.fromOffset(42, 18)
+		b.LayoutOrder = order
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 3)
+		c.Parent = b
+		b.Parent = viewRow
+		b.MouseButton1Click:Connect(onClick)
+		return b
+	end
+	for i, name in { "Front", "3/4", "Top", "Tilt" } do
+		viewBtn(i, name, function()
+			if hooks and hooks.applyView then hooks.applyView(name) end
+		end)
+	end
+	viewBtn(5, "Fit", function()
+		if hooks and hooks.requestFit then hooks.requestFit() end
+	end)
 
 	local function sizeBox(x: number): TextBox
 		local tb = Instance.new("TextBox")
@@ -389,15 +438,20 @@ function Overlay.create(deps)
 		-- Action bar: centred under the crop rect, tucked inside it when the
 		-- crop touches the viewport bottom. Works in every capture mode (it
 		-- needs no framing info, just the capture + size hooks). The size boxes
-		-- mirror live state except while the user is typing in them.
+		-- mirror live state except while the user is typing in them. The view
+		-- row (recipes + Fit) rides directly beneath it in Selected-model mode.
 		local showBar = hooks ~= nil and hooks.requestCapture ~= nil
+		local showViews = showBar and showGrips and hooks.applyView ~= nil
 		actionBar.Visible = showBar
+		viewRow.Visible = showViews
 		if showBar then
+			local stackH = if showViews then 60 else 32
 			local barY = cropY + cropH + 8
-			if barY + 32 > vp.Y then
-				barY = cropY + cropH - 36
+			if barY + stackH > vp.Y then
+				barY = cropY + cropH - stackH - 4
 			end
 			actionBar.Position = UDim2.fromOffset(cropX + cropW / 2, barY)
+			viewRow.Position = UDim2.fromOffset(cropX + cropW / 2, barY + 32)
 			if not wBox:IsFocused() then wBox.Text = tostring(state.iconWidth) end
 			if not hBox:IsFocused() then hBox.Text = tostring(state.iconHeight) end
 		end
