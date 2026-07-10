@@ -418,6 +418,7 @@ end)
 -- =====================================================================
 
 local UI = UIModule.bind(widget)
+local Theme = UIModule.Theme
 local corner = UI.corner
 local stroke = UI.stroke
 local makeLabel = UI.makeLabel
@@ -426,16 +427,16 @@ local addLeftIcon = UI.addLeftIcon
 local makeTextBox = UI.makeTextBox
 local makeSection = UI.makeSection
 local makeSlider = UI.makeSlider
-local makeCycle = UI.makeCycle
+local makeDropdown = UI.makeDropdown
 
 -- =====================================================================
 -- Build widget UI
 -- =====================================================================
 
 local root = Instance.new("Frame")
-root.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 root.BorderSizePixel = 0
 root.Size = UDim2.fromScale(1, 1)
+Theme.apply(root, { BackgroundColor3 = "MainBackground" })
 root.Parent = widget
 
 -- Layout: tab bar (top) + tab content (fills) + status bar (bottom, persistent).
@@ -443,18 +444,15 @@ local TAB_BAR_H = 34
 local STATUS_BAR_H = 44
 
 local tabBar = Instance.new("Frame")
-tabBar.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 tabBar.BorderSizePixel = 0
 tabBar.Size = UDim2.new(1, 0, 0, TAB_BAR_H)
+Theme.apply(tabBar, { BackgroundColor3 = "Titlebar" })
 tabBar.Parent = root
 
 local tabBarList = Instance.new("UIListLayout")
 tabBarList.FillDirection = Enum.FillDirection.Horizontal
 tabBarList.SortOrder = Enum.SortOrder.LayoutOrder
 tabBarList.Parent = tabBar
-
-local TAB_INACTIVE = Color3.fromRGB(34, 36, 44)
-local TAB_ACTIVE = Color3.fromRGB(58, 88, 130)
 
 local function makeTabPage(): ScrollingFrame
 	local s = Instance.new("ScrollingFrame")
@@ -464,7 +462,7 @@ local function makeTabPage(): ScrollingFrame
 	s.CanvasSize = UDim2.new()
 	s.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	s.ScrollBarThickness = 6
-	s.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+	Theme.apply(s, { ScrollBarImageColor3 = "ScrollBar" })
 	s.BorderSizePixel = 0
 	s.Parent = root
 	local p = Instance.new("UIPadding")
@@ -490,19 +488,20 @@ local function makeTabButton(text: string, order: number): TextButton
 	local b = Instance.new("TextButton")
 	b.AutoButtonColor = false
 	b.Text = text
-	b.Font = Enum.Font.GothamMedium
+	b.Font = Theme.FONT_MED
 	b.TextSize = 13
-	b.TextColor3 = Color3.fromRGB(230, 230, 240)
-	b.BackgroundColor3 = TAB_INACTIVE
 	b.BorderSizePixel = 0
 	b.Size = UDim2.new(1 / 3, 0, 1, 0)
 	b.LayoutOrder = order
+	Theme.apply(b, { TextColor3 = "MainText" })
 	b.Parent = tabBar
 	return b
 end
 
 -- Tables (not per-tab locals) so adding a tab costs no extra main-chunk
 -- register. setActiveTab toggles page visibility + button highlight by name.
+-- Like Studio's own tab strips: the active tab takes the content background,
+-- inactive tabs stay on the titlebar colour (re-applied on theme flips).
 local tabPages = { Setup = tabSetup, Capture = tabCapture, Presets = tabPresets }
 local tabBtns = {
 	Setup = makeTabButton("1  Frame", 1),
@@ -514,21 +513,28 @@ local function setActiveTab(which: string)
 		page.Visible = (name == which)
 	end
 	for name, btn in tabBtns do
-		btn.BackgroundColor3 = if name == which then TAB_ACTIVE else TAB_INACTIVE
+		btn.BackgroundColor3 = if name == which
+			then Theme.color("MainBackground")
+			else Theme.color("Titlebar")
 	end
 end
 for name, btn in tabBtns do
 	btn.MouseButton1Click:Connect(function() setActiveTab(name) end)
 end
 setActiveTab("Setup")
+Theme.onChanged(function()
+	for name, page in tabPages do
+		if page.Visible then setActiveTab(name) end
+	end
+end)
 
 -- Persistent status bar pinned to the bottom of the dock, visible on both tabs.
 local statusBar = Instance.new("Frame")
 statusBar.AnchorPoint = Vector2.new(0, 1)
 statusBar.Position = UDim2.new(0, 0, 1, 0)
 statusBar.Size = UDim2.new(1, 0, 0, STATUS_BAR_H)
-statusBar.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 statusBar.BorderSizePixel = 0
+Theme.apply(statusBar, { BackgroundColor3 = "Titlebar" })
 statusBar.Parent = root
 local statusPad = Instance.new("UIPadding")
 statusPad.PaddingTop = UDim.new(0, 6)
@@ -587,8 +593,8 @@ widthBox = makeTextBox(tostring(state.iconWidth), sizeRow, 76)
 widthBox.Position = UDim2.new(0, 0, 0, 0)
 local xSep = Instance.new("TextLabel")
 xSep.BackgroundTransparency = 1
-xSep.TextColor3 = Color3.fromRGB(200, 200, 210)
-xSep.Font = Enum.Font.Gotham
+xSep.TextColor3 = Theme.color("MainText")
+xSep.Font = Theme.FONT
 xSep.TextSize = 14
 xSep.Text = "×"
 xSep.Size = UDim2.new(0, 18, 0, 26)
@@ -599,8 +605,8 @@ heightBox.Position = UDim2.new(0, 100, 0, 0)
 
 local pxHint = Instance.new("TextLabel")
 pxHint.BackgroundTransparency = 1
-pxHint.TextColor3 = Color3.fromRGB(120, 122, 135)
-pxHint.Font = Enum.Font.Gotham
+pxHint.TextColor3 = Theme.color("DimText")
+pxHint.Font = Theme.FONT
 pxHint.TextSize = 11
 pxHint.TextXAlignment = Enum.TextXAlignment.Left
 pxHint.Text = "px"
@@ -612,9 +618,9 @@ pxHint.Parent = sizeRow
 -- aspect is non-Free, the H is then derived from the chosen W.
 for _, s in SIZE_PRESETS do
 	local btn = Instance.new("TextButton")
-	btn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
+	btn.BackgroundColor3 = Theme.color("Border")
 	btn.BorderSizePixel = 0
-	btn.TextColor3 = Color3.fromRGB(220, 220, 230)
+	btn.TextColor3 = Theme.color("MainText")
 	btn.Font = Enum.Font.Code
 	btn.TextSize = 12
 	btn.Text = tostring(s)
@@ -635,7 +641,7 @@ for _, s in SIZE_PRESETS do
 	end)
 end
 
-aspectCycle = makeCycle(sizeSection, {
+aspectCycle = makeDropdown(sizeSection, {
 	label = "Aspect ratio",
 	options = ASPECT_PRESETS,
 	default = state.aspectRatio,
@@ -669,11 +675,14 @@ local cameraSection = makeSection("Camera", tabSetup, 4)
 -- are enough for most icons. Numeric orbit/target controls remain available in
 -- a collapsed Advanced camera group for precise or repeatable work.
 do
-	local toggle = makeButton("Advanced camera  >", cameraSection)
+	-- Same chevron affordance as the Adjust section header, so every collapse
+	-- in the plugin reads identically.
+	local toggle = makeButton("▶ Advanced camera", cameraSection)
 	toggle.LayoutOrder = 5
 	toggle.Size = UDim2.new(1, 0, 0, 28)
 	toggle.TextSize = 12
-	toggle.BackgroundColor3 = Color3.fromRGB(48, 51, 60)
+	toggle.TextXAlignment = Enum.TextXAlignment.Left
+	toggle.BackgroundColor3 = Theme.color("Button")
 	local advanced = Instance.new("Frame")
 	advanced.Name = "AdvancedCamera"
 	advanced.BackgroundTransparency = 1
@@ -690,7 +699,7 @@ do
 	cameraSliders.advancedToggle = toggle
 	toggle.MouseButton1Click:Connect(function()
 		advanced.Visible = not advanced.Visible
-		toggle.Text = if advanced.Visible then "Advanced camera  v" else "Advanced camera  >"
+		toggle.Text = if advanced.Visible then "▼ Advanced camera" else "▶ Advanced camera"
 	end)
 end
 
@@ -704,7 +713,7 @@ local function updateCustomLabel()
 	end
 end
 
-local targetCycle = makeCycle(cameraSliders.advanced, {
+local targetCycle = makeDropdown(cameraSliders.advanced, {
 	label = "Target",
 	options = { "Model", "PrimaryPart", "Custom" },
 	default = state.centerMode,
@@ -723,7 +732,7 @@ customRow.Parent = cameraSliders.advanced
 
 customLabel = Instance.new("TextLabel")
 customLabel.BackgroundTransparency = 1
-customLabel.Font = Enum.Font.Gotham
+customLabel.Font = Theme.FONT
 customLabel.TextSize = 12
 customLabel.TextColor3 = Color3.fromRGB(180, 180, 195)
 customLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -850,8 +859,8 @@ addLeftIcon(centerButton, "127849871856182", { size = 16, leftInset = 10 })
 
 local fovHint = Instance.new("TextLabel")
 fovHint.BackgroundTransparency = 1
-fovHint.TextColor3 = Color3.fromRGB(120, 122, 135)
-fovHint.Font = Enum.Font.Gotham
+fovHint.TextColor3 = Theme.color("DimText")
+fovHint.Font = Theme.FONT
 fovHint.TextSize = 11
 fovHint.TextXAlignment = Enum.TextXAlignment.Left
 fovHint.TextWrapped = true
@@ -888,8 +897,8 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 
 	local lbl = Instance.new("TextLabel")
 	lbl.BackgroundTransparency = 1
-	lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
-	lbl.Font = Enum.Font.Gotham
+	lbl.TextColor3 = Theme.color("MainText")
+	lbl.Font = Theme.FONT
 	lbl.TextSize = 13
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.Text = label
@@ -910,13 +919,13 @@ local function colorRow(parent: Instance, label: string, initial: Color3, onChan
 	swatch.Size = UDim2.new(0, 26, 0, 26)
 	swatch.Position = UDim2.new(0, 160, 0, 1)
 	corner(swatch, 4)
-	stroke(swatch, Color3.fromRGB(80, 80, 90), 1)
+	stroke(swatch, Theme.color("ScrollBar"), 1)
 	swatch.Parent = row
 
 	local hint = Instance.new("TextLabel")
 	hint.BackgroundTransparency = 1
-	hint.TextColor3 = Color3.fromRGB(120, 122, 135)
-	hint.Font = Enum.Font.Gotham
+	hint.TextColor3 = Theme.color("DimText")
+	hint.Font = Theme.FONT
 	hint.TextSize = 11
 	hint.TextXAlignment = Enum.TextXAlignment.Left
 	hint.Text = "(click swatch to cycle)"
@@ -1118,7 +1127,7 @@ do
 	})
 
 	local adjustDivider = Instance.new("Frame")
-	adjustDivider.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
+	adjustDivider.BackgroundColor3 = Theme.color("Border")
 	adjustDivider.BorderSizePixel = 0
 	adjustDivider.Size = UDim2.new(1, 0, 0, 1)
 	adjustDivider.Parent = adjustSection
@@ -1236,7 +1245,7 @@ addLeftIcon(captureButton, "128491199435496", { size = 20, leftInset = 12 })
 -- height so nothing hides behind it.
 local PINNED_PREVIEW_H = 206
 local capturePinned = Instance.new("Frame")
-capturePinned.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+capturePinned.BackgroundColor3 = Theme.color("MainBackground")
 capturePinned.BorderSizePixel = 0
 capturePinned.Position = UDim2.new(0, 0, 0, TAB_BAR_H)
 capturePinned.Size = UDim2.new(1, 0, 0, PINNED_PREVIEW_H)
@@ -1270,7 +1279,7 @@ previewFrame.BorderSizePixel = 0
 previewFrame.Size = UDim2.new(1, 0, 1, 0)
 previewFrame.ClipsDescendants = true
 corner(previewFrame, 4)
-stroke(previewFrame, Color3.fromRGB(55, 57, 68), 1)
+stroke(previewFrame, Theme.color("Border"), 1)
 previewFrame.Parent = capturePinned
 
 -- Build a small checker-pattern EditableImage to show behind the preview
@@ -1408,23 +1417,23 @@ savePngButton.TextTransparency = 0.5
 local uploadSettingsBtn = Instance.new("TextButton")
 uploadSettingsBtn.BackgroundTransparency = 1
 uploadSettingsBtn.AutoButtonColor = false
-uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
-uploadSettingsBtn.Font = Enum.Font.Gotham
+uploadSettingsBtn.TextColor3 = Theme.color("SubText")
+uploadSettingsBtn.Font = Theme.FONT
 uploadSettingsBtn.TextSize = 12
 uploadSettingsBtn.Text = "Checking Uploader...  |  Settings"
 uploadSettingsBtn.Size = UDim2.new(1, 0, 0, 18)
 uploadSettingsBtn.LayoutOrder = 7
 uploadSettingsBtn.Parent = tabCapture
 uploadSettingsBtn.MouseEnter:Connect(function()
-	uploadSettingsBtn.TextColor3 = Color3.fromRGB(200, 200, 220)
+	uploadSettingsBtn.TextColor3 = Theme.color("MainText")
 end)
 uploadSettingsBtn.MouseLeave:Connect(function()
 	local helper = editor.uploaderState
 	-- nil = status not yet determined: neutral grey, not the amber "offline".
-	uploadSettingsBtn.TextColor3 = if helper == nil then Color3.fromRGB(150, 152, 165)
-		elseif helper.running and helper.configured then Color3.fromRGB(120, 200, 130)
-		elseif helper.running then Color3.fromRGB(120, 170, 220)
-		else Color3.fromRGB(210, 170, 90)
+	uploadSettingsBtn.TextColor3 = if helper == nil then Theme.color("SubText")
+		elseif helper.running and helper.configured then Theme.color("SuccessText")
+		elseif helper.running then Theme.color("SaveOnlyText")
+		else Theme.color("WarningText")
 end)
 uploadSettingsBtn.MouseButton1Click:Connect(function()
 	if openConfigureUpload then openConfigureUpload() end
@@ -1492,7 +1501,7 @@ successDot.Parent = successRow
 local successLbl = Instance.new("TextLabel")
 successLbl.BackgroundTransparency = 1
 successLbl.TextColor3 = Color3.fromRGB(135, 220, 165)
-successLbl.Font = Enum.Font.GothamBold
+successLbl.Font = Theme.FONT_BOLD
 successLbl.TextSize = 14
 successLbl.TextXAlignment = Enum.TextXAlignment.Left
 successLbl.TextTruncate = Enum.TextTruncate.AtEnd
@@ -1550,7 +1559,7 @@ local copyUriButton = Instance.new("TextButton")
 copyUriButton.BackgroundTransparency = 1
 copyUriButton.AutoButtonColor = false
 copyUriButton.TextColor3 = Color3.fromRGB(150, 175, 160)
-copyUriButton.Font = Enum.Font.Gotham
+copyUriButton.Font = Theme.FONT
 copyUriButton.TextSize = 12
 copyUriButton.Text = "Copy as rbxassetid://"
 copyUriButton.Size = UDim2.new(1, 0, 0, 18)
@@ -1565,7 +1574,7 @@ end)
 local idHint = Instance.new("TextLabel")
 idHint.BackgroundTransparency = 1
 idHint.TextColor3 = Color3.fromRGB(120, 140, 128)
-idHint.Font = Enum.Font.Gotham
+idHint.Font = Theme.FONT
 idHint.TextSize = 11
 idHint.TextWrapped = true
 idHint.TextXAlignment = Enum.TextXAlignment.Left
@@ -1645,8 +1654,8 @@ local RIGHT_RESERVED = VERSION_LABEL_W + INFO_BTN_W + 6
 
 local status = Instance.new("TextLabel")
 status.BackgroundTransparency = 1
-status.TextColor3 = Color3.fromRGB(180, 180, 200)
-status.Font = Enum.Font.Gotham
+status.TextColor3 = Theme.color("SubText")
+status.Font = Theme.FONT
 status.TextSize = 12
 status.TextWrapped = true
 status.TextXAlignment = Enum.TextXAlignment.Left
@@ -1657,10 +1666,10 @@ status.Parent = statusBar
 
 local infoButton = Instance.new("TextButton")
 infoButton.AutoButtonColor = false
-infoButton.BackgroundColor3 = Color3.fromRGB(45, 47, 56)
+infoButton.BackgroundColor3 = Theme.color("Button")
 infoButton.BorderSizePixel = 0
-infoButton.TextColor3 = Color3.fromRGB(180, 180, 200)
-infoButton.Font = Enum.Font.GothamBold
+infoButton.TextColor3 = Theme.color("SubText")
+infoButton.Font = Theme.FONT_BOLD
 infoButton.TextSize = 13
 infoButton.Text = "ⓘ"
 infoButton.AnchorPoint = Vector2.new(1, 0.5)
@@ -1671,11 +1680,11 @@ infoButton.Parent = statusBar
 UI.addTooltip(infoButton, "About PixelForge, version history, support, and Uploader settings.")
 infoButton.MouseEnter:Connect(function()
 	infoButton.BackgroundColor3 = Color3.fromRGB(70, 75, 90)
-	infoButton.TextColor3 = Color3.fromRGB(230, 230, 240)
+	infoButton.TextColor3 = Theme.color("MainText")
 end)
 infoButton.MouseLeave:Connect(function()
-	infoButton.BackgroundColor3 = Color3.fromRGB(45, 47, 56)
-	infoButton.TextColor3 = Color3.fromRGB(180, 180, 200)
+	infoButton.BackgroundColor3 = Theme.color("Button")
+	infoButton.TextColor3 = Theme.color("SubText")
 end)
 infoButton.MouseButton1Click:Connect(function()
 	pcall(function()
@@ -1698,7 +1707,7 @@ versionLabel.Position = UDim2.new(1, 0, 0.5, 0)
 versionLabel.Size = UDim2.new(0, VERSION_LABEL_W, 1, 0)
 versionLabel.TextXAlignment = Enum.TextXAlignment.Right
 versionLabel.TextYAlignment = Enum.TextYAlignment.Center
-versionLabel.TextColor3 = Color3.fromRGB(110, 112, 125)
+versionLabel.TextColor3 = Theme.color("DimText")
 versionLabel.Font = Enum.Font.Code
 versionLabel.TextSize = 11
 versionLabel.Text = "v" .. Changelog.VERSION
@@ -1706,7 +1715,7 @@ versionLabel.Parent = statusBar
 
 local function setStatus(text: string, isError: boolean?)
 	status.Text = text
-	status.TextColor3 = if isError then Color3.fromRGB(255, 130, 130) else Color3.fromRGB(180, 180, 200)
+	status.TextColor3 = if isError then Theme.color("ErrorText") else Theme.color("SubText")
 end
 
 -- Assignment for the forward-declared `openConfigureUpload`. Opens the
@@ -1748,20 +1757,20 @@ editor.applyUploaderState = function(helper)
 	editor.uploaderState = helper
 	if helper.running and helper.configured then
 			uploadSettingsBtn.Text = "Uploader ready  |  Settings"
-			uploadSettingsBtn.TextColor3 = Color3.fromRGB(120, 200, 130)
+			uploadSettingsBtn.TextColor3 = Theme.color("SuccessText")
 	elseif helper.running then
 			uploadSettingsBtn.Text = "Uploader: Save only  |  Set up uploading"
-			uploadSettingsBtn.TextColor3 = Color3.fromRGB(120, 170, 220)
+			uploadSettingsBtn.TextColor3 = Theme.color("SaveOnlyText")
 	else
 			uploadSettingsBtn.Text = "Uploader offline  |  How to start"
-			uploadSettingsBtn.TextColor3 = Color3.fromRGB(210, 170, 90)
+			uploadSettingsBtn.TextColor3 = Theme.color("WarningText")
 	end
 	editor.refreshActionStates()
 end
 
 editor.refreshUploaderReadiness = function()
 	uploadSettingsBtn.Text = "Checking Uploader...  |  Settings"
-	uploadSettingsBtn.TextColor3 = Color3.fromRGB(150, 152, 165)
+	uploadSettingsBtn.TextColor3 = Theme.color("SubText")
 	local token = {}
 	editor.uploaderStatusToken = token
 	task.spawn(function()
@@ -1777,7 +1786,7 @@ end
 
 local function highlightButtons(active: TextButton, inactive: TextButton, activeColor: Color3)
 	active.BackgroundColor3 = activeColor
-	inactive.BackgroundColor3 = Color3.fromRGB(60, 62, 75)
+	inactive.BackgroundColor3 = Theme.color("Button")
 end
 
 local function refreshButtonStates()
@@ -1876,7 +1885,7 @@ function refreshSelectionLabel()
 	local m = getSelectedModel()
 	if m then
 		selectionLabel.Text = "Selected: " .. m.Name .. "  -  ready to capture"
-		selectionLabel.TextColor3 = Color3.fromRGB(200, 220, 200)
+		selectionLabel.TextColor3 = Theme.color("SuccessText")
 		if editor.quickCaptureButton then
 			editor.quickCaptureButton.Text = "Capture selected"
 			editor.quickCaptureButton.AutoButtonColor = true
@@ -2391,10 +2400,10 @@ do
 		btns[name] = b
 	end
 
-	local ACTIVE_BG = Color3.fromRGB(80, 130, 200)
+	local ACTIVE_BG = Theme.color("Accent")
 	local ACTIVE_FG = Color3.fromRGB(245, 248, 255)
-	local IDLE_BG = Color3.fromRGB(48, 51, 60)
-	local IDLE_FG = Color3.fromRGB(180, 185, 195)
+	local IDLE_BG = Theme.color("Button")
+	local IDLE_FG = Theme.color("SubText")
 	local function refreshModeButtons()
 		for name, b in btns do
 			local on = (name == state.captureSource)
@@ -2557,8 +2566,8 @@ presetsListLayout.Parent = presetsList
 
 local presetsEmptyLabel = Instance.new("TextLabel")
 presetsEmptyLabel.BackgroundTransparency = 1
-presetsEmptyLabel.TextColor3 = Color3.fromRGB(120, 122, 135)
-presetsEmptyLabel.Font = Enum.Font.Gotham
+presetsEmptyLabel.TextColor3 = Theme.color("DimText")
+presetsEmptyLabel.Font = Theme.FONT
 presetsEmptyLabel.TextSize = 12
 presetsEmptyLabel.TextXAlignment = Enum.TextXAlignment.Left
 presetsEmptyLabel.TextWrapped = true
@@ -2575,12 +2584,12 @@ saveRow.LayoutOrder = 3
 saveRow.Parent = presetsSection
 
 local nameBox = Instance.new("TextBox")
-nameBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+nameBox.BackgroundColor3 = Theme.color("InputBackground")
 nameBox.BorderSizePixel = 0
-nameBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+nameBox.TextColor3 = Theme.color("MainText")
 nameBox.PlaceholderText = "Preset name"
-nameBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-nameBox.Font = Enum.Font.Gotham
+nameBox.PlaceholderColor3 = Theme.color("DimText")
+nameBox.Font = Theme.FONT
 nameBox.TextSize = 13
 nameBox.Text = ""
 nameBox.ClearTextOnFocus = false
@@ -2604,7 +2613,7 @@ savePresetBtn.TextSize = 13
 -- lives on the Capture tab), and that Update re-saves the current look onto an
 -- existing preset.
 local presetsHint = makeLabel("Saves the camera, size, background and Adjust settings. Use Update to overwrite a preset with the current look.", presetsSection)
-presetsHint.TextColor3 = Color3.fromRGB(120, 122, 135)
+presetsHint.TextColor3 = Theme.color("DimText")
 presetsHint.TextSize = 11
 presetsHint.TextWrapped = true
 presetsHint.Size = UDim2.new(1, 0, 0, 34)
@@ -2624,7 +2633,7 @@ rebuildPresetsList = function()
 
 	for i, p in presets do
 		local row = Instance.new("Frame")
-		row.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+		row.BackgroundColor3 = Theme.color("InputBackground")
 		row.BorderSizePixel = 0
 		row.Size = UDim2.new(1, 0, 0, 28)
 		row.LayoutOrder = i
@@ -2633,8 +2642,8 @@ rebuildPresetsList = function()
 
 		local nameLbl = Instance.new("TextLabel")
 		nameLbl.BackgroundTransparency = 1
-		nameLbl.TextColor3 = Color3.fromRGB(230, 230, 240)
-		nameLbl.Font = Enum.Font.Gotham
+		nameLbl.TextColor3 = Theme.color("MainText")
+		nameLbl.Font = Theme.FONT
 		nameLbl.TextSize = 13
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
@@ -2647,8 +2656,8 @@ rebuildPresetsList = function()
 		applyBtn.AutoButtonColor = true
 		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 		applyBtn.BorderSizePixel = 0
-		applyBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		applyBtn.Font = Enum.Font.GothamMedium
+		applyBtn.TextColor3 = Theme.color("MainText")
+		applyBtn.Font = Theme.FONT_MED
 		applyBtn.TextSize = 12
 		applyBtn.Text = "Apply"
 		applyBtn.Size = UDim2.new(0, 44, 0, 22)
@@ -2665,8 +2674,8 @@ rebuildPresetsList = function()
 		updateBtn.AutoButtonColor = true
 		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
 		updateBtn.BorderSizePixel = 0
-		updateBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		updateBtn.Font = Enum.Font.GothamMedium
+		updateBtn.TextColor3 = Theme.color("MainText")
+		updateBtn.Font = Theme.FONT_MED
 		updateBtn.TextSize = 12
 		updateBtn.Text = "Update"
 		updateBtn.Size = UDim2.new(0, 56, 0, 22)
@@ -2684,8 +2693,8 @@ rebuildPresetsList = function()
 		delBtn.AutoButtonColor = true
 		delBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 60)
 		delBtn.BorderSizePixel = 0
-		delBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextColor3 = Theme.color("MainText")
+		delBtn.Font = Theme.FONT_BOLD
 		delBtn.TextSize = 14
 		delBtn.Text = "×"
 		delBtn.Size = UDim2.new(0, 24, 0, 22)
@@ -2827,8 +2836,8 @@ sceneListLayout.Parent = sceneList
 
 local sceneEmpty = Instance.new("TextLabel")
 sceneEmpty.BackgroundTransparency = 1
-sceneEmpty.TextColor3 = Color3.fromRGB(120, 122, 135)
-sceneEmpty.Font = Enum.Font.Gotham
+sceneEmpty.TextColor3 = Theme.color("DimText")
+sceneEmpty.Font = Theme.FONT
 sceneEmpty.TextSize = 12
 sceneEmpty.TextXAlignment = Enum.TextXAlignment.Left
 sceneEmpty.TextWrapped = true
@@ -2844,12 +2853,12 @@ sceneSaveRow.LayoutOrder = 3
 sceneSaveRow.Parent = sceneSection
 
 local sceneNameBox = Instance.new("TextBox")
-sceneNameBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+sceneNameBox.BackgroundColor3 = Theme.color("InputBackground")
 sceneNameBox.BorderSizePixel = 0
-sceneNameBox.TextColor3 = Color3.fromRGB(240, 240, 240)
+sceneNameBox.TextColor3 = Theme.color("MainText")
 sceneNameBox.PlaceholderText = "View name"
-sceneNameBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
-sceneNameBox.Font = Enum.Font.Gotham
+sceneNameBox.PlaceholderColor3 = Theme.color("DimText")
+sceneNameBox.Font = Theme.FONT
 sceneNameBox.TextSize = 13
 sceneNameBox.Text = ""
 sceneNameBox.ClearTextOnFocus = false
@@ -2870,7 +2879,7 @@ sceneSaveBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
 sceneSaveBtn.TextSize = 13
 
 local sceneHint = makeLabel("Saves the current camera position, size and Adjust as a whole-view shot. Switch to Whole view to use these.", sceneSection)
-sceneHint.TextColor3 = Color3.fromRGB(120, 122, 135)
+sceneHint.TextColor3 = Theme.color("DimText")
 sceneHint.TextSize = 11
 sceneHint.TextWrapped = true
 sceneHint.Size = UDim2.new(1, 0, 0, 34)
@@ -2887,7 +2896,7 @@ rebuildSceneList = function()
 
 	for i, p in scenePresets do
 		local row = Instance.new("Frame")
-		row.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+		row.BackgroundColor3 = Theme.color("InputBackground")
 		row.BorderSizePixel = 0
 		row.Size = UDim2.new(1, 0, 0, 28)
 		row.LayoutOrder = i
@@ -2896,8 +2905,8 @@ rebuildSceneList = function()
 
 		local nameLbl = Instance.new("TextLabel")
 		nameLbl.BackgroundTransparency = 1
-		nameLbl.TextColor3 = Color3.fromRGB(230, 230, 240)
-		nameLbl.Font = Enum.Font.Gotham
+		nameLbl.TextColor3 = Theme.color("MainText")
+		nameLbl.Font = Theme.FONT
 		nameLbl.TextSize = 13
 		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
@@ -2910,8 +2919,8 @@ rebuildSceneList = function()
 		applyBtn.AutoButtonColor = true
 		applyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 		applyBtn.BorderSizePixel = 0
-		applyBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		applyBtn.Font = Enum.Font.GothamMedium
+		applyBtn.TextColor3 = Theme.color("MainText")
+		applyBtn.Font = Theme.FONT_MED
 		applyBtn.TextSize = 12
 		applyBtn.Text = "Apply"
 		applyBtn.Size = UDim2.new(0, 44, 0, 22)
@@ -2925,8 +2934,8 @@ rebuildSceneList = function()
 		updateBtn.AutoButtonColor = true
 		updateBtn.BackgroundColor3 = Color3.fromRGB(70, 120, 90)
 		updateBtn.BorderSizePixel = 0
-		updateBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		updateBtn.Font = Enum.Font.GothamMedium
+		updateBtn.TextColor3 = Theme.color("MainText")
+		updateBtn.Font = Theme.FONT_MED
 		updateBtn.TextSize = 12
 		updateBtn.Text = "Update"
 		updateBtn.Size = UDim2.new(0, 56, 0, 22)
@@ -2946,8 +2955,8 @@ rebuildSceneList = function()
 		delBtn.AutoButtonColor = true
 		delBtn.BackgroundColor3 = Color3.fromRGB(120, 60, 60)
 		delBtn.BorderSizePixel = 0
-		delBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextColor3 = Theme.color("MainText")
+		delBtn.Font = Theme.FONT_BOLD
 		delBtn.TextSize = 14
 		delBtn.Text = "×"
 		delBtn.Size = UDim2.new(0, 24, 0, 22)
@@ -3170,16 +3179,16 @@ do
 	local function batchBuild()
 		batchHandle = { flashNotice = nil, onClose = nil }
 		local root = Instance.new("Frame")
-		root.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+		root.BackgroundColor3 = Theme.color("MainBackground")
 		root.BorderSizePixel = 0
 		root.Size = UDim2.fromScale(1, 1)
 		root.Parent = batchWidget
 		local TH, SH = 30, 34
 		local title = Instance.new("TextLabel")
-		title.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+		title.BackgroundColor3 = Theme.color("Titlebar")
 		title.BorderSizePixel = 0
-		title.TextColor3 = Color3.fromRGB(210, 214, 226)
-		title.Font = Enum.Font.GothamBold
+		title.TextColor3 = Theme.color("MainText")
+		title.Font = Theme.FONT_BOLD
 		title.TextSize = 13
 		title.Text = "Batch Export"
 		title.Size = UDim2.new(1, 0, 0, TH)
@@ -3188,7 +3197,7 @@ do
 		banner.BackgroundColor3 = Color3.fromRGB(214, 150, 45)
 		banner.BorderSizePixel = 0
 		banner.TextColor3 = Color3.fromRGB(25, 22, 12)
-		banner.Font = Enum.Font.GothamBold
+		banner.Font = Theme.FONT_BOLD
 		banner.TextSize = 12
 		banner.TextWrapped = true
 		banner.Text = ""
@@ -3209,18 +3218,18 @@ do
 		cnt.CanvasSize = UDim2.new()
 		cnt.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		cnt.ScrollBarThickness = 6
-		cnt.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+		cnt.ScrollBarImageColor3 = Theme.color("ScrollBar")
 		cnt.Parent = root
 		local cp = Instance.new("UIPadding"); cp.PaddingTop = UDim.new(0, 12); cp.PaddingBottom = UDim.new(0, 12)
 		cp.PaddingLeft = UDim.new(0, 12); cp.PaddingRight = UDim.new(0, 12); cp.Parent = cnt
 		local cl = Instance.new("UIListLayout"); cl.Padding = UDim.new(0, 10); cl.SortOrder = Enum.SortOrder.LayoutOrder; cl.Parent = cnt
 		local sb = Instance.new("Frame"); sb.AnchorPoint = Vector2.new(0, 1); sb.Position = UDim2.new(0, 0, 1, 0)
-		sb.Size = UDim2.new(1, 0, 0, SH); sb.BackgroundColor3 = Color3.fromRGB(22, 24, 30); sb.BorderSizePixel = 0; sb.Parent = root
-		local sl = Instance.new("TextLabel"); sl.BackgroundTransparency = 1; sl.TextColor3 = Color3.fromRGB(180, 180, 200)
-		sl.Font = Enum.Font.Gotham; sl.TextSize = 12; sl.TextWrapped = true; sl.TextXAlignment = Enum.TextXAlignment.Left
+		sb.Size = UDim2.new(1, 0, 0, SH); sb.BackgroundColor3 = Theme.color("Titlebar"); sb.BorderSizePixel = 0; sb.Parent = root
+		local sl = Instance.new("TextLabel"); sl.BackgroundTransparency = 1; sl.TextColor3 = Theme.color("SubText")
+		sl.Font = Theme.FONT; sl.TextSize = 12; sl.TextWrapped = true; sl.TextXAlignment = Enum.TextXAlignment.Left
 		sl.Size = UDim2.new(1, -24, 1, 0); sl.Position = UDim2.new(0, 12, 0, 0); sl.Text = "Ready."; sl.Parent = sb
 		local function setStatus(t, e)
-			sl.Text = t; sl.TextColor3 = if e then Color3.fromRGB(255, 130, 130) else Color3.fromRGB(180, 180, 200)
+			sl.Text = t; sl.TextColor3 = if e then Theme.color("ErrorText") else Theme.color("SubText")
 		end
 		local function clearCnt()
 			for _, c in cnt:GetChildren() do if c:IsA("GuiObject") then c:Destroy() end end
@@ -3371,9 +3380,9 @@ do
 			batchStage = "capturing"
 			clearCnt()
 			local sec = bui.makeSection("Capturing", cnt, 1)
-			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Theme.color("MainText")
 			big.TextTruncate = Enum.TextTruncate.AtEnd
-			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
+			local eta = bui.makeLabel("", sec); eta.TextColor3 = Theme.color("SubText"); eta.TextSize = 12
 			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
 			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
 
@@ -3528,7 +3537,7 @@ do
 				local card = Instance.new("TextButton")
 				card.AutoButtonColor = false
 				card.Text = ""
-				card.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+				card.BackgroundColor3 = Theme.color("InputBackground")
 				card.BorderSizePixel = 0
 				card.LayoutOrder = idx
 				bui.corner(card, 6)
@@ -3576,7 +3585,7 @@ do
 					local fail = Instance.new("TextLabel")
 					fail.BackgroundTransparency = 1
 					fail.TextColor3 = Color3.fromRGB(235, 140, 140)
-					fail.Font = Enum.Font.Gotham; fail.TextSize = 11
+					fail.Font = Theme.FONT; fail.TextSize = 11
 					fail.TextWrapped = true; fail.Text = "capture failed"
 					fail.Size = UDim2.fromScale(1, 1)
 					fail.Parent = thumbHolder
@@ -3585,7 +3594,7 @@ do
 				local nameLbl = Instance.new("TextLabel")
 				nameLbl.BackgroundTransparency = 1
 				nameLbl.TextColor3 = if it.ok then Color3.fromRGB(220, 222, 232) else Color3.fromRGB(120, 120, 130)
-				nameLbl.Font = Enum.Font.Gotham; nameLbl.TextSize = 11
+				nameLbl.Font = Theme.FONT; nameLbl.TextSize = 11
 				nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
 				nameLbl.Text = it.name
 				nameLbl.Size = UDim2.new(1, -12, 0, 16)
@@ -3594,7 +3603,7 @@ do
 
 				local check = Instance.new("TextLabel")
 				check.BackgroundTransparency = 1
-				check.Font = Enum.Font.GothamBold; check.TextSize = 13
+				check.Font = Theme.FONT_BOLD; check.TextSize = 13
 				check.TextXAlignment = Enum.TextXAlignment.Right
 				check.Size = UDim2.new(1, -12, 0, 16)
 				check.Position = UDim2.new(0, 6, 1, -18)
@@ -3608,7 +3617,7 @@ do
 					elseif it.keep then
 						cardStroke.Color = Color3.fromRGB(90, 170, 110)
 						check.Text = "✓ keep"
-						check.TextColor3 = Color3.fromRGB(120, 200, 140)
+						check.TextColor3 = Theme.color("SuccessText")
 						if thumbImg then thumbImg.ImageTransparency = 0 end
 					else
 						cardStroke.Color = Color3.fromRGB(70, 73, 88)
@@ -3668,9 +3677,9 @@ do
 			batchStage = "done"
 			clearCnt()
 			local sec = bui.makeSection("Publishing", cnt, 1)
-			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Color3.fromRGB(220, 224, 236)
+			local big = bui.makeLabel("Starting...", sec); big.TextColor3 = Theme.color("MainText")
 			big.TextTruncate = Enum.TextTruncate.AtEnd
-			local eta = bui.makeLabel("", sec); eta.TextColor3 = Color3.fromRGB(150, 152, 165); eta.TextSize = 12
+			local eta = bui.makeLabel("", sec); eta.TextColor3 = Theme.color("SubText"); eta.TextSize = 12
 			local cancelBtn = bui.makeButton("Cancel", sec, Color3.fromRGB(120, 60, 60))
 			cancelBtn.MouseButton1Click:Connect(function() batchCancel = true end)
 
@@ -3765,13 +3774,13 @@ do
 				local sumLbl = bui.makeLabel(sumText, doneSec)
 				sumLbl.TextWrapped = true; sumLbl.Size = UDim2.new(1, 0, 0, 32)
 				sumLbl.TextColor3 = if failedN == 0 and #capFailed == 0
-					then Color3.fromRGB(200, 220, 200)
-					else Color3.fromRGB(255, 210, 140)
+					then Theme.color("SuccessText")
+					else Theme.color("WarningText")
 
 				if doSave and savedN > 0 then
 					local saveLbl = bui.makeLabel("PNGs saved to the Uploader's save folder.", doneSec)
 					saveLbl.TextWrapped = true; saveLbl.TextSize = 12
-					saveLbl.TextColor3 = Color3.fromRGB(150, 160, 180); saveLbl.Size = UDim2.new(1, 0, 0, 22)
+					saveLbl.TextColor3 = Theme.color("SubText"); saveLbl.Size = UDim2.new(1, 0, 0, 22)
 				end
 
 				if doUpload and uploadedN > 0 then
@@ -3779,7 +3788,7 @@ do
 						string.format("Added to Library folder \"%s\".", exportName), doneSec
 					)
 					libLbl.TextWrapped = true; libLbl.TextSize = 12
-					libLbl.TextColor3 = Color3.fromRGB(150, 180, 160); libLbl.Size = UDim2.new(1, 0, 0, 22)
+					libLbl.TextColor3 = Theme.color("SuccessText"); libLbl.Size = UDim2.new(1, 0, 0, 22)
 				end
 
 				-- ID table. Roblox silently truncates TextBox.Text at 16,384 chars,
@@ -3811,14 +3820,14 @@ do
 						msgLbl.Size = UDim2.new(1, 0, 0, 0)
 						if tok then
 							msgLbl.Text = string.format("Too many icons to show here — the %d icon IDs were saved to a local file:\n%s", uploadedN, pathOrErr)
-							msgLbl.TextColor3 = Color3.fromRGB(150, 180, 160)
+							msgLbl.TextColor3 = Theme.color("SuccessText")
 						else
 							msgLbl.Text = "Too many icons to show the ID table here, and saving it to a file failed: " .. pathOrErr
-							msgLbl.TextColor3 = Color3.fromRGB(255, 180, 120)
+							msgLbl.TextColor3 = Theme.color("WarningText")
 						end
 					else
 						local idBox = Instance.new("TextBox")
-						idBox.BackgroundColor3 = Color3.fromRGB(30, 32, 40); idBox.BorderSizePixel = 0
+						idBox.BackgroundColor3 = Theme.color("InputBackground"); idBox.BorderSizePixel = 0
 						idBox.TextColor3 = Color3.fromRGB(200, 210, 230); idBox.Font = Enum.Font.Code
 						idBox.TextSize = 12; idBox.ClearTextOnFocus = false; idBox.TextEditable = false
 						idBox.TextXAlignment = Enum.TextXAlignment.Left; idBox.TextYAlignment = Enum.TextYAlignment.Top
@@ -3829,7 +3838,7 @@ do
 						idp.PaddingLeft = UDim.new(0, 8); idp.PaddingRight = UDim.new(0, 8); idp.Parent = idBox
 						bui.corner(idBox, 4); idBox.Parent = idSec
 						local hint = bui.makeLabel("Click the box, Ctrl+A, Ctrl+C to copy.", idSec)
-						hint.TextSize = 11; hint.TextColor3 = Color3.fromRGB(120, 122, 135); hint.Size = UDim2.new(1, 0, 0, 18)
+						hint.TextSize = 11; hint.TextColor3 = Theme.color("DimText"); hint.Size = UDim2.new(1, 0, 0, 18)
 					end
 				end
 
@@ -3840,13 +3849,13 @@ do
 						local row = Instance.new("Frame")
 						row.BackgroundTransparency = 1; row.Size = UDim2.new(1, 0, 0, 22); row.Parent = fSec
 						local fl = Instance.new("TextLabel")
-						fl.BackgroundTransparency = 1; fl.TextColor3 = Color3.fromRGB(255, 140, 140)
-						fl.Font = Enum.Font.Gotham; fl.TextSize = 12; fl.TextXAlignment = Enum.TextXAlignment.Left
+						fl.BackgroundTransparency = 1; fl.TextColor3 = Theme.color("ErrorText")
+						fl.Font = Theme.FONT; fl.TextSize = 12; fl.TextXAlignment = Enum.TextXAlignment.Left
 						fl.Text = r.name; fl.Size = UDim2.new(1, -60, 1, 0); fl.Parent = row
 						if r.model and r.model.Parent then
 							local sb = Instance.new("TextButton")
-							sb.BackgroundColor3 = Color3.fromRGB(50, 55, 65); sb.BorderSizePixel = 0
-							sb.TextColor3 = Color3.fromRGB(160, 170, 200); sb.Font = Enum.Font.Gotham
+							sb.BackgroundColor3 = Theme.color("Button"); sb.BorderSizePixel = 0
+							sb.TextColor3 = Theme.color("SubText"); sb.Font = Theme.FONT
 							sb.TextSize = 11; sb.Text = "Select"; sb.Size = UDim2.new(0, 50, 0, 18)
 							sb.Position = UDim2.new(1, -50, 0, 2)
 							bui.corner(sb, 3); sb.Parent = row
@@ -3867,13 +3876,13 @@ do
 						local row = Instance.new("Frame")
 						row.BackgroundTransparency = 1; row.Size = UDim2.new(1, 0, 0, 22); row.Parent = cSec
 						local cl = Instance.new("TextLabel")
-						cl.BackgroundTransparency = 1; cl.TextColor3 = Color3.fromRGB(255, 170, 130)
-						cl.Font = Enum.Font.Gotham; cl.TextSize = 12; cl.TextXAlignment = Enum.TextXAlignment.Left
+						cl.BackgroundTransparency = 1; cl.TextColor3 = Theme.color("WarningText")
+						cl.Font = Theme.FONT; cl.TextSize = 12; cl.TextXAlignment = Enum.TextXAlignment.Left
 						cl.Text = it.name; cl.Size = UDim2.new(1, -60, 1, 0); cl.Parent = row
 						if it.model and it.model.Parent then
 							local sb = Instance.new("TextButton")
-							sb.BackgroundColor3 = Color3.fromRGB(50, 55, 65); sb.BorderSizePixel = 0
-							sb.TextColor3 = Color3.fromRGB(160, 170, 200); sb.Font = Enum.Font.Gotham
+							sb.BackgroundColor3 = Theme.color("Button"); sb.BorderSizePixel = 0
+							sb.TextColor3 = Theme.color("SubText"); sb.Font = Theme.FONT
 							sb.TextSize = 11; sb.Text = "Select"; sb.Size = UDim2.new(0, 50, 0, 18)
 							sb.Position = UDim2.new(1, -50, 0, 2)
 							bui.corner(sb, 3); sb.Parent = row
@@ -3948,13 +3957,13 @@ do
 				elseif helper.running then
 					helperSec.Visible = true
 					helperLabel.Text = "Uploader is running in Save-only mode. Local PNG batches are ready; set up uploading before choosing Upload or Both."
-					helperLabel.TextColor3 = Color3.fromRGB(150, 195, 230)
+					helperLabel.TextColor3 = Theme.color("SaveOnlyText")
 					helperSetup.Visible = true
 					helperRetry.Visible = true
 				else
 					helperSec.Visible = true
 					helperLabel.Text = "Batch Export needs the PixelForge Uploader running. The rest of setup is ready while you start it."
-					helperLabel.TextColor3 = Color3.fromRGB(235, 200, 140)
+					helperLabel.TextColor3 = Theme.color("WarningText")
 					helperSetup.Visible = true
 					helperRetry.Visible = true
 				end
@@ -3964,7 +3973,7 @@ do
 				local token = helperUiToken
 				helperSec.Visible = true
 				helperLabel.Text = "Checking Uploader in the background..."
-				helperLabel.TextColor3 = Color3.fromRGB(170, 175, 190)
+				helperLabel.TextColor3 = Theme.color("SubText")
 				helperSetup.Visible = false
 				helperRetry.Visible = false
 				task.spawn(function()
@@ -3999,9 +4008,9 @@ do
 
 			local nmSec = bui.makeSection("Export name", cnt, 2)
 			local nmBox = Instance.new("TextBox")
-			nmBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45); nmBox.BorderSizePixel = 0
-			nmBox.TextColor3 = Color3.fromRGB(240, 240, 240); nmBox.PlaceholderText = "e.g. World 1 Pets"
-			nmBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135); nmBox.Font = Enum.Font.Gotham
+			nmBox.BackgroundColor3 = Theme.color("InputBackground"); nmBox.BorderSizePixel = 0
+			nmBox.TextColor3 = Theme.color("MainText"); nmBox.PlaceholderText = "e.g. World 1 Pets"
+			nmBox.PlaceholderColor3 = Theme.color("DimText"); nmBox.Font = Theme.FONT
 			nmBox.TextSize = 13; nmBox.Text = exportName; nmBox.ClearTextOnFocus = false
 			nmBox.TextXAlignment = Enum.TextXAlignment.Left; nmBox.Size = UDim2.new(1, 0, 0, 28)
 			local np = Instance.new("UIPadding"); np.PaddingLeft = UDim.new(0, 8); np.PaddingRight = UDim.new(0, 8); np.Parent = nmBox
@@ -4010,16 +4019,16 @@ do
 
 			local nameSec = bui.makeSection("Icon naming", cnt, 3)
 			local previewLbl = bui.makeLabel("", nameSec)
-			previewLbl.TextSize = 11; previewLbl.TextColor3 = Color3.fromRGB(150, 180, 160)
+			previewLbl.TextSize = 11; previewLbl.TextColor3 = Theme.color("SuccessText")
 			previewLbl.TextWrapped = true; previewLbl.Size = UDim2.new(1, 0, 0, 16)
 			previewLbl.LayoutOrder = 5
 			local cfLabel = bui.makeLabel("Format: {name} {parent} {index} {date}", nameSec)
-			cfLabel.TextSize = 11; cfLabel.TextColor3 = Color3.fromRGB(120, 122, 135); cfLabel.Size = UDim2.new(1, 0, 0, 16)
+			cfLabel.TextSize = 11; cfLabel.TextColor3 = Theme.color("DimText"); cfLabel.Size = UDim2.new(1, 0, 0, 16)
 			cfLabel.LayoutOrder = 10
 			local cfBox = Instance.new("TextBox")
-			cfBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45); cfBox.BorderSizePixel = 0
-			cfBox.TextColor3 = Color3.fromRGB(240, 240, 240); cfBox.PlaceholderText = "{name}"
-			cfBox.PlaceholderColor3 = Color3.fromRGB(120, 122, 135); cfBox.Font = Enum.Font.Code
+			cfBox.BackgroundColor3 = Theme.color("InputBackground"); cfBox.BorderSizePixel = 0
+			cfBox.TextColor3 = Theme.color("MainText"); cfBox.PlaceholderText = "{name}"
+			cfBox.PlaceholderColor3 = Theme.color("DimText"); cfBox.Font = Enum.Font.Code
 			cfBox.TextSize = 12; cfBox.Text = customFormat; cfBox.ClearTextOnFocus = false
 			cfBox.TextXAlignment = Enum.TextXAlignment.Left; cfBox.Size = UDim2.new(1, 0, 0, 26)
 			cfBox.LayoutOrder = 11
@@ -4047,7 +4056,7 @@ do
 					previewLbl.Visible = false
 				end
 			end
-			bui.makeCycle(nameSec, { label = "Naming", options = NAMING_OPTS, default = namingMode, onChange = function(val)
+			bui.makeDropdown(nameSec, { label = "Naming", options = NAMING_OPTS, default = namingMode, onChange = function(val)
 				namingMode = val
 				refreshNaming()
 			end })
@@ -4057,26 +4066,26 @@ do
 			local pl = presets
 			if #pl == 0 then
 				local n = bui.makeLabel("No presets yet. Save one in the main window.", pSec)
-				n.TextWrapped = true; n.TextColor3 = Color3.fromRGB(235, 200, 140); n.Size = UDim2.new(1, 0, 0, 36)
+				n.TextWrapped = true; n.TextColor3 = Theme.color("WarningText"); n.Size = UDim2.new(1, 0, 0, 36)
 			else
 				local pn = {}; for _, p in pl do table.insert(pn, p.name) end
 				if not presetName or not findPreset(presetName) then presetName = pn[1] end
-				bui.makeCycle(pSec, { label = "Use preset", options = pn, default = presetName, onChange = function(val) presetName = val end })
+				bui.makeDropdown(pSec, { label = "Use preset", options = pn, default = presetName, onChange = function(val) presetName = val end })
 
 				-- Auto-fit: keep the preset's angle, but resize the framing per model
 				-- so every model fills the icon regardless of how big or small it is.
 				local fitRow = Instance.new("Frame")
 				fitRow.BackgroundTransparency = 1; fitRow.Size = UDim2.new(1, 0, 0, 24); fitRow.Parent = pSec
 				local fitCheck = Instance.new("TextButton")
-				fitCheck.BackgroundColor3 = Color3.fromRGB(45, 47, 55); fitCheck.BorderSizePixel = 0
+				fitCheck.BackgroundColor3 = Theme.color("Button"); fitCheck.BorderSizePixel = 0
 				fitCheck.Size = UDim2.new(0, 20, 0, 20); fitCheck.Position = UDim2.new(0, 0, 0, 2)
-				fitCheck.Font = Enum.Font.GothamBold; fitCheck.TextSize = 14
-				fitCheck.TextColor3 = Color3.fromRGB(120, 200, 140)
+				fitCheck.Font = Theme.FONT_BOLD; fitCheck.TextSize = 14
+				fitCheck.TextColor3 = Theme.color("SuccessText")
 				fitCheck.Text = if autoFit then "✓" else ""
 				bui.corner(fitCheck, 3); fitCheck.Parent = fitRow
 				local fitLbl = Instance.new("TextLabel")
-				fitLbl.BackgroundTransparency = 1; fitLbl.TextColor3 = Color3.fromRGB(190, 192, 205)
-				fitLbl.Font = Enum.Font.Gotham; fitLbl.TextSize = 12
+				fitLbl.BackgroundTransparency = 1; fitLbl.TextColor3 = Theme.color("MainText")
+				fitLbl.Font = Theme.FONT; fitLbl.TextSize = 12
 				fitLbl.TextXAlignment = Enum.TextXAlignment.Left
 				fitLbl.Text = "Auto-fit each model to the frame"; fitLbl.Size = UDim2.new(1, -28, 1, 0)
 				fitLbl.Position = UDim2.new(0, 28, 0, 0); fitLbl.Parent = fitRow
@@ -4087,19 +4096,19 @@ do
 			end
 
 			local oSec = bui.makeSection("Output", cnt, 5)
-			bui.makeCycle(oSec, { label = "Save / upload", options = OUTPUT_OPTS, default = outputMode, onChange = function(val) outputMode = val end })
+			bui.makeDropdown(oSec, { label = "Save / upload", options = OUTPUT_OPTS, default = outputMode, onChange = function(val) outputMode = val end })
 			local idRow = Instance.new("Frame")
 			idRow.BackgroundTransparency = 1; idRow.Size = UDim2.new(1, 0, 0, 24); idRow.Parent = oSec
 			local idCheck = Instance.new("TextButton")
-			idCheck.BackgroundColor3 = Color3.fromRGB(45, 47, 55); idCheck.BorderSizePixel = 0
+			idCheck.BackgroundColor3 = Theme.color("Button"); idCheck.BorderSizePixel = 0
 			idCheck.Size = UDim2.new(0, 20, 0, 20); idCheck.Position = UDim2.new(0, 0, 0, 2)
-			idCheck.Font = Enum.Font.GothamBold; idCheck.TextSize = 14
-			idCheck.TextColor3 = Color3.fromRGB(120, 200, 140)
+			idCheck.Font = Theme.FONT_BOLD; idCheck.TextSize = 14
+			idCheck.TextColor3 = Theme.color("SuccessText")
 			idCheck.Text = if showIdTable then "✓" else ""
 			bui.corner(idCheck, 3); idCheck.Parent = idRow
 			local idLbl = Instance.new("TextLabel")
-			idLbl.BackgroundTransparency = 1; idLbl.TextColor3 = Color3.fromRGB(190, 192, 205)
-			idLbl.Font = Enum.Font.Gotham; idLbl.TextSize = 12
+			idLbl.BackgroundTransparency = 1; idLbl.TextColor3 = Theme.color("MainText")
+			idLbl.Font = Theme.FONT; idLbl.TextSize = 12
 			idLbl.TextXAlignment = Enum.TextXAlignment.Left
 			idLbl.Text = "Show name = image id table"; idLbl.Size = UDim2.new(1, -28, 1, 0)
 			idLbl.Position = UDim2.new(0, 28, 0, 0); idLbl.Parent = idRow
@@ -4452,7 +4461,7 @@ editor.resetSession = function()
 		cameraSliders.panY.setValue(state.panY, false)
 		targetCycle.setValue(state.centerMode, false)
 		cameraSliders.advanced.Visible = false
-		cameraSliders.advancedToggle.Text = "Advanced camera  >"
+		cameraSliders.advancedToggle.Text = "▶ Advanced camera"
 		if customRow then customRow.Visible = (state.centerMode == "Custom") end
 		updateCustomLabel()
 		setSolid(state.solidBg, true)

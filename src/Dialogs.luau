@@ -6,6 +6,8 @@
 -- Extracted from init.server.luau to keep the main chunk under Luau's
 -- 200-local register limit. Behaviour identical to the previous inline code.
 
+local Theme = require(script.Parent:WaitForChild("Theme"))
+
 local Dialogs = {}
 
 -- A DockWidgetPluginGui id must be created ONCE per session. Calling
@@ -54,7 +56,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	w.Name = "PixelForgeCaptureWarning"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -74,9 +76,9 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 18
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "Heads up: viewport overlays will appear in the icon"
@@ -86,7 +88,7 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 	title.Parent = bg
 
 	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BackgroundColor3 = Theme.color("PanelBackground")
 	card.BorderSizePixel = 0
 	card.Size = UDim2.new(1, 0, 0, 0)
 	card.AutomaticSize = Enum.AutomaticSize.Y
@@ -104,9 +106,9 @@ function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, o
 
 	local body = Instance.new("TextLabel")
 	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
+	body.Font = Theme.FONT
 	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextColor3 = Theme.color("MainText")
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
@@ -166,7 +168,7 @@ function Dialogs.showPlaytestCapture(plugin, ui)
 	w.Name = "PixelForgePlaytestCapture"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -186,9 +188,9 @@ function Dialogs.showPlaytestCapture(plugin, ui)
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 18
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "Capture works in the editor, not while playtesting"
@@ -198,7 +200,7 @@ function Dialogs.showPlaytestCapture(plugin, ui)
 	title.Parent = bg
 
 	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BackgroundColor3 = Theme.color("PanelBackground")
 	card.BorderSizePixel = 0
 	card.Size = UDim2.new(1, 0, 0, 0)
 	card.AutomaticSize = Enum.AutomaticSize.Y
@@ -216,9 +218,9 @@ function Dialogs.showPlaytestCapture(plugin, ui)
 
 	local body = Instance.new("TextLabel")
 	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
+	body.Font = Theme.FONT
 	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextColor3 = Theme.color("MainText")
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
@@ -272,7 +274,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	w.Name = "PixelForgeWelcome"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -292,9 +294,9 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "Create your first icon"
@@ -305,9 +307,9 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	local subtitle = Instance.new("TextLabel")
 	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
+	subtitle.Font = Theme.FONT
 	subtitle.TextSize = 13
-	subtitle.TextColor3 = Color3.fromRGB(180, 180, 200)
+	subtitle.TextColor3 = Theme.color("SubText")
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
 	subtitle.Text = "The fast path takes three steps and needs no setup."
@@ -317,7 +319,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 	subtitle.Parent = bg
 
 	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	card.BackgroundColor3 = Theme.color("PanelBackground")
 	card.BorderSizePixel = 0
 	card.Size = UDim2.new(1, 0, 0, 0)
 	card.AutomaticSize = Enum.AutomaticSize.Y
@@ -340,7 +342,7 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	local heading = Instance.new("TextLabel")
 	heading.BackgroundTransparency = 1
-	heading.Font = Enum.Font.GothamBold
+	heading.Font = Theme.FONT_BOLD
 	heading.TextSize = 13
 	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 	heading.TextXAlignment = Enum.TextXAlignment.Left
@@ -352,9 +354,9 @@ function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? 
 
 	local body = Instance.new("TextLabel")
 	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
+	body.Font = Theme.FONT
 	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
+	body.TextColor3 = Theme.color("MainText")
 	body.TextXAlignment = Enum.TextXAlignment.Left
 	body.TextYAlignment = Enum.TextYAlignment.Top
 	body.TextWrapped = true
@@ -418,7 +420,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 	w.Name = "PixelForgeChangelog"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -438,9 +440,9 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "What's new in PixelForge"
@@ -451,9 +453,9 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 
 	local subtitle = Instance.new("TextLabel")
 	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
+	subtitle.Font = Theme.FONT
 	subtitle.TextSize = 12
-	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
+	subtitle.TextColor3 = Theme.color("SubText")
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
 	subtitle.Text = "Now on version " .. currentVersion
@@ -466,16 +468,16 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 	-- fit, and very short ones don't pad awkwardly because the canvas grows to
 	-- match its children.
 	local scroller = Instance.new("ScrollingFrame")
-	scroller.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	scroller.BackgroundColor3 = Theme.color("PanelBackground")
 	scroller.BorderSizePixel = 0
 	scroller.Size = UDim2.new(1, 0, 1, -140)
 	scroller.CanvasSize = UDim2.new()
 	scroller.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	scroller.ScrollBarThickness = 6
-	scroller.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
+	scroller.ScrollBarImageColor3 = Theme.color("ScrollBar")
 	scroller.LayoutOrder = 3
 	corner(scroller, 6)
-	stroke(scroller, Color3.fromRGB(60, 62, 75), 1)
+	stroke(scroller, Theme.color("Button"), 1)
 	scroller.Parent = bg
 
 	local scrollerPad = Instance.new("UIPadding")
@@ -505,7 +507,7 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 
 		local heading = Instance.new("TextLabel")
 		heading.BackgroundTransparency = 1
-		heading.Font = Enum.Font.GothamBold
+		heading.Font = Theme.FONT_BOLD
 		heading.TextSize = 14
 		heading.TextColor3 = Color3.fromRGB(220, 180, 100)
 		heading.TextXAlignment = Enum.TextXAlignment.Left
@@ -523,9 +525,9 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 		for ci, change in entry.changes do
 			local line = Instance.new("TextLabel")
 			line.BackgroundTransparency = 1
-			line.Font = Enum.Font.Gotham
+			line.Font = Theme.FONT
 			line.TextSize = 13
-			line.TextColor3 = Color3.fromRGB(220, 220, 230)
+			line.TextColor3 = Theme.color("MainText")
 			line.TextXAlignment = Enum.TextXAlignment.Left
 			line.TextYAlignment = Enum.TextYAlignment.Top
 			line.TextWrapped = true
@@ -566,7 +568,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	w.Name = "PixelForgeAbout"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -586,9 +588,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Center
 	title.TextWrapped = true
 	title.Text = "PixelForge - Icon Tool"
@@ -599,9 +601,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local subtitle = Instance.new("TextLabel")
 	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
+	subtitle.Font = Theme.FONT
 	subtitle.TextSize = 13
-	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
+	subtitle.TextColor3 = Theme.color("SubText")
 	subtitle.TextXAlignment = Enum.TextXAlignment.Center
 	subtitle.TextWrapped = true
 	subtitle.Text = "Version " .. opts.version .. "  ·  Made by Ripper"
@@ -612,7 +614,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	-- Beta reminder card (matches the welcome dialog's amber style).
 	local betaCard = Instance.new("Frame")
-	betaCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	betaCard.BackgroundColor3 = Theme.color("PanelBackground")
 	betaCard.BorderSizePixel = 0
 	betaCard.Size = UDim2.new(1, 0, 0, 0)
 	betaCard.AutomaticSize = Enum.AutomaticSize.Y
@@ -635,7 +637,7 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local betaHead = Instance.new("TextLabel")
 	betaHead.BackgroundTransparency = 1
-	betaHead.Font = Enum.Font.GothamBold
+	betaHead.Font = Theme.FONT_BOLD
 	betaHead.TextSize = 12
 	betaHead.TextColor3 = Color3.fromRGB(220, 180, 100)
 	betaHead.TextXAlignment = Enum.TextXAlignment.Left
@@ -648,9 +650,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local betaBody = Instance.new("TextLabel")
 	betaBody.BackgroundTransparency = 1
-	betaBody.Font = Enum.Font.Gotham
+	betaBody.Font = Theme.FONT
 	betaBody.TextSize = 12
-	betaBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	betaBody.TextColor3 = Theme.color("MainText")
 	betaBody.TextXAlignment = Enum.TextXAlignment.Left
 	betaBody.TextYAlignment = Enum.TextYAlignment.Top
 	betaBody.TextWrapped = true
@@ -674,13 +676,13 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	-- Support / contact card.
 	local supportCard = Instance.new("Frame")
-	supportCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	supportCard.BackgroundColor3 = Theme.color("PanelBackground")
 	supportCard.BorderSizePixel = 0
 	supportCard.Size = UDim2.new(1, 0, 0, 0)
 	supportCard.AutomaticSize = Enum.AutomaticSize.Y
 	supportCard.LayoutOrder = 4
 	corner(supportCard, 6)
-	stroke(supportCard, Color3.fromRGB(60, 62, 75), 1)
+	stroke(supportCard, Theme.color("Button"), 1)
 	supportCard.Parent = bg
 
 	local supportPad = Instance.new("UIPadding")
@@ -697,9 +699,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local supportHead = Instance.new("TextLabel")
 	supportHead.BackgroundTransparency = 1
-	supportHead.Font = Enum.Font.GothamBold
+	supportHead.Font = Theme.FONT_BOLD
 	supportHead.TextSize = 12
-	supportHead.TextColor3 = Color3.fromRGB(170, 180, 200)
+	supportHead.TextColor3 = Theme.color("SubText")
 	supportHead.TextXAlignment = Enum.TextXAlignment.Left
 	supportHead.Text = "Support"
 	supportHead.Size = UDim2.new(1, 0, 0, 0)
@@ -709,9 +711,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local supportBody = Instance.new("TextLabel")
 	supportBody.BackgroundTransparency = 1
-	supportBody.Font = Enum.Font.Gotham
+	supportBody.Font = Theme.FONT
 	supportBody.TextSize = 12
-	supportBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	supportBody.TextColor3 = Theme.color("MainText")
 	supportBody.TextXAlignment = Enum.TextXAlignment.Left
 	supportBody.TextYAlignment = Enum.TextYAlignment.Top
 	supportBody.TextWrapped = true
@@ -724,13 +726,13 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	-- Credits / attribution card. Flaticon's free license requires visible
 	-- attribution back to flaticon.com; this card is the one place it lives.
 	local creditsCard = Instance.new("Frame")
-	creditsCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
+	creditsCard.BackgroundColor3 = Theme.color("PanelBackground")
 	creditsCard.BorderSizePixel = 0
 	creditsCard.Size = UDim2.new(1, 0, 0, 0)
 	creditsCard.AutomaticSize = Enum.AutomaticSize.Y
 	creditsCard.LayoutOrder = 5
 	corner(creditsCard, 6)
-	stroke(creditsCard, Color3.fromRGB(60, 62, 75), 1)
+	stroke(creditsCard, Theme.color("Button"), 1)
 	creditsCard.Parent = bg
 
 	local creditsPad = Instance.new("UIPadding")
@@ -747,9 +749,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 
 	local creditsHead = Instance.new("TextLabel")
 	creditsHead.BackgroundTransparency = 1
-	creditsHead.Font = Enum.Font.GothamBold
+	creditsHead.Font = Theme.FONT_BOLD
 	creditsHead.TextSize = 12
-	creditsHead.TextColor3 = Color3.fromRGB(170, 180, 200)
+	creditsHead.TextColor3 = Theme.color("SubText")
 	creditsHead.TextXAlignment = Enum.TextXAlignment.Left
 	creditsHead.Text = "Credits"
 	creditsHead.Size = UDim2.new(1, 0, 0, 0)
@@ -761,9 +763,9 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	-- for Ctrl+C — plugin GUIs don't auto-link http(s) text.
 	local creditsBody = Instance.new("TextBox")
 	creditsBody.BackgroundTransparency = 1
-	creditsBody.Font = Enum.Font.Gotham
+	creditsBody.Font = Theme.FONT
 	creditsBody.TextSize = 12
-	creditsBody.TextColor3 = Color3.fromRGB(220, 220, 230)
+	creditsBody.TextColor3 = Theme.color("MainText")
 	creditsBody.TextXAlignment = Enum.TextXAlignment.Left
 	creditsBody.TextYAlignment = Enum.TextYAlignment.Top
 	creditsBody.TextWrapped = true
@@ -836,7 +838,7 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 	w.Name = "PixelForgeHelperApp"
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+	bg.BackgroundColor3 = Theme.color("MainBackground")
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
 	bg.Parent = w
@@ -855,9 +857,9 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
+	title.Font = Theme.FONT_BOLD
 	title.TextSize = 16
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
+	title.TextColor3 = Theme.color("MainText")
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.TextWrapped = true
 	title.Text = "Run the PixelForge Uploader"
@@ -868,9 +870,9 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 
 	local intro = Instance.new("TextLabel")
 	intro.BackgroundTransparency = 1
-	intro.Font = Enum.Font.Gotham
+	intro.Font = Theme.FONT
 	intro.TextSize = 12
-	intro.TextColor3 = Color3.fromRGB(220, 220, 230)
+	intro.TextColor3 = Theme.color("MainText")
 	intro.TextXAlignment = Enum.TextXAlignment.Left
 	intro.TextYAlignment = Enum.TextYAlignment.Top
 	intro.TextWrapped = true
@@ -882,9 +884,9 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 
 	local linkLabel = Instance.new("TextLabel")
 	linkLabel.BackgroundTransparency = 1
-	linkLabel.Font = Enum.Font.Gotham
+	linkLabel.Font = Theme.FONT
 	linkLabel.TextSize = 12
-	linkLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
+	linkLabel.TextColor3 = Theme.color("SubText")
 	linkLabel.TextXAlignment = Enum.TextXAlignment.Left
 	linkLabel.Text = "Run this in a terminal:"
 	linkLabel.Size = UDim2.new(1, 0, 0, 16)
@@ -915,9 +917,9 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 	-- Live status: pings the server and reflects whether it's running.
 	local helperStatus = Instance.new("TextLabel")
 	helperStatus.BackgroundTransparency = 1
-	helperStatus.Font = Enum.Font.Gotham
+	helperStatus.Font = Theme.FONT
 	helperStatus.TextSize = 12
-	helperStatus.TextColor3 = Color3.fromRGB(150, 152, 165)
+	helperStatus.TextColor3 = Theme.color("SubText")
 	helperStatus.TextXAlignment = Enum.TextXAlignment.Left
 	helperStatus.TextWrapped = true
 	helperStatus.Text = "Checking…"
@@ -934,13 +936,13 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 		end
 		if status.running and status.configured then
 			helperStatus.Text = "Uploader ready: saving and Roblox uploading are available."
-			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
+			helperStatus.TextColor3 = Theme.color("SuccessText")
 		elseif status.running then
 			helperStatus.Text = "Uploader running in Save-only mode. PNGs can be saved" .. (if status.saveDir then " to " .. status.saveDir else "") .. ". Set up uploading from its terminal menu whenever you want."
-			helperStatus.TextColor3 = Color3.fromRGB(120, 170, 220)
+			helperStatus.TextColor3 = Theme.color("SaveOnlyText")
 		else
 			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
-			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
+			helperStatus.TextColor3 = Theme.color("WarningText")
 		end
 		if opts.onStatus then opts.onStatus(status) end
 	end
