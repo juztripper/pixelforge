@@ -32,6 +32,18 @@ export type PresetValues = {
 	outlineThickness: number,   -- pixels, 0..16
 	outlineColor: { number },   -- {R, G, B}
 	outlineOpacity: number,     -- 0..1
+	chromaticEnabled: boolean,
+	chromaticAmount: number,
+	glowEnabled: boolean,
+	glowRadius: number,
+	glowColor: { number },
+	glowOpacity: number,
+	shadowEnabled: boolean,
+	shadowOffsetX: number,
+	shadowOffsetY: number,
+	shadowBlur: number,
+	shadowColor: { number },
+	shadowOpacity: number,
 }
 
 export type Preset = {
@@ -73,6 +85,18 @@ function Presets.fromState(name: string, state: any): Preset
 			outlineThickness = state.outlineThickness,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
+			chromaticEnabled = state.chromaticEnabled,
+			chromaticAmount = state.chromaticAmount,
+			glowEnabled = state.glowEnabled,
+			glowRadius = state.glowRadius,
+			glowColor = rgbFromColor3(state.glowColor),
+			glowOpacity = state.glowOpacity,
+			shadowEnabled = state.shadowEnabled,
+			shadowOffsetX = state.shadowOffsetX,
+			shadowOffsetY = state.shadowOffsetY,
+			shadowBlur = state.shadowBlur,
+			shadowColor = rgbFromColor3(state.shadowColor),
+			shadowOpacity = state.shadowOpacity,
 		},
 	}
 end
@@ -90,6 +114,9 @@ function Presets.sanitize(raw: any): Preset?
 	end
 	local function str(x: any, default: string): string
 		return if type(x) == "string" then x else default
+	end
+	local function bool(x: any, default: boolean): boolean
+		return if type(x) == "boolean" then x else default
 	end
 	local function rgb(x: any, default: { number }): { number }
 		if isRGB(x) then return { x[1], x[2], x[3] } end
@@ -110,7 +137,10 @@ function Presets.sanitize(raw: any): Preset?
 			panX = num(v.panX, 0),
 			panY = num(v.panY, 0),
 			centerMode = str(v.centerMode, "Model"),
-			backgroundMode = str(v.backgroundMode, "Transparent"),
+			-- Solid capture was removed from the UI; coerce older saved presets
+			-- so applying one can never strand the state in a mode with no
+			-- controls to leave it.
+			backgroundMode = "Transparent",
 			keyA = rgb(v.keyA, { 1, 0, 1 }),
 			keyB = rgb(v.keyB, { 0, 1, 0 }),
 			solidBg = rgb(v.solidBg, { 40 / 255, 44 / 255, 52 / 255 }),
@@ -121,6 +151,18 @@ function Presets.sanitize(raw: any): Preset?
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
+			chromaticEnabled = bool(v.chromaticEnabled, false),
+			chromaticAmount = num(v.chromaticAmount, 2),
+			glowEnabled = bool(v.glowEnabled, false),
+			glowRadius = num(v.glowRadius, 8),
+			glowColor = rgb(v.glowColor, { 110 / 255, 175 / 255, 1 }),
+			glowOpacity = num(v.glowOpacity, 0.75),
+			shadowEnabled = bool(v.shadowEnabled, false),
+			shadowOffsetX = num(v.shadowOffsetX, 4),
+			shadowOffsetY = num(v.shadowOffsetY, 6),
+			shadowBlur = num(v.shadowBlur, 8),
+			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
+			shadowOpacity = num(v.shadowOpacity, 0.55),
 		},
 	}
 end
@@ -152,6 +194,18 @@ export type ScenePresetValues = {
 	outlineThickness: number,
 	outlineColor: { number },
 	outlineOpacity: number,
+	chromaticEnabled: boolean,
+	chromaticAmount: number,
+	glowEnabled: boolean,
+	glowRadius: number,
+	glowColor: { number },
+	glowOpacity: number,
+	shadowEnabled: boolean,
+	shadowOffsetX: number,
+	shadowOffsetY: number,
+	shadowBlur: number,
+	shadowColor: { number },
+	shadowOpacity: number,
 }
 
 export type ScenePreset = {
@@ -177,6 +231,18 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			outlineThickness = state.outlineThickness,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
+			chromaticEnabled = state.chromaticEnabled,
+			chromaticAmount = state.chromaticAmount,
+			glowEnabled = state.glowEnabled,
+			glowRadius = state.glowRadius,
+			glowColor = rgbFromColor3(state.glowColor),
+			glowOpacity = state.glowOpacity,
+			shadowEnabled = state.shadowEnabled,
+			shadowOffsetX = state.shadowOffsetX,
+			shadowOffsetY = state.shadowOffsetY,
+			shadowBlur = state.shadowBlur,
+			shadowColor = rgbFromColor3(state.shadowColor),
+			shadowOpacity = state.shadowOpacity,
 		},
 	}
 end
@@ -200,6 +266,9 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 	local function str(x: any, default: string): string
 		return if type(x) == "string" then x else default
 	end
+	local function bool(x: any, default: boolean): boolean
+		return if type(x) == "boolean" then x else default
+	end
 	local function rgb(x: any, default: { number }): { number }
 		if isRGB(x) then return { x[1], x[2], x[3] } end
 		return default
@@ -221,6 +290,18 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
+			chromaticEnabled = bool(v.chromaticEnabled, false),
+			chromaticAmount = num(v.chromaticAmount, 2),
+			glowEnabled = bool(v.glowEnabled, false),
+			glowRadius = num(v.glowRadius, 8),
+			glowColor = rgb(v.glowColor, { 110 / 255, 175 / 255, 1 }),
+			glowOpacity = num(v.glowOpacity, 0.75),
+			shadowEnabled = bool(v.shadowEnabled, false),
+			shadowOffsetX = num(v.shadowOffsetX, 4),
+			shadowOffsetY = num(v.shadowOffsetY, 6),
+			shadowBlur = num(v.shadowBlur, 8),
+			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
+			shadowOpacity = num(v.shadowOpacity, 0.55),
 		},
 	}
 end

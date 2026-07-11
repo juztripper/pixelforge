@@ -1,10 +1,13 @@
 --!nocheck
--- Standalone modal dialogs (welcome on first plugin install, capture warning
--- before the first screenshot). Each one builds its own floating
+-- Standalone modal dialogs (welcome, capture warning, playtest notice,
+-- changelog, about, uploader setup). Each one builds its own floating
 -- DockWidgetPluginGui, so they share no state with the main widget.
 --
--- Extracted from init.server.luau to keep the main chunk under Luau's
--- 200-local register limit. Behaviour identical to the previous inline code.
+-- v2 restyle: every color comes from Theme roles / live tokens (no hardcoded
+-- RGB), so dialogs follow Studio's dark AND light themes. `ui` is the v2 kit
+-- (the UI module or a UI.bind result — dialogs only use unbound components).
+
+local Theme = require(script.Parent.Theme)
 
 local Dialogs = {}
 
@@ -32,113 +35,86 @@ local function openDialogGui(plugin, id: string, info): DockWidgetPluginGui
 	return w
 end
 
--- plugin: the plugin handle for CreateDockWidgetPluginGui / SetSetting.
--- ui: table with `corner`, `stroke`, `makeButton` primitives (UI.bind result
--- works fine here since these primitives don't need a widget reference).
--- captureWarningSetting: settings key flipped to true when the user clicks
--- "Capture now" — keeps the dialog from showing again next time.
--- onProceed: invoked after the dialog is dismissed via "Capture now".
-function Dialogs.showCaptureWarning(plugin, ui, captureWarningSetting: string, onProceed: () -> ())
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
+-- Terminal command that runs the PixelForge Uploader (published to npm;
+-- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
+-- if you publish under a different npm name. The server's source is in helper/.
+local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
-	local W, H = 480, 290
+-- Shared dialog shell: floating widget pinned to content size (min == initial
+-- is the closest thing to a resize lock the API offers), themed root frame
+-- registered with Theme so a mid-open theme flip repaints the whole tree.
+local function dialogShell(plugin, ui, id: string, title: string, w: number, h: number, gap: number?)
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
-		W, H, W, H
+		w, h, w, h
 	)
-	local w = openDialogGui(plugin,"PixelForgeCaptureWarning", info)
-	w.Title = "Before you capture"
-	w.Name = "PixelForgeCaptureWarning"
+	local widget = openDialogGui(plugin, id, info)
+	widget.Title = title
+	widget.Name = id
 
 	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 	bg.BorderSizePixel = 0
 	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
+	Theme.mark(bg, "mainBg")
+	bg.Parent = widget
+	Theme.addRoot(bg) -- weak-ref root; dropped when the next open clears children
 
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 12)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
+	ui.padding(bg, 20, 16, 20, 16)
+	local list = ui.vlist(bg, gap or 12)
 	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
 
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 18
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "Heads up: viewport overlays will appear in the icon"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
-	title.LayoutOrder = 1
-	title.Parent = bg
+	return widget, bg
+end
 
-	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	card.BorderSizePixel = 0
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = 2
-	corner(card, 6)
-	stroke(card, Color3.fromRGB(180, 140, 60), 1)
-	card.Parent = bg
-
-	local cardPad = Instance.new("UIPadding")
-	cardPad.PaddingTop = UDim.new(0, 12)
-	cardPad.PaddingBottom = UDim.new(0, 12)
-	cardPad.PaddingLeft = UDim.new(0, 14)
-	cardPad.PaddingRight = UDim.new(0, 14)
-	cardPad.Parent = card
-
-	local body = Instance.new("TextLabel")
-	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
-	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
-	body.TextXAlignment = Enum.TextXAlignment.Left
-	body.TextYAlignment = Enum.TextYAlignment.Top
-	body.TextWrapped = true
-	body.Text = "Anything visible in the viewport when you press Capture ends up in the icon: other plugin widgets, gizmos from non-PixelForge tools, Studio overlays, etc.\n\nPixelForge already hides your model's selection box and its own crop overlay during capture, but it can't touch other plugins or Studio chrome. Move or hide them first if needed.\n\nThis notice won't show again after you continue."
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Parent = card
-
+-- Centered (or aligned) horizontal action row for dialog buttons.
+local function buttonRow(ui, parent: Instance, order: number, align: Enum.HorizontalAlignment?): Frame
 	local row = Instance.new("Frame")
 	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.LayoutOrder = 3
-	row.Parent = bg
+	row.Size = UDim2.new(1, 0, 0, 32)
+	row.LayoutOrder = order
+	row.Parent = parent
+	local l = ui.hlist(row, 10)
+	l.HorizontalAlignment = align or Enum.HorizontalAlignment.Center
+	return row
+end
 
-	local rowList = Instance.new("UIListLayout")
-	rowList.FillDirection = Enum.FillDirection.Horizontal
-	rowList.Padding = UDim.new(0, 10)
-	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	rowList.SortOrder = Enum.SortOrder.LayoutOrder
-	rowList.Parent = row
+-- plugin: the plugin handle for CreateDockWidgetPluginGui / SetSetting.
+-- captureWarningSetting: settings key flipped to true when the user clicks
+-- "Capture now" — keeps the dialog from showing again next time.
+-- onProceed: invoked after the dialog is dismissed via "Capture now".
+local function showCaptureWarning(plugin, ui, captureWarningSetting: string, onProceed: () -> ())
+	local w, bg = dialogShell(plugin, ui, "PixelForgeCaptureWarning", "Before you capture", 480, 300)
 
-	local cancelBtn = makeButton("Cancel", row)
+	local title = ui.makeLabel("Heads up: the viewport is the photo", bg, {
+		size = 18, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
+	title.LayoutOrder = 1
+
+	local card = ui.makePanel(bg, { pad = 12, order = 2 })
+	local head = ui.makeLabel("Anything visible lands in the icon", card.content, {
+		weight = Enum.FontWeight.SemiBold, role = "warningText",
+		wrap = true, autoHeight = true,
+	})
+	head.LayoutOrder = 1
+	local body = ui.makeLabel(
+		"Anything visible in the viewport when you press Capture lands in the icon — other plugin widgets, gizmos from other tools, Studio overlays."
+			.. "\n\nPixelForge hides its own capture frame, controls, and your selection highlight automatically, but it can't touch other plugins or Studio chrome. Move or hide those first if they overlap the frame."
+			.. "\n\nThis notice won't show again after you continue.",
+		card.content, { wrap = true, autoHeight = true }
+	)
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.LayoutOrder = 2
+
+	local row = buttonRow(ui, bg, 3)
+	local cancelBtn = ui.makeButton("Cancel", row, { width = 110, height = 32 })
 	cancelBtn.LayoutOrder = 1
-	cancelBtn.Size = UDim2.new(0, 110, 0, 36)
 	cancelBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
-
-	local proceedBtn = makeButton("Capture now", row)
+	local proceedBtn = ui.makeButton("Capture now", row, { variant = "primary", width = 140, height = 32 })
 	proceedBtn.LayoutOrder = 2
-	proceedBtn.Size = UDim2.new(0, 140, 0, 36)
-	proceedBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	proceedBtn.MouseButton1Click:Connect(function()
 		pcall(function() plugin:SetSetting(captureWarningSetting, true) end)
 		w.Enabled = false
@@ -150,243 +126,96 @@ end
 -- rendered screen at runtime, so capture is editor-only. Pure guidance: explain
 -- the limit and the workaround for runtime-only models. Re-shows on each blocked
 -- attempt.
-function Dialogs.showPlaytestCapture(plugin, ui)
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
+local function showPlaytestCapture(plugin, ui)
+	local w, bg = dialogShell(plugin, ui, "PixelForgePlaytestCapture", "Capture is unavailable during playtests", 480, 320)
 
-	local W, H = 480, 300
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = openDialogGui(plugin,"PixelForgePlaytestCapture", info)
-	w.Title = "Turn on capture for playtests"
-	w.Name = "PixelForgePlaytestCapture"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 12)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 18
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "Capture works in the editor, not while playtesting"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
+	local title = ui.makeLabel("Capture works in the editor, not while playtesting", bg, {
+		size = 18, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	title.LayoutOrder = 1
-	title.Parent = bg
 
-	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	card.BorderSizePixel = 0
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = 2
-	corner(card, 6)
-	stroke(card, Color3.fromRGB(180, 140, 60), 1)
-	card.Parent = bg
-
-	local cardPad = Instance.new("UIPadding")
-	cardPad.PaddingTop = UDim.new(0, 12)
-	cardPad.PaddingBottom = UDim.new(0, 12)
-	cardPad.PaddingLeft = UDim.new(0, 14)
-	cardPad.PaddingRight = UDim.new(0, 14)
-	cardPad.Parent = card
-
-	local body = Instance.new("TextLabel")
-	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
-	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
-	body.TextXAlignment = Enum.TextXAlignment.Left
+	local card = ui.makePanel(bg, { pad = 12, order = 2 })
+	local body = ui.makeLabel(
+		"Roblox does not let any tool read the screen while a game is running, so PixelForge can only capture in the editor (when you are not playtesting)."
+			.. "\n\nTo make an icon of something that only appears when you play (a pet, a tool, an effect):"
+			.. "\n\n1. Stop the playtest."
+			.. "\n2. Find that model in your game files (often in ReplicatedStorage or ServerStorage)."
+			.. "\n3. Drag a copy into the Workspace."
+			.. "\n4. Select it and capture as usual."
+			.. "\n\nTip: do not put the PixelForge file inside your game. Keep it installed as a plugin and use it from the editor.",
+		card.content, { wrap = true, autoHeight = true }
+	)
 	body.TextYAlignment = Enum.TextYAlignment.Top
-	body.TextWrapped = true
-	body.Text = "Roblox does not let any tool read the screen while a game is running, so PixelForge can only capture in the editor (when you are not playtesting).\n\nTo make an icon of something that only appears when you play (a pet, a tool, an effect):\n\n1. Stop the playtest.\n2. Find that model in your game files (often in ReplicatedStorage or ServerStorage).\n3. Drag a copy into the Workspace.\n4. Select it and capture as usual.\n\nTip: do not put the PixelForge file inside your game. Keep it installed as a plugin and use it from the editor."
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Parent = card
 
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.LayoutOrder = 3
-	row.Parent = bg
-
-	local rowList = Instance.new("UIListLayout")
-	rowList.FillDirection = Enum.FillDirection.Horizontal
-	rowList.Padding = UDim.new(0, 10)
-	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	rowList.SortOrder = Enum.SortOrder.LayoutOrder
-	rowList.Parent = row
-
-	local okBtn = makeButton("Got it", row)
-	okBtn.LayoutOrder = 1
-	okBtn.Size = UDim2.new(0, 140, 0, 36)
-	okBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
+	local row = buttonRow(ui, bg, 3)
+	local okBtn = ui.makeButton("Got it", row, { variant = "primary", width = 140, height = 32 })
 	okBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
 end
 
--- First-run welcome that points the user at the Open Cloud setup the upload
--- flow now depends on. Caller passes `opts.onConfigureUpload` so clicking the
--- primary button can open the settings dialog directly. The "show only once"
--- gating still lives in init.server.luau against PixelForge_WelcomeShown.
-function Dialogs.showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? }?)
+-- First-run welcome teaching the v2 flow (select → frame in the viewport →
+-- capture into the Studio dock). Caller passes `opts.onConfigureUpload` so the
+-- optional Uploader button can open the settings dialog directly. The "show
+-- only once" gating still lives in init.server.luau against PixelForge_WelcomeShown.
+local function showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? }?)
 	opts = opts or {}
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
+	local w, bg = dialogShell(plugin, ui, "PixelForgeWelcome", "Welcome to PixelForge", 490, 440)
 
-	-- Size pinned to content. DockWidgetPluginGui has no API to fully lock
-	-- resize, but min == initial prevents the user from shrinking it.
-	local W, H = 480, 370
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = openDialogGui(plugin,"PixelForgeWelcome", info)
-	w.Title = "Welcome to PixelForge"
-	w.Name = "PixelForgeWelcome"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 12)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "Create your first icon"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
+	local title = ui.makeLabel("Create your first icon", bg, {
+		size = 20, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	title.LayoutOrder = 1
-	title.Parent = bg
 
-	local subtitle = Instance.new("TextLabel")
-	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
-	subtitle.TextSize = 13
-	subtitle.TextColor3 = Color3.fromRGB(180, 180, 200)
-	subtitle.TextXAlignment = Enum.TextXAlignment.Center
-	subtitle.TextWrapped = true
-	subtitle.Text = "The fast path takes three steps and needs no setup."
-	subtitle.Size = UDim2.new(1, 0, 0, 0)
-	subtitle.AutomaticSize = Enum.AutomaticSize.Y
+	local subtitle = ui.makeLabel("Three steps, right in the viewport — no setup needed.", bg, {
+		role = "subText", wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	subtitle.LayoutOrder = 2
-	subtitle.Parent = bg
 
-	local card = Instance.new("Frame")
-	card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	card.BorderSizePixel = 0
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.LayoutOrder = 3
-	corner(card, 6)
-	stroke(card, Color3.fromRGB(180, 140, 60), 1)
-	card.Parent = bg
+	local card = ui.makePanel(bg, { pad = 12, gap = 10, order = 3 })
+	local steps = {
+		{
+			"1 · Select a model",
+			"Click any Model or Part in the 3D view or Explorer. A capture frame appears over the viewport, already framed on your selection.",
+		},
+		{
+			"2 · Frame the shot",
+			"Drag inside the frame to orbit, hold Shift while dragging to pan, scroll to zoom, and Ctrl/Cmd + scroll to change FOV. Drag the handles to resize the frame.",
+		},
+		{
+			"3 · Capture",
+			"Press Capture. The shot lands in the PixelForge Studio dock, where you edit effects and Save PNG or Upload to Roblox.",
+		},
+	}
+	for i, step in steps do
+		local sec = Instance.new("Frame")
+		sec.BackgroundTransparency = 1
+		sec.Size = UDim2.new(1, 0, 0, 0)
+		sec.AutomaticSize = Enum.AutomaticSize.Y
+		sec.LayoutOrder = i
+		sec.Parent = card.content
+		ui.vlist(sec, 2)
 
-	local cardPad = Instance.new("UIPadding")
-	cardPad.PaddingTop = UDim.new(0, 12)
-	cardPad.PaddingBottom = UDim.new(0, 12)
-	cardPad.PaddingLeft = UDim.new(0, 14)
-	cardPad.PaddingRight = UDim.new(0, 14)
-	cardPad.Parent = card
+		local head = ui.makeLabel(step[1], sec, {
+			weight = Enum.FontWeight.SemiBold, role = "linkText",
+			wrap = true, autoHeight = true,
+		})
+		head.LayoutOrder = 1
+		local body = ui.makeLabel(step[2], sec, { wrap = true, autoHeight = true })
+		body.TextYAlignment = Enum.TextYAlignment.Top
+		body.LayoutOrder = 2
+	end
 
-	local cardList = Instance.new("UIListLayout")
-	cardList.Padding = UDim.new(0, 6)
-	cardList.SortOrder = Enum.SortOrder.LayoutOrder
-	cardList.Parent = card
-
-	local heading = Instance.new("TextLabel")
-	heading.BackgroundTransparency = 1
-	heading.Font = Enum.Font.GothamBold
-	heading.TextSize = 13
-	heading.TextColor3 = Color3.fromRGB(220, 180, 100)
-	heading.TextXAlignment = Enum.TextXAlignment.Left
-	heading.TextWrapped = true
-	heading.Text = "1. Select   2. Frame   3. Capture"
-	heading.Size = UDim2.new(1, 0, 0, 0)
-	heading.AutomaticSize = Enum.AutomaticSize.Y
-	heading.Parent = card
-
-	local body = Instance.new("TextLabel")
-	body.BackgroundTransparency = 1
-	body.Font = Enum.Font.Gotham
-	body.TextSize = 13
-	body.TextColor3 = Color3.fromRGB(220, 220, 230)
-	body.TextXAlignment = Enum.TextXAlignment.Left
-	body.TextYAlignment = Enum.TextYAlignment.Top
-	body.TextWrapped = true
-	body.Text = "Select a Model or Part in Explorer. PixelForge frames it automatically; use the viewport handles or a view recipe if you want another angle. Then click Capture selected.\n\nCapturing and editing work immediately. Saving a PNG or uploading to Roblox uses the optional local PixelForge Uploader, which you can set up when you first need either action."
-	body.Size = UDim2.new(1, 0, 0, 0)
-	body.AutomaticSize = Enum.AutomaticSize.Y
-	body.Parent = card
-
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.LayoutOrder = 4
-	row.Parent = bg
-
-	local rowList = Instance.new("UIListLayout")
-	rowList.FillDirection = Enum.FillDirection.Horizontal
-	rowList.Padding = UDim.new(0, 10)
-	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	rowList.SortOrder = Enum.SortOrder.LayoutOrder
-	rowList.Parent = row
-
-	local laterBtn = makeButton("Start creating", row)
-	laterBtn.LayoutOrder = 1
-	laterBtn.Size = UDim2.new(0, 140, 0, 36)
-	laterBtn.MouseButton1Click:Connect(function()
+	local row = buttonRow(ui, bg, 4)
+	local startBtn = ui.makeButton("Start creating", row, { variant = "primary", width = 150, height = 32 })
+	startBtn.LayoutOrder = 1
+	startBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
-
-	local setupBtn = makeButton("Set up Uploader (optional)", row)
+	local setupBtn = ui.makeButton("Set up Uploader (optional)", row, { width = 210, height = 32 })
 	setupBtn.LayoutOrder = 2
-	setupBtn.Size = UDim2.new(0, 220, 0, 36)
-	setupBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	setupBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 		if opts.onConfigureUpload then
@@ -399,96 +228,39 @@ end
 -- plugin's LastSeenVersion setting — see init.server.luau). Entries are the
 -- newest-first list returned by `Changelog.entriesSince(lastSeen)`; each one
 -- has a version string, an optional date, and a list of human-readable bullets.
-function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
+local function showChangelog(plugin, ui, entries, currentVersion: string)
+	local w, bg = dialogShell(plugin, ui, "PixelForgeChangelog", "What's new in PixelForge", 500, 360)
 
-	-- Height is sized for a typical one-entry changelog. The scroller's
-	-- AutomaticCanvasSize means longer changelogs (more versions accumulated)
-	-- just scroll — bump H here if multi-entry releases become the norm.
-	local W, H = 500, 340
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = openDialogGui(plugin,"PixelForgeChangelog", info)
-	w.Title = "What's new in PixelForge"
-	w.Name = "PixelForgeChangelog"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 10)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "What's new in PixelForge"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
+	local title = ui.makeLabel("What's new in PixelForge", bg, {
+		size = 20, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	title.LayoutOrder = 1
-	title.Parent = bg
 
-	local subtitle = Instance.new("TextLabel")
-	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
-	subtitle.TextSize = 12
-	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
-	subtitle.TextXAlignment = Enum.TextXAlignment.Center
-	subtitle.TextWrapped = true
-	subtitle.Text = "Now on version " .. currentVersion
-	subtitle.Size = UDim2.new(1, 0, 0, 0)
-	subtitle.AutomaticSize = Enum.AutomaticSize.Y
+	local subtitle = ui.makeLabel("Now on version " .. currentVersion, bg, {
+		size = 12, role = "subText", wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	subtitle.LayoutOrder = 2
-	subtitle.Parent = bg
 
 	-- Scrolling content area: long changelogs across multiple versions still
 	-- fit, and very short ones don't pad awkwardly because the canvas grows to
 	-- match its children.
 	local scroller = Instance.new("ScrollingFrame")
-	scroller.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
 	scroller.BorderSizePixel = 0
 	scroller.Size = UDim2.new(1, 0, 1, -140)
 	scroller.CanvasSize = UDim2.new()
 	scroller.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	scroller.ScrollBarThickness = 6
-	scroller.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
 	scroller.LayoutOrder = 3
-	corner(scroller, 6)
-	stroke(scroller, Color3.fromRGB(60, 62, 75), 1)
+	Theme.mark(scroller, "sunkenBg")
+	ui.onTheme(scroller, function()
+		scroller.ScrollBarImageColor3 = Theme.get().dimText
+	end)
+	ui.corner(scroller, 3)
+	ui.themedStroke(scroller, "border")
 	scroller.Parent = bg
-
-	local scrollerPad = Instance.new("UIPadding")
-	scrollerPad.PaddingTop = UDim.new(0, 12)
-	scrollerPad.PaddingBottom = UDim.new(0, 12)
-	scrollerPad.PaddingLeft = UDim.new(0, 14)
-	scrollerPad.PaddingRight = UDim.new(0, 14)
-	scrollerPad.Parent = scroller
-
-	local scrollList = Instance.new("UIListLayout")
-	scrollList.Padding = UDim.new(0, 14)
-	scrollList.SortOrder = Enum.SortOrder.LayoutOrder
-	scrollList.Parent = scroller
+	ui.padding(scroller, 14, 12)
+	ui.vlist(scroller, 14)
 
 	for idx, entry in entries do
 		local section = Instance.new("Frame")
@@ -497,175 +269,67 @@ function Dialogs.showChangelog(plugin, ui, entries, currentVersion: string)
 		section.AutomaticSize = Enum.AutomaticSize.Y
 		section.LayoutOrder = idx
 		section.Parent = scroller
+		ui.vlist(section, 4)
 
-		local sectionList = Instance.new("UIListLayout")
-		sectionList.Padding = UDim.new(0, 4)
-		sectionList.SortOrder = Enum.SortOrder.LayoutOrder
-		sectionList.Parent = section
-
-		local heading = Instance.new("TextLabel")
-		heading.BackgroundTransparency = 1
-		heading.Font = Enum.Font.GothamBold
-		heading.TextSize = 14
-		heading.TextColor3 = Color3.fromRGB(220, 180, 100)
-		heading.TextXAlignment = Enum.TextXAlignment.Left
-		heading.TextWrapped = true
 		local headingText = "v" .. entry.version
 		if entry.date and entry.date ~= "" then
 			headingText = headingText .. "  —  " .. entry.date
 		end
-		heading.Text = headingText
-		heading.Size = UDim2.new(1, 0, 0, 0)
-		heading.AutomaticSize = Enum.AutomaticSize.Y
+		local heading = ui.makeLabel(headingText, section, {
+			size = 14, weight = Enum.FontWeight.Bold, role = "linkText",
+			wrap = true, autoHeight = true,
+		})
 		heading.LayoutOrder = 1
-		heading.Parent = section
 
 		for ci, change in entry.changes do
-			local line = Instance.new("TextLabel")
-			line.BackgroundTransparency = 1
-			line.Font = Enum.Font.Gotham
-			line.TextSize = 13
-			line.TextColor3 = Color3.fromRGB(220, 220, 230)
-			line.TextXAlignment = Enum.TextXAlignment.Left
+			local line = ui.makeLabel("•  " .. change, section, { wrap = true, autoHeight = true })
 			line.TextYAlignment = Enum.TextYAlignment.Top
-			line.TextWrapped = true
-			line.Text = "•  " .. change
-			line.Size = UDim2.new(1, 0, 0, 0)
-			line.AutomaticSize = Enum.AutomaticSize.Y
 			line.LayoutOrder = 1 + ci
-			line.Parent = section
 		end
 	end
 
-	local closeBtn = makeButton("Got it", bg)
+	local closeBtn = ui.makeButton("Got it", bg, { variant = "primary", width = 140, height = 32 })
 	closeBtn.LayoutOrder = 4
-	closeBtn.Size = UDim2.new(0, 140, 0, 36)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
 end
 
 -- About dialog opened from the status-bar ⓘ button. Shows version, author,
--- support contact, an upload-setup note, and third-party icon attribution. `opts.onViewChangelog` is invoked when the user clicks the
--- "View changelog" button — the caller wires this back to Dialogs.showChangelog
--- so changelog state lives in one place (Changelog.luau via init.server.luau).
-function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
-	local corner = ui.corner
-	local stroke = ui.stroke
-	local makeButton = ui.makeButton
+-- support contact, an upload-setup note, and third-party icon attribution.
+-- `opts.onViewChangelog` is invoked when the user clicks the "View changelog"
+-- button — the caller wires this back to Dialogs.showChangelog so changelog
+-- state lives in one place (Changelog.luau via init.server.luau).
+local function showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
+	local w, bg = dialogShell(plugin, ui, "PixelForgeAbout", "About PixelForge", 460, 450, 10)
 
-	local W, H = 460, 440
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = openDialogGui(plugin,"PixelForgeAbout", info)
-	w.Title = "About PixelForge"
-	w.Name = "PixelForgeAbout"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 20)
-	pad.PaddingBottom = UDim.new(0, 20)
-	pad.PaddingLeft = UDim.new(0, 20)
-	pad.PaddingRight = UDim.new(0, 20)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 10)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 20
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Center
-	title.TextWrapped = true
-	title.Text = "PixelForge - Icon Tool"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
+	local title = ui.makeLabel("PixelForge - Icon Tool", bg, {
+		size = 20, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	title.LayoutOrder = 1
-	title.Parent = bg
 
-	local subtitle = Instance.new("TextLabel")
-	subtitle.BackgroundTransparency = 1
-	subtitle.Font = Enum.Font.Gotham
-	subtitle.TextSize = 13
-	subtitle.TextColor3 = Color3.fromRGB(150, 152, 165)
-	subtitle.TextXAlignment = Enum.TextXAlignment.Center
-	subtitle.TextWrapped = true
-	subtitle.Text = "Version " .. opts.version .. "  ·  Made by Ripper"
-	subtitle.Size = UDim2.new(1, 0, 0, 0)
-	subtitle.AutomaticSize = Enum.AutomaticSize.Y
+	local subtitle = ui.makeLabel("Version " .. opts.version .. "  ·  Made by Ripper", bg, {
+		role = "subText", wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
 	subtitle.LayoutOrder = 2
-	subtitle.Parent = bg
 
-	-- Beta reminder card (matches the welcome dialog's amber style).
-	local betaCard = Instance.new("Frame")
-	betaCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	betaCard.BorderSizePixel = 0
-	betaCard.Size = UDim2.new(1, 0, 0, 0)
-	betaCard.AutomaticSize = Enum.AutomaticSize.Y
-	betaCard.LayoutOrder = 3
-	corner(betaCard, 6)
-	stroke(betaCard, Color3.fromRGB(180, 140, 60), 1)
-	betaCard.Parent = bg
-
-	local betaPad = Instance.new("UIPadding")
-	betaPad.PaddingTop = UDim.new(0, 10)
-	betaPad.PaddingBottom = UDim.new(0, 10)
-	betaPad.PaddingLeft = UDim.new(0, 12)
-	betaPad.PaddingRight = UDim.new(0, 12)
-	betaPad.Parent = betaCard
-
-	local betaList = Instance.new("UIListLayout")
-	betaList.Padding = UDim.new(0, 4)
-	betaList.SortOrder = Enum.SortOrder.LayoutOrder
-	betaList.Parent = betaCard
-
-	local betaHead = Instance.new("TextLabel")
-	betaHead.BackgroundTransparency = 1
-	betaHead.Font = Enum.Font.GothamBold
-	betaHead.TextSize = 12
-	betaHead.TextColor3 = Color3.fromRGB(220, 180, 100)
-	betaHead.TextXAlignment = Enum.TextXAlignment.Left
-	betaHead.TextWrapped = true
-	betaHead.Text = "Upload uses Open Cloud"
-	betaHead.Size = UDim2.new(1, 0, 0, 0)
-	betaHead.AutomaticSize = Enum.AutomaticSize.Y
-	betaHead.LayoutOrder = 1
-	betaHead.Parent = betaCard
-
-	local betaBody = Instance.new("TextLabel")
-	betaBody.BackgroundTransparency = 1
-	betaBody.Font = Enum.Font.Gotham
-	betaBody.TextSize = 12
-	betaBody.TextColor3 = Color3.fromRGB(220, 220, 230)
-	betaBody.TextXAlignment = Enum.TextXAlignment.Left
-	betaBody.TextYAlignment = Enum.TextYAlignment.Top
-	betaBody.TextWrapped = true
-	betaBody.Text = "Uploading is done by a small free tool you run on your computer with one command (see Upload settings; needs Node.js). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it."
-	betaBody.Size = UDim2.new(1, 0, 0, 0)
-	betaBody.AutomaticSize = Enum.AutomaticSize.Y
-	betaBody.LayoutOrder = 2
-	betaBody.Parent = betaCard
-
-	local betaBtn = makeButton("Open upload settings", betaCard)
-	betaBtn.LayoutOrder = 3
-	betaBtn.Size = UDim2.new(0, 200, 0, 30)
-	betaBtn.TextSize = 12
-	betaBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
-	betaBtn.MouseButton1Click:Connect(function()
+	-- Upload explainer card.
+	local uploadCard = ui.makePanel(bg, { pad = 12, gap = 6, order = 3 })
+	local uploadHead = ui.makeLabel("Upload uses Open Cloud", uploadCard.content, {
+		size = 12, weight = Enum.FontWeight.SemiBold, role = "warningText",
+		wrap = true, autoHeight = true,
+	})
+	uploadHead.LayoutOrder = 1
+	local uploadBody = ui.makeLabel(
+		"Uploading is done by a small free tool you run on your computer with one command (see Upload settings; needs Node.js). It asks for your Open Cloud API key the first time, then uploads your icons for you. Capturing and editing don't need it.",
+		uploadCard.content, { size = 12, wrap = true, autoHeight = true }
+	)
+	uploadBody.TextYAlignment = Enum.TextYAlignment.Top
+	uploadBody.LayoutOrder = 2
+	local uploadBtn = ui.makeButton("Open upload settings", uploadCard.content, { size = 12, width = 190, height = 28 })
+	uploadBtn.LayoutOrder = 3
+	uploadBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 		if opts.onConfigureUpload then
 			opts.onConfigureUpload()
@@ -673,97 +337,30 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	end)
 
 	-- Support / contact card.
-	local supportCard = Instance.new("Frame")
-	supportCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	supportCard.BorderSizePixel = 0
-	supportCard.Size = UDim2.new(1, 0, 0, 0)
-	supportCard.AutomaticSize = Enum.AutomaticSize.Y
-	supportCard.LayoutOrder = 4
-	corner(supportCard, 6)
-	stroke(supportCard, Color3.fromRGB(60, 62, 75), 1)
-	supportCard.Parent = bg
-
-	local supportPad = Instance.new("UIPadding")
-	supportPad.PaddingTop = UDim.new(0, 10)
-	supportPad.PaddingBottom = UDim.new(0, 10)
-	supportPad.PaddingLeft = UDim.new(0, 12)
-	supportPad.PaddingRight = UDim.new(0, 12)
-	supportPad.Parent = supportCard
-
-	local supportList = Instance.new("UIListLayout")
-	supportList.Padding = UDim.new(0, 4)
-	supportList.SortOrder = Enum.SortOrder.LayoutOrder
-	supportList.Parent = supportCard
-
-	local supportHead = Instance.new("TextLabel")
-	supportHead.BackgroundTransparency = 1
-	supportHead.Font = Enum.Font.GothamBold
-	supportHead.TextSize = 12
-	supportHead.TextColor3 = Color3.fromRGB(170, 180, 200)
-	supportHead.TextXAlignment = Enum.TextXAlignment.Left
-	supportHead.Text = "Support"
-	supportHead.Size = UDim2.new(1, 0, 0, 0)
-	supportHead.AutomaticSize = Enum.AutomaticSize.Y
+	local supportCard = ui.makePanel(bg, { pad = 12, gap = 4, order = 4 })
+	local supportHead = ui.makeLabel("Support", supportCard.content, {
+		size = 12, weight = Enum.FontWeight.SemiBold, role = "subText", autoHeight = true,
+	})
 	supportHead.LayoutOrder = 1
-	supportHead.Parent = supportCard
-
-	local supportBody = Instance.new("TextLabel")
-	supportBody.BackgroundTransparency = 1
-	supportBody.Font = Enum.Font.Gotham
-	supportBody.TextSize = 12
-	supportBody.TextColor3 = Color3.fromRGB(220, 220, 230)
-	supportBody.TextXAlignment = Enum.TextXAlignment.Left
-	supportBody.TextYAlignment = Enum.TextYAlignment.Top
-	supportBody.TextWrapped = true
-	supportBody.Text = "Discord DM: @juztripper"
-	supportBody.Size = UDim2.new(1, 0, 0, 0)
-	supportBody.AutomaticSize = Enum.AutomaticSize.Y
+	local supportBody = ui.makeLabel("Discord DM: @juztripper", supportCard.content, {
+		size = 12, wrap = true, autoHeight = true,
+	})
 	supportBody.LayoutOrder = 2
-	supportBody.Parent = supportCard
 
 	-- Credits / attribution card. Flaticon's free license requires visible
 	-- attribution back to flaticon.com; this card is the one place it lives.
-	local creditsCard = Instance.new("Frame")
-	creditsCard.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	creditsCard.BorderSizePixel = 0
-	creditsCard.Size = UDim2.new(1, 0, 0, 0)
-	creditsCard.AutomaticSize = Enum.AutomaticSize.Y
-	creditsCard.LayoutOrder = 5
-	corner(creditsCard, 6)
-	stroke(creditsCard, Color3.fromRGB(60, 62, 75), 1)
-	creditsCard.Parent = bg
-
-	local creditsPad = Instance.new("UIPadding")
-	creditsPad.PaddingTop = UDim.new(0, 10)
-	creditsPad.PaddingBottom = UDim.new(0, 10)
-	creditsPad.PaddingLeft = UDim.new(0, 12)
-	creditsPad.PaddingRight = UDim.new(0, 12)
-	creditsPad.Parent = creditsCard
-
-	local creditsList = Instance.new("UIListLayout")
-	creditsList.Padding = UDim.new(0, 4)
-	creditsList.SortOrder = Enum.SortOrder.LayoutOrder
-	creditsList.Parent = creditsCard
-
-	local creditsHead = Instance.new("TextLabel")
-	creditsHead.BackgroundTransparency = 1
-	creditsHead.Font = Enum.Font.GothamBold
-	creditsHead.TextSize = 12
-	creditsHead.TextColor3 = Color3.fromRGB(170, 180, 200)
-	creditsHead.TextXAlignment = Enum.TextXAlignment.Left
-	creditsHead.Text = "Credits"
-	creditsHead.Size = UDim2.new(1, 0, 0, 0)
-	creditsHead.AutomaticSize = Enum.AutomaticSize.Y
+	local creditsCard = ui.makePanel(bg, { pad = 12, gap = 4, order = 5 })
+	local creditsHead = ui.makeLabel("Credits", creditsCard.content, {
+		size = 12, weight = Enum.FontWeight.SemiBold, role = "subText", autoHeight = true,
+	})
 	creditsHead.LayoutOrder = 1
-	creditsHead.Parent = creditsCard
 
 	-- A TextBox (read-only) instead of a TextLabel so the URL is selectable
 	-- for Ctrl+C — plugin GUIs don't auto-link http(s) text.
 	local creditsBody = Instance.new("TextBox")
 	creditsBody.BackgroundTransparency = 1
-	creditsBody.Font = Enum.Font.Gotham
+	ui.applyFont(creditsBody)
 	creditsBody.TextSize = 12
-	creditsBody.TextColor3 = Color3.fromRGB(220, 220, 230)
 	creditsBody.TextXAlignment = Enum.TextXAlignment.Left
 	creditsBody.TextYAlignment = Enum.TextYAlignment.Top
 	creditsBody.TextWrapped = true
@@ -774,157 +371,80 @@ function Dialogs.showAbout(plugin, ui, opts: { version: string, onViewChangelog:
 	creditsBody.Size = UDim2.new(1, 0, 0, 0)
 	creditsBody.AutomaticSize = Enum.AutomaticSize.Y
 	creditsBody.LayoutOrder = 2
-	creditsBody.Parent = creditsCard
+	Theme.mark(creditsBody, "text")
+	creditsBody.Parent = creditsCard.content
 
-	-- Action row.
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 36)
-	row.LayoutOrder = 6
-	row.Parent = bg
-
-	local rowList = Instance.new("UIListLayout")
-	rowList.FillDirection = Enum.FillDirection.Horizontal
-	rowList.Padding = UDim.new(0, 10)
-	rowList.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	rowList.SortOrder = Enum.SortOrder.LayoutOrder
-	rowList.Parent = row
-
-	local changelogBtn = makeButton("View changelog", row)
+	local row = buttonRow(ui, bg, 6)
+	local changelogBtn = ui.makeButton("View changelog", row, { width = 150, height = 32 })
 	changelogBtn.LayoutOrder = 1
-	changelogBtn.Size = UDim2.new(0, 150, 0, 36)
-	changelogBtn.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
 	changelogBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 		if opts.onViewChangelog then
 			opts.onViewChangelog()
 		end
 	end)
-
-	local closeBtn = makeButton("Close", row)
+	local closeBtn = ui.makeButton("Close", row, { variant = "primary", width = 110, height = 32 })
 	closeBtn.LayoutOrder = 2
-	closeBtn.Size = UDim2.new(0, 110, 0, 36)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
 end
-
--- Terminal command that runs the PixelForge Uploader (published to npm;
--- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
--- if you publish under a different npm name. The server's source is in helper/.
-local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 
 -- The single upload-setup dialog: explains the local Uploader, shows the
 -- `npx` command to run, and a live "is it running?" check. All upload config
 -- (API key, creator) lives in the Uploader itself, so there's nothing to fill
 -- in here. `opts.getStatus` (optional) returns running/configured/saveDir so
 -- save-only mode is represented accurately rather than looking half-broken.
-function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStatus: ((any) -> ())? }?)
-	local corner = ui.corner
-	local makeButton = ui.makeButton
+local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStatus: ((any) -> ())? }?)
 	opts = opts or {}
+	local w, bg = dialogShell(plugin, ui, "PixelForgeHelperApp", "PixelForge - Uploader", 560, 360, 10)
 
-	local W, H = 560, 345
-	local info = DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float,
-		true, true,
-		W, H, W, H
-	)
-	local w = openDialogGui(plugin,"PixelForgeHelperApp", info)
-	w.Title = "PixelForge - Uploader"
-	w.Name = "PixelForgeHelperApp"
-
-	local bg = Instance.new("Frame")
-	bg.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
-	bg.BorderSizePixel = 0
-	bg.Size = UDim2.fromScale(1, 1)
-	bg.Parent = w
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 16)
-	pad.PaddingBottom = UDim.new(0, 16)
-	pad.PaddingLeft = UDim.new(0, 18)
-	pad.PaddingRight = UDim.new(0, 18)
-	pad.Parent = bg
-
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 10)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.Parent = bg
-
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 16
-	title.TextColor3 = Color3.fromRGB(240, 240, 240)
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.TextWrapped = true
-	title.Text = "Run the PixelForge Uploader"
-	title.Size = UDim2.new(1, 0, 0, 0)
-	title.AutomaticSize = Enum.AutomaticSize.Y
+	local title = ui.makeLabel("Run the PixelForge Uploader", bg, {
+		size = 16, weight = Enum.FontWeight.Bold, wrap = true, autoHeight = true,
+	})
 	title.LayoutOrder = 1
-	title.Parent = bg
 
-	local intro = Instance.new("TextLabel")
-	intro.BackgroundTransparency = 1
-	intro.Font = Enum.Font.Gotham
-	intro.TextSize = 12
-	intro.TextColor3 = Color3.fromRGB(220, 220, 230)
-	intro.TextXAlignment = Enum.TextXAlignment.Left
+	local intro = ui.makeLabel(
+		"Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)"
+			.. "\n\n1. Install Node.js from nodejs.org (one-time)."
+			.. "\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter."
+			.. "\n3. Choose upload setup, or skip it for Save-only mode with no API key."
+			.. "\n4. Keep that window open, then use Save PNG or Upload to Roblox."
+			.. "\n\nYour API key stays on your computer and is sent only to Roblox.",
+		bg, { size = 12, wrap = true, autoHeight = true }
+	)
 	intro.TextYAlignment = Enum.TextYAlignment.Top
-	intro.TextWrapped = true
-	intro.Text = "Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)\n\n1. Install Node.js from nodejs.org (one-time).\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter.\n3. Choose upload setup, or skip it for Save-only mode with no API key.\n4. Keep that window open, then use Save PNG or Upload to Roblox.\n\nYour API key stays on your computer and is sent only to Roblox."
-	intro.Size = UDim2.new(1, 0, 0, 0)
-	intro.AutomaticSize = Enum.AutomaticSize.Y
 	intro.LayoutOrder = 2
-	intro.Parent = bg
 
-	local linkLabel = Instance.new("TextLabel")
-	linkLabel.BackgroundTransparency = 1
-	linkLabel.Font = Enum.Font.Gotham
-	linkLabel.TextSize = 12
-	linkLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
-	linkLabel.TextXAlignment = Enum.TextXAlignment.Left
-	linkLabel.Text = "Run this in a terminal:"
-	linkLabel.Size = UDim2.new(1, 0, 0, 16)
-	linkLabel.LayoutOrder = 3
-	linkLabel.Parent = bg
+	local cmdLabel = ui.makeLabel("Run this in a terminal:", bg, { size = 12, role = "subText", height = 16 })
+	cmdLabel.LayoutOrder = 3
 
-	-- Selectable, read-only URL the user copies and opens in a browser.
-	local urlBox = Instance.new("TextBox")
-	urlBox.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
-	urlBox.BorderSizePixel = 0
-	urlBox.TextColor3 = Color3.fromRGB(120, 170, 240)
-	urlBox.Font = Enum.Font.Code
-	urlBox.TextSize = 12
-	urlBox.TextXAlignment = Enum.TextXAlignment.Left
-	urlBox.Text = HELPER_RUN_COMMAND
-	urlBox.ClearTextOnFocus = false
-	urlBox.TextEditable = false
-	urlBox.ClipsDescendants = true
-	urlBox.Size = UDim2.new(1, 0, 0, 28)
-	urlBox.LayoutOrder = 4
-	local urlPad = Instance.new("UIPadding")
-	urlPad.PaddingLeft = UDim.new(0, 8)
-	urlPad.PaddingRight = UDim.new(0, 8)
-	urlPad.Parent = urlBox
-	corner(urlBox, 4)
-	urlBox.Parent = bg
+	-- Selectable, read-only command box the user copies into a terminal.
+	local cmdBox = ui.makeTextBox(HELPER_RUN_COMMAND, bg, { fullWidth = true, height = 28, textSize = 12 })
+	cmdBox.TextEditable = false
+	cmdBox.LayoutOrder = 4
+	-- Registered after the kit's own text painter, so this link tint wins on
+	-- theme flips (listeners run in insertion order).
+	ui.onTheme(cmdBox, function()
+		cmdBox.TextColor3 = Theme.get().link
+	end)
 
-	-- Live status: pings the server and reflects whether it's running.
-	local helperStatus = Instance.new("TextLabel")
-	helperStatus.BackgroundTransparency = 1
-	helperStatus.Font = Enum.Font.Gotham
-	helperStatus.TextSize = 12
-	helperStatus.TextColor3 = Color3.fromRGB(150, 152, 165)
-	helperStatus.TextXAlignment = Enum.TextXAlignment.Left
-	helperStatus.TextWrapped = true
-	helperStatus.Text = "Checking…"
-	helperStatus.Size = UDim2.new(1, 0, 0, 0)
-	helperStatus.AutomaticSize = Enum.AutomaticSize.Y
-	helperStatus.LayoutOrder = 5
-	helperStatus.Parent = bg
+	-- Live status: pings the server and reflects whether it's running. Colors
+	-- come from tokens (success / link / warning), re-asserted on theme flips.
+	local statusLabel = ui.makeLabel("Checking…", bg, { size = 12, wrap = true, autoHeight = true })
+	statusLabel.LayoutOrder = 5
+	local statusKind = "dim"
+	local function paintStatus()
+		local t = Theme.get()
+		local map = { success = t.success, info = t.link, warning = t.warning, dim = t.dimText }
+		statusLabel.TextColor3 = map[statusKind] or t.dimText
+	end
+	ui.onTheme(statusLabel, paintStatus)
+	local function setStatus(kind: string, text: string)
+		statusKind = kind
+		statusLabel.Text = text
+		paintStatus()
+	end
 
 	local function refreshStatus()
 		local status = { running = false, configured = false }
@@ -933,62 +453,36 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 			if ok and type(res) == "table" then status = res end
 		end
 		if status.running and status.configured then
-			helperStatus.Text = "Uploader ready: saving and Roblox uploading are available."
-			helperStatus.TextColor3 = Color3.fromRGB(120, 200, 130)
+			setStatus("success", "Uploader ready: saving and Roblox uploading are available.")
 		elseif status.running then
-			helperStatus.Text = "Uploader running in Save-only mode. PNGs can be saved" .. (if status.saveDir then " to " .. status.saveDir else "") .. ". Set up uploading from its terminal menu whenever you want."
-			helperStatus.TextColor3 = Color3.fromRGB(120, 170, 220)
+			setStatus("info", "Uploader running in Save-only mode. PNGs can be saved" .. (if status.saveDir then " to " .. status.saveDir else "") .. ". Set up uploading from its terminal menu whenever you want.")
 		else
-			helperStatus.Text = "Not running yet. Run the command above, then click Check connection."
-			helperStatus.TextColor3 = Color3.fromRGB(210, 170, 90)
+			setStatus("warning", "Not running yet. Run the command above, then click Check connection.")
 		end
 		if opts.onStatus then opts.onStatus(status) end
 	end
 
-	local actionRow = Instance.new("Frame")
-	actionRow.BackgroundTransparency = 1
-	actionRow.Size = UDim2.new(1, 0, 0, 36)
-	actionRow.LayoutOrder = 6
-	actionRow.Parent = bg
-
-	local actionList = Instance.new("UIListLayout")
-	actionList.FillDirection = Enum.FillDirection.Horizontal
-	actionList.Padding = UDim.new(0, 10)
-	actionList.HorizontalAlignment = Enum.HorizontalAlignment.Right
-	actionList.SortOrder = Enum.SortOrder.LayoutOrder
-	actionList.Parent = actionRow
-
-	local checkBtn = makeButton("Check connection", actionRow)
+	local row = buttonRow(ui, bg, 6, Enum.HorizontalAlignment.Right)
+	local checkBtn = ui.makeButton("Check connection", row, { size = 12, width = 150, height = 32 })
 	checkBtn.LayoutOrder = 1
-	checkBtn.Size = UDim2.new(0, 160, 0, 32)
-	checkBtn.TextSize = 12
-	checkBtn.BackgroundColor3 = Color3.fromRGB(80, 84, 100)
 	checkBtn.MouseButton1Click:Connect(function()
-		helperStatus.Text = "Checking…"
+		setStatus("dim", "Checking…")
 		task.defer(refreshStatus)
 	end)
-
-	local copyBtn = makeButton("Copy command", actionRow)
+	local copyBtn = ui.makeButton("Copy command", row, { size = 12, width = 140, height = 32 })
 	copyBtn.LayoutOrder = 2
-	copyBtn.Size = UDim2.new(0, 150, 0, 32)
-	copyBtn.TextSize = 12
-	copyBtn.BackgroundColor3 = Color3.fromRGB(70, 100, 130)
 	copyBtn.MouseButton1Click:Connect(function()
 		-- setclipboard is unreliable in plugin context; fall back to focusing
 		-- the box with the command selected so the user can Ctrl+C it.
-		urlBox:CaptureFocus()
-		urlBox.CursorPosition = #urlBox.Text + 1
-		urlBox.SelectionStart = 1
+		cmdBox:CaptureFocus()
+		cmdBox.CursorPosition = #cmdBox.Text + 1
+		cmdBox.SelectionStart = 1
 		if setclipboard then
 			pcall(setclipboard, HELPER_RUN_COMMAND)
 		end
 	end)
-
-	local closeBtn = makeButton("Close", actionRow)
+	local closeBtn = ui.makeButton("Close", row, { variant = "primary", size = 12, width = 90, height = 32 })
 	closeBtn.LayoutOrder = 3
-	closeBtn.Size = UDim2.new(0, 90, 0, 32)
-	closeBtn.TextSize = 12
-	closeBtn.BackgroundColor3 = Color3.fromRGB(80, 140, 90)
 	closeBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
@@ -997,7 +491,11 @@ function Dialogs.showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onSt
 	task.defer(refreshStatus)
 end
 
-
-
+Dialogs.showCaptureWarning = showCaptureWarning
+Dialogs.showPlaytestCapture = showPlaytestCapture
+Dialogs.showWelcome = showWelcome
+Dialogs.showChangelog = showChangelog
+Dialogs.showAbout = showAbout
+Dialogs.showHelperApp = showHelperApp
 
 return Dialogs

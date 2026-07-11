@@ -1,0 +1,471 @@
+--!nocheck
+-- The HUD's floating action bar + fine-tune flyout. Built by CaptureHUD.create
+-- via HudActionBar.build(ctx) — split into its own module so neither factory
+-- function approaches Luau's 200-register limit.
+--
+-- The bar is FIXED at the bottom-center of the viewport (the rect clamps above
+-- it), one row: mode · W×H + aspect lock · size menu · background · views ·
+-- fine-tune · presets · Capture. All popups parent inside the HUD ScreenGui
+-- (ctx.ui is bound to it), so every panel hides with the HUD during shots.
+--
+-- Controls follow the kit's silent-resync contract: refreshAll()/refreshControls
+-- re-read state without firing onChange, so preset applies and camera folds
+-- can't feedback-loop.
+
+local Theme = require(script.Parent.Theme)
+
+local HudActionBar = {}
+
+local BAR_H = 38
+local SIZE_OPTIONS = { 128, 256, 512, 1024 }
+
+function HudActionBar.build(ctx)
+	local ui = ctx.ui
+	local state = ctx.state
+	local rig = ctx.rig
+	local deps = ctx.deps
+
+	local bar = Instance.new("Frame")
+	bar.AnchorPoint = Vector2.new(0.5, 1)
+	bar.Size = UDim2.fromOffset(0, BAR_H)
+	bar.AutomaticSize = Enum.AutomaticSize.X
+	bar.BorderSizePixel = 0
+	bar.ZIndex = 20
+	Theme.mark(bar, "titlebarBg")
+	ui.corner(bar, 4)
+	ui.themedStroke(bar, "border")
+	bar.Parent = ctx.root
+	ui.padding(bar, 8, 6, 8, 6)
+	ui.hlist(bar, 6)
+
+	local barScale = Instance.new("UIScale")
+	barScale.Parent = bar
+
+	-- Status line floating above the bar (the HUD home for setStatus text).
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.AnchorPoint = Vector2.new(0.5, 1)
+	statusLabel.AutomaticSize = Enum.AutomaticSize.XY
+	statusLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	statusLabel.BackgroundTransparency = 0.2
+	statusLabel.BorderSizePixel = 0
+	statusLabel.TextSize = 12
+	statusLabel.TextWrapped = true
+	statusLabel.ZIndex = 21
+	statusLabel.Visible = false
+	ui.applyFont(statusLabel, Enum.FontWeight.SemiBold)
+	ui.corner(statusLabel, 3)
+	statusLabel.Parent = ctx.root
+	do
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 8)
+		pad.PaddingRight = UDim.new(0, 8)
+		pad.PaddingTop = UDim.new(0, 4)
+		pad.PaddingBottom = UDim.new(0, 4)
+		pad.Parent = statusLabel
+	end
+
+	local api = {}
+	local controls = {} -- named handles for silent resync
+
+	-- ------------------------------------------------------------------
+	-- Status + error shake
+
+	local statusToken = 0
+	function api.setStatus(text: string, isError: boolean?)
+		statusToken += 1
+		local token = statusToken
+		statusLabel.Text = text
+		statusLabel.TextColor3 = if isError then Theme.get().error else Color3.fromRGB(225, 225, 225)
+		statusLabel.Visible = text ~= ""
+		task.delay(if isError then 6 else 3.5, function()
+			if token == statusToken then
+				statusLabel.Visible = false
+			end
+		end)
+	end
+
+	local shaking = false
+	function api.flashError(text: string)
+		api.setStatus(text, true)
+		if shaking then return end
+		shaking = true
+		task.spawn(function()
+			local base = bar.Position
+			local offsets = { -8, 7, -5, 4, -2, 0 }
+			for _, off in offsets do
+				bar.Position = base + UDim2.fromOffset(off, 0)
+				task.wait(0.035)
+			end
+			bar.Position = base
+			shaking = false
+		end)
+	end
+
+	-- ------------------------------------------------------------------
+	-- Cluster: mode
+
+	local order = 0
+	local function nextOrder(): number
+		order += 1
+		return order
+	end
+
+	local modeWrap = Instance.new("Frame")
+	modeWrap.BackgroundTransparency = 1
+	modeWrap.Size = UDim2.fromOffset(148, 24)
+	modeWrap.LayoutOrder = nextOrder()
+	modeWrap.Parent = bar
+	controls.mode = ui.makeSegmented(modeWrap, {
+		options = { "Model", "Whole view" },
+		default = if state.captureSource == "Whole view" then "Whole view" else "Model",
+		onChange = function(v)
+			deps.applyMode(if v == "Whole view" then "Whole view" else "Selected model")
+		end,
+	})
+	controls.mode.frame.Size = UDim2.fromScale(1, 1)
+
+	local function divider()
+		local d = Instance.new("Frame")
+		d.BorderSizePixel = 0
+		d.Size = UDim2.fromOffset(1, 22)
+		d.LayoutOrder = nextOrder()
+		Theme.mark(d, "border")
+		d.Parent = bar
+		return d
+	end
+	divider()
+
+	-- ------------------------------------------------------------------
+	-- Cluster: output size (W × H, aspect lock, size menu)
+
+	local aspectLocked = true
+
+	local function clampSize(n: number): number
+		return math.clamp(math.floor(n + 0.5), 16, 2048)
+	end
+
+	local wBox, hBox
+	local function commitSize(changed: string, n: number)
+		n = clampSize(n)
+		if aspectLocked then
+			local ar = state.iconWidth / state.iconHeight
+			if changed == "w" then
+				state.iconWidth = n
+				state.iconHeight = clampSize(n / ar)
+			else
+				state.iconHeight = n
+				state.iconWidth = clampSize(n * ar)
+			end
+		else
+			if changed == "w" then state.iconWidth = n else state.iconHeight = n end
+		end
+		ctx.reaspectRect()
+		api.syncSizeBoxes()
+	end
+
+	wBox = ui.makeNumberBox(state.iconWidth, bar, {
+		width = 46, min = 16, max = 2048,
+		onCommit = function(n) commitSize("w", n) end,
+	})
+	wBox.box.LayoutOrder = nextOrder()
+	local xLabel = ui.makeLabel("×", bar, { size = 12, role = "dimText" })
+	xLabel.Size = UDim2.fromOffset(10, 24)
+	xLabel.TextXAlignment = Enum.TextXAlignment.Center
+	xLabel.LayoutOrder = nextOrder()
+	hBox = ui.makeNumberBox(state.iconHeight, bar, {
+		width = 46, min = 16, max = 2048,
+		onCommit = function(n) commitSize("h", n) end,
+	})
+	hBox.box.LayoutOrder = nextOrder()
+
+	function api.syncSizeBoxes()
+		wBox.setValue(state.iconWidth)
+		hBox.setValue(state.iconHeight)
+	end
+	function api.aspectLocked(): boolean
+		return aspectLocked
+	end
+
+	local lockBtn = ui.makeButton("", bar, { width = 30, height = 24 })
+	lockBtn.LayoutOrder = nextOrder()
+	local lockIcon = ui.makeIcon("lockClosed", lockBtn, { size = 13, role = false })
+	lockIcon.AnchorPoint = Vector2.new(0.5, 0.5)
+	lockIcon.Position = UDim2.fromScale(0.5, 0.5)
+	local function paintLock()
+		local t = Theme.get()
+		if aspectLocked then
+			lockBtn.BackgroundColor3 = t.accent
+			lockIcon.ImageColor3 = t.accentText
+			ui.setIcon(lockIcon, "lockClosed")
+		else
+			lockBtn.BackgroundColor3 = t.button
+			lockIcon.ImageColor3 = t.buttonText
+			ui.setIcon(lockIcon, "lockOpen")
+		end
+	end
+	ui.onTheme(lockBtn, paintLock)
+	lockBtn.MouseButton1Click:Connect(function()
+		aspectLocked = not aspectLocked
+		paintLock()
+	end)
+	ui.addTooltip(lockBtn, "Aspect lock: when on, resizing the frame or typing a size keeps the current ratio.")
+
+	local sizeBtn = ui.makeMenuButton("Size", bar, { width = 58, height = 24, size = 12 })
+	sizeBtn.LayoutOrder = nextOrder()
+	sizeBtn.MouseButton1Click:Connect(function()
+		local entries = {}
+		for _, s in SIZE_OPTIONS do
+			table.insert(entries, {
+				label = tostring(s) .. " px",
+				checked = math.max(state.iconWidth, state.iconHeight) == s,
+				onClick = function()
+					local ar = state.iconWidth / state.iconHeight
+					if ar >= 1 then
+						state.iconWidth = s
+						state.iconHeight = clampSize(s / ar)
+					else
+						state.iconHeight = s
+						state.iconWidth = clampSize(s * ar)
+					end
+					ctx.reaspectRect()
+					api.syncSizeBoxes()
+				end,
+			})
+		end
+		ui.openMenu(sizeBtn, entries, 110)
+	end)
+	ui.addTooltip(sizeBtn, "Output resolution (long side). The short side follows the frame's ratio.")
+
+	divider()
+
+	-- (The background cluster is gone: transparent capture is the only model
+	-- mode now — Whole view was already opaque — so there is nothing to pick.)
+
+	-- ------------------------------------------------------------------
+	-- Cluster: views (recipes + fit) — Model mode only
+
+	local viewBtn = ui.makeMenuButton("View", bar, { width = 60, height = 24, size = 12 })
+	viewBtn.LayoutOrder = nextOrder()
+	viewBtn.MouseButton1Click:Connect(function()
+		local entries = {
+			{ label = "Fit to frame", onClick = function() deps.fitToFrame() end },
+		}
+		for _, r in rig.RECIPES do
+			local name, yaw, pitch, roll = r[1], r[2], r[3], r[4]
+			table.insert(entries, {
+				label = name,
+				onClick = function() deps.applyRecipe(name, yaw, pitch, roll) end,
+			})
+		end
+		ui.openMenu(viewBtn, entries, 120)
+	end)
+
+	-- ------------------------------------------------------------------
+	-- Cluster: fine-tune flyout
+
+	local tuneBtn = ui.makeGlyphButton("⚙", bar, { size = 24, glyphSize = 15, variant = "solid" })
+	tuneBtn.LayoutOrder = nextOrder()
+	ui.addTooltip(tuneBtn, "Fine-tune camera: numeric FOV, angles, distance, pan, and the framing pivot.")
+
+	local flyout = Instance.new("Frame")
+	flyout.BorderSizePixel = 0
+	flyout.Size = UDim2.fromOffset(250, 0)
+	flyout.AutomaticSize = Enum.AutomaticSize.Y
+	flyout.ZIndex = 25
+	flyout.Visible = false
+	Theme.mark(flyout, "titlebarBg")
+	ui.corner(flyout, 4)
+	ui.themedStroke(flyout, "border")
+	flyout.Parent = ctx.root
+	ui.padding(flyout, 10, 8, 10, 8)
+	ui.vlist(flyout, 2)
+
+	do
+		local R = rig.RANGES
+		local title = ui.makeLabel("Fine-tune", flyout, { size = 12, weight = Enum.FontWeight.SemiBold, role = "subText" })
+		title.LayoutOrder = 0
+		local defs = {
+			{ key = "fov", label = "FOV", min = R.fovMin, max = R.fovMax, order = 1,
+				apply = function(v) rig.gestureFov(v) end },
+			{ key = "orbitYaw", label = "Yaw", min = R.yawMin, max = R.yawMax, order = 2,
+				apply = function(v) rig.gestureOrbit(v, state.orbitPitch) end },
+			{ key = "orbitPitch", label = "Pitch", min = R.pitchMin, max = R.pitchMax, order = 3,
+				apply = function(v) rig.gestureOrbit(state.orbitYaw, v) end },
+			{ key = "orbitRoll", label = "Roll", min = R.rollMin, max = R.rollMax, order = 4,
+				apply = function(v)
+					state.orbitRoll = v
+					rig.applyOrbit()
+				end },
+			{ key = "orbitDistance", label = "Distance", min = R.distMin, max = R.distMax, order = 5,
+				apply = function(v) rig.gestureDistance(v) end },
+			{ key = "panX", label = "Pan X", min = R.panMin, max = R.panMax, order = 6,
+				apply = function(v) rig.gesturePan(v, state.panY) end },
+			{ key = "panY", label = "Pan Y", min = R.panMin, max = R.panMax, order = 7,
+				apply = function(v) rig.gesturePan(state.panX, v) end },
+		}
+		controls.tune = {}
+		for _, def in defs do
+			local slider = ui.makeSlider(flyout, {
+				label = def.label,
+				min = def.min,
+				max = def.max,
+				default = state[def.key],
+				onChange = function(v)
+					if ctx.busy then return end
+					def.apply(v)
+				end,
+			})
+			slider.frame.LayoutOrder = def.order
+			controls.tune[def.key] = slider
+		end
+
+		-- Framing pivot (centerMode). "Picked part" adopts the currently
+		-- selected BasePart; with none picked, framing falls back to Model.
+		local pivotRow = ui.makeDropdown(flyout, {
+			label = "Pivot",
+			options = { "Model bounds", "PrimaryPart", "Picked part" },
+			default = if state.centerMode == "PrimaryPart" then "PrimaryPart"
+				elseif state.centerMode == "Custom" then "Picked part"
+				else "Model bounds",
+			onChange = function(v)
+				deps.setPivot(
+					if v == "PrimaryPart" then "PrimaryPart"
+					elseif v == "Picked part" then "Custom"
+					else "Model"
+				)
+			end,
+		})
+		pivotRow.frame.LayoutOrder = 8
+		controls.pivot = pivotRow
+	end
+
+	tuneBtn.MouseButton1Click:Connect(function()
+		flyout.Visible = not flyout.Visible
+		if flyout.Visible then
+			api.refreshControls()
+		end
+	end)
+
+	-- ------------------------------------------------------------------
+	-- Cluster: presets menu
+
+	local presetsBtn = ui.makeMenuButton("Presets", bar, { width = 78, height = 24, size = 12 })
+	presetsBtn.LayoutOrder = nextOrder()
+	presetsBtn.MouseButton1Click:Connect(function()
+		local entries = {}
+		local names = deps.getPresetNames()
+		if #names == 0 then
+			table.insert(entries, { label = "No saved presets yet", disabled = true })
+		end
+		for _, name in names do
+			table.insert(entries, {
+				label = name,
+				onClick = function() deps.applyPresetByName(name) end,
+			})
+		end
+		table.insert(entries, { label = "———", disabled = true })
+		table.insert(entries, { label = "Save current setup", onClick = function()
+			deps.saveCurrentPreset()
+		end })
+		if #names > 0 then
+			-- Second-level menu: the dock's preset panel is gone, so deletion
+			-- must live here too.
+			table.insert(entries, { label = "Delete a preset…", onClick = function()
+				local delEntries = {}
+				for _, name in deps.getPresetNames() do
+					table.insert(delEntries, {
+						label = name,
+						danger = true,
+						onClick = function() deps.deletePresetByName(name) end,
+					})
+				end
+				ui.openMenu(presetsBtn, delEntries, 170)
+			end })
+		end
+		table.insert(entries, { label = "Batch export…", onClick = function()
+			deps.openBatch()
+		end })
+		ui.openMenu(presetsBtn, entries, 170)
+	end)
+
+	divider()
+
+	-- ------------------------------------------------------------------
+	-- Capture
+
+	local captureBtn = ui.makeButton("Capture", bar, {
+		width = 104, height = 26, size = 13, variant = "primary", weight = Enum.FontWeight.Bold,
+	})
+	captureBtn.LayoutOrder = nextOrder()
+	local captureIcon = ui.addButtonIcon(captureBtn, "camera", { size = 14, role = "imageAccentText" })
+	captureBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		deps.requestCapture()
+	end)
+
+	-- ------------------------------------------------------------------
+	-- Bar-level behaviors
+
+	function api.setBusy(busy: boolean)
+		captureBtn.Text = if busy then "Capturing…" else "Capture"
+		captureBtn.AutoButtonColor = not busy
+		local t = Theme.get()
+		captureBtn.BackgroundColor3 = if busy then t.button else t.accent
+		captureBtn.TextColor3 = if busy then t.dimText else t.accentText
+		captureIcon.ImageColor3 = if busy then t.dimText else t.accentText
+		if busy then
+			flyout.Visible = false
+			ui.closeMenus()
+		end
+	end
+
+	-- Silent resync of every control that mirrors state.
+	function api.refreshControls()
+		controls.mode.setValue(if state.captureSource == "Whole view" then "Whole view" else "Model")
+		api.syncSizeBoxes()
+		for key, slider in controls.tune do
+			slider.setValue(state[key])
+		end
+		controls.pivot.setValue(
+			if state.centerMode == "PrimaryPart" then "PrimaryPart"
+			elseif state.centerMode == "Custom" then "Picked part"
+			else "Model bounds"
+		)
+	end
+
+	-- Mode-dependent visibility + full resync.
+	function api.refreshAll()
+		local scene = ctx.isScene()
+		viewBtn.Visible = not scene
+		tuneBtn.Visible = not scene
+		if scene then
+			flyout.Visible = false
+		end
+		api.refreshControls()
+	end
+
+	-- Called every frame from the HUD layout pass.
+	function api.layout(vp: Vector2)
+		bar.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, vp.Y - 10)
+		local w = bar.AbsoluteSize.X / math.max(barScale.Scale, 0.01)
+		local scale = 1
+		if w > 0 and vp.X - 16 < w then
+			scale = math.max(0.6, (vp.X - 16) / w)
+		end
+		if math.abs(barScale.Scale - scale) > 0.01 then
+			barScale.Scale = scale
+		end
+		statusLabel.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, vp.Y - 10 - BAR_H - 8)
+		if flyout.Visible then
+			local barPos = bar.AbsolutePosition - ctx.root.AbsolutePosition
+			flyout.Position = UDim2.fromOffset(
+				math.clamp(barPos.X + bar.AbsoluteSize.X - 250, 4, math.max(4, vp.X - 258)),
+				math.max(4, barPos.Y - flyout.AbsoluteSize.Y - 8)
+			)
+		end
+	end
+
+	return api
+end
+
+return HudActionBar

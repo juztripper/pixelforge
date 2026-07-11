@@ -1,473 +1,1156 @@
--- UI primitive builders: small, stateless functions that return ready-to-use
--- Instances. `makeSlider` needs the plugin's DockWidgetPluginGui to track the
--- mouse during drag (UserInputService.InputChanged does not fire over plugin
--- GUIs), so all consumers go through `UI.bind(widget)` once and then use the
--- bound table from then on.
+--!nocheck
+-- PixelForge v2 component kit. Imperative (no React), Studio-native, live-themed
+-- through Theme.luau role marks.
+--
+-- Contracts preserved from the v1 kit (hard-won Studio plugin knowledge):
+--  * Every stateful control returns { setValue(v, fireChange?), getValue, frame }
+--    and only fires onChange when explicitly asked — controllers can resync UI
+--    from state without feedback loops.
+--  * Drags inside a DockWidgetPluginGui poll RunService.Heartbeat +
+--    host:GetRelativeMousePosition(), because UserInputService.InputChanged
+--    does NOT fire over plugin dock GUIs. Drag stop listens on multiple
+--    sources (UIS.InputEnded + the hit target's InputEnded) — not all fire
+--    reliably in dock context. In CoreGui ScreenGuis the same poll works with
+--    UserInputService:GetMouseLocation() minus the topbar inset.
+--  * Popups (menus, tooltips) parent to the GUI ROOT to escape
+--    ClipsDescendants, then tie their lifetime to the owner's .Destroying so
+--    rebuilt rows never orphan floating UI.
+--
+-- Binding: UI.bind(host, rootFrame?) returns the kit bound to a PluginGui
+-- (dock) or a ScreenGui (CoreGui overlay); the binding decides how the mouse
+-- is read and where popups live.
 
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 
-local function corner(parent: Instance, radius: number?)
+local Theme = require(script.Parent.Theme)
+local Icons = require(script.Parent.Icons)
+
+local UI = {}
+
+UI.makeIcon = Icons.make
+UI.setIcon = Icons.set
+UI.ICONS = Icons.IDS
+
+-- ---------------------------------------------------------------------------
+-- Primitives
+
+local function corner(parent: Instance, radius: number?): UICorner
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius or 4)
+	c.CornerRadius = UDim.new(0, radius or 2)
 	c.Parent = parent
 	return c
 end
 
-local function stroke(parent: Instance, color: Color3, thickness: number?)
+local function stroke(parent: Instance, color: Color3, thickness: number?): UIStroke
 	local s = Instance.new("UIStroke")
 	s.Color = color
 	s.Thickness = thickness or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	s.Parent = parent
 	return s
 end
 
-local function makeLabel(text: string, parent: Instance, opts: { color: Color3?, font: Enum.Font?, size: number? }?)
-	opts = opts or {}
-	local l = Instance.new("TextLabel")
-	l.BackgroundTransparency = 1
-	l.TextColor3 = (opts :: any).color or Color3.fromRGB(220, 220, 220)
-	l.Font = (opts :: any).font or Enum.Font.Gotham
-	l.TextSize = (opts :: any).size or 14
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.TextYAlignment = Enum.TextYAlignment.Center
-	l.Text = text
-	l.Size = UDim2.new(1, 0, 0, 22)
+-- Themed stroke: painted now and on every theme flip.
+local function themedStroke(parent: Instance, role: string?, thickness: number?): UIStroke
+	local s = stroke(parent, Theme.get().border, thickness)
+	Theme.mark(s, role or "border")
+	return s
+end
+
+local function applyFont(textObject: Instance, weight: Enum.FontWeight?)
+	textObject.Font = Enum.Font.SourceSans
+	pcall(function()
+		textObject.FontFace = Font.fromName("SourceSansPro", weight or Enum.FontWeight.Regular, Enum.FontStyle.Normal)
+	end)
+end
+
+-- Re-assert a computed color on theme flips, tied to the instance lifetime.
+local function onTheme(instance: Instance, paint: () -> ())
+	paint()
+	local un = Theme.onChanged(function()
+		if instance.Parent then
+			paint()
+		end
+	end)
+	instance.Destroying:Connect(un)
+end
+
+local function padding(parent: Instance, l: number, t: number?, r: number?, b: number?): UIPadding
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l)
+	p.PaddingRight = UDim.new(0, r or l)
+	p.PaddingTop = UDim.new(0, t or l)
+	p.PaddingBottom = UDim.new(0, b or t or l)
+	p.Parent = parent
+	return p
+end
+
+local function vlist(parent: Instance, gap: number?): UIListLayout
+	local l = Instance.new("UIListLayout")
+	l.FillDirection = Enum.FillDirection.Vertical
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Padding = UDim.new(0, gap or 6)
 	l.Parent = parent
 	return l
 end
 
-local function makeButton(text: string, parent: Instance, color: Color3?)
+local function hlist(parent: Instance, gap: number?, verticalCenter: boolean?): UIListLayout
+	local l = Instance.new("UIListLayout")
+	l.FillDirection = Enum.FillDirection.Horizontal
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Padding = UDim.new(0, gap or 6)
+	if verticalCenter ~= false then
+		l.VerticalAlignment = Enum.VerticalAlignment.Center
+	end
+	l.Parent = parent
+	return l
+end
+
+UI.corner = corner
+UI.stroke = stroke
+UI.themedStroke = themedStroke
+UI.applyFont = applyFont
+UI.onTheme = onTheme
+UI.padding = padding
+UI.vlist = vlist
+UI.hlist = hlist
+
+-- Live token access for one-off reads (returns the CURRENT table; re-read
+-- after theme flips rather than caching colors).
+function UI.tokens()
+	return Theme.get()
+end
+
+-- Legacy-shaped live proxy: transitional modules read ui.theme.main / .text /
+-- etc. The metamethod resolves against live tokens so those sites re-theme.
+UI.theme = setmetatable({}, {
+	__index = function(_, k)
+		local t = Theme.get()
+		local map = {
+			main = t.main,
+			title = t.titlebar,
+			header = t.header,
+			border = t.border,
+			separator = t.separator,
+			button = t.button,
+			buttonHover = t.buttonHover,
+			buttonPressed = t.buttonPressed,
+			buttonBorder = t.buttonBorder,
+			buttonText = t.buttonText,
+			text = t.text,
+			subText = t.subText,
+			dimText = t.dimText,
+			input = t.input,
+			inputBorder = t.inputBorder,
+			selected = t.selected,
+			link = t.link,
+			error = t.error,
+			warning = t.warning,
+			success = t.success,
+			surface = t.surface,
+			accent = t.accent,
+			accentText = t.accentText,
+		}
+		return map[k]
+	end,
+})
+
+-- ---------------------------------------------------------------------------
+-- Text
+
+-- opts: { size?, weight?, role? ("text"|"subText"|"dimText"|...), wrap?, mono?,
+--         xAlign?, height?, autoHeight? }
+local function makeLabel(text: string, parent: Instance, opts): TextLabel
+	opts = opts or {}
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextSize = opts.size or 13
+	l.TextXAlignment = opts.xAlign or Enum.TextXAlignment.Left
+	l.TextTruncate = if opts.wrap then Enum.TextTruncate.None else Enum.TextTruncate.AtEnd
+	l.TextWrapped = opts.wrap == true
+	if opts.autoHeight then
+		l.AutomaticSize = Enum.AutomaticSize.Y
+		l.Size = UDim2.new(1, 0, 0, 0)
+	else
+		l.Size = UDim2.new(1, 0, 0, opts.height or 18)
+	end
+	if opts.mono then
+		l.Font = Enum.Font.Code
+	else
+		applyFont(l, opts.weight)
+	end
+	Theme.mark(l, opts.role or "text")
+	l.Parent = parent
+	return l
+end
+
+UI.makeLabel = makeLabel
+
+-- ---------------------------------------------------------------------------
+-- Buttons
+
+-- variant: "default" | "primary" | "danger" | "ghost"
+-- opts: { variant?, size?, height?, width?, weight? }
+local function makeButton(text: string, parent: Instance, opts): TextButton
+	opts = opts or {}
+	local variant = opts.variant or "default"
 	local b = Instance.new("TextButton")
-	b.BackgroundColor3 = color or Color3.fromRGB(60, 62, 75)
-	b.BorderSizePixel = 0
-	b.TextColor3 = Color3.fromRGB(240, 240, 240)
-	b.Font = Enum.Font.GothamMedium
-	b.TextSize = 14
 	b.Text = text
-	b.Size = UDim2.new(1, 0, 0, 32)
+	b.TextSize = opts.size or 13
 	b.AutoButtonColor = true
-	corner(b, 4)
+	b.BorderSizePixel = 0
+	b.Size = if opts.width
+		then UDim2.new(0, opts.width, 0, opts.height or 26)
+		else UDim2.new(1, 0, 0, opts.height or 26)
+	applyFont(b, opts.weight or Enum.FontWeight.SemiBold)
+	corner(b, 2)
+	if variant == "primary" then
+		Theme.mark(b, "accentBg")
+		onTheme(b, function()
+			b.TextColor3 = Theme.get().accentText
+		end)
+	elseif variant == "danger" then
+		Theme.mark(b, "buttonBg")
+		onTheme(b, function()
+			b.TextColor3 = Theme.get().error
+		end)
+		themedStroke(b, "buttonBorder")
+	elseif variant == "ghost" then
+		b.BackgroundTransparency = 1
+		Theme.mark(b, "subText")
+	else
+		Theme.mark(b, "buttonBg")
+		onTheme(b, function()
+			b.TextColor3 = Theme.get().buttonText
+		end)
+		themedStroke(b, "buttonBorder")
+	end
 	b.Parent = parent
 	return b
 end
 
--- Lightweight hover help for controls whose purpose is not obvious from their
--- label alone. The tooltip stays local to the control so it works in every
--- DockWidget without another global overlay or lifecycle dependency.
-local function addTooltip(target: GuiObject, text: string)
-	local tip = Instance.new("TextLabel")
-	tip.Name = "Tooltip"
-	tip.Visible = false
-	tip.Active = false
-	tip.BackgroundColor3 = Color3.fromRGB(18, 20, 25)
-	tip.BackgroundTransparency = 0.04
-	tip.BorderSizePixel = 0
-	tip.TextColor3 = Color3.fromRGB(235, 235, 242)
-	tip.Font = Enum.Font.Gotham
-	tip.TextSize = 11
-	tip.TextWrapped = true
-	tip.TextXAlignment = Enum.TextXAlignment.Left
-	tip.TextYAlignment = Enum.TextYAlignment.Top
-	tip.AnchorPoint = Vector2.new(0.5, 0)
-	tip.Position = UDim2.new(0.5, 0, 1, 6)
-	tip.Size = UDim2.new(0, 220, 0, 0)
-	tip.AutomaticSize = Enum.AutomaticSize.Y
-	tip.ZIndex = 100
-	corner(tip, 4)
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 7)
-	pad.PaddingBottom = UDim.new(0, 7)
-	pad.PaddingLeft = UDim.new(0, 8)
-	pad.PaddingRight = UDim.new(0, 8)
-	pad.Parent = tip
-	tip.Parent = target
-	target.MouseEnter:Connect(function() tip.Visible = true end)
-	target.MouseLeave:Connect(function() tip.Visible = false end)
-	return tip
+UI.makeButton = makeButton
+
+-- Glyph → Icons.luau name. Call sites keep passing the text glyph; the kit
+-- upgrades any it recognizes to the image asset (font symbols render
+-- inconsistently across platforms/DPI).
+local GLYPH_ICONS = {
+	["✕"] = "close",
+	["⋯"] = "kebab",
+	["⚙"] = "gear",
+	["✓"] = "check",
+	["▾"] = "chevronDown",
+	["▸"] = "chevronRight",
+	["‹"] = "chevronLeft",
+	["ⓘ"] = "info",
+}
+
+-- Small square button carrying a glyph (✕ ⋯ ▸ ▾ ⓘ …). Known glyphs render as
+-- tinted icon images; unknown ones fall back to text.
+-- opts: { size?=22, glyphSize?, variant? ("ghost" default) }
+local function makeGlyphButton(glyph: string, parent: Instance, opts): TextButton
+	opts = opts or {}
+	local size = opts.size or 22
+	local ghost = (opts.variant or "ghost") == "ghost"
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(size, size)
+	b.AutoButtonColor = true
+	b.BorderSizePixel = 0
+	applyFont(b, Enum.FontWeight.SemiBold)
+	local iconName = GLYPH_ICONS[glyph]
+	if iconName then
+		b.Text = ""
+		local img = Icons.make(iconName, b, {
+			size = opts.glyphSize or 12,
+			role = if ghost then "imageSubText" else "imageButtonText",
+		})
+		img.AnchorPoint = Vector2.new(0.5, 0.5)
+		img.Position = UDim2.fromScale(0.5, 0.5)
+	else
+		b.Text = glyph
+		b.TextSize = opts.glyphSize or 14
+	end
+	if ghost then
+		b.BackgroundTransparency = 1
+		Theme.mark(b, "subText")
+	else
+		Theme.mark(b, "buttonBg")
+		onTheme(b, function()
+			b.TextColor3 = Theme.get().buttonText
+		end)
+		themedStroke(b, "buttonBorder")
+		corner(b, 2)
+	end
+	b.Parent = parent
+	return b
 end
 
--- Decorate a button with an icon glyph on the left edge. UIPadding pushes the
--- button's text right so it doesn't overlap the icon (text remains centered
--- inside the padded area). The icon itself is a child of the button so it
--- inherits the same padding; we cancel that with a negative X offset so the
--- icon still sits at the button's true left edge.
-local function addLeftIcon(button: GuiButton, assetId: string, opts: { size: number?, color: Color3?, leftInset: number?, gap: number? }?)
+UI.makeGlyphButton = makeGlyphButton
+
+-- Tinted icon at the left edge of a kit text button; the text is padded right
+-- of it so icon + label read as one composition.
+-- opts: { size?=13, role? (default follows the button's variant text color),
+--         pad?=8 }
+local function addButtonIcon(btn: TextButton, name: string, opts): ImageLabel
 	opts = opts or {}
-	local size = (opts :: any).size or 16
-	local inset = (opts :: any).leftInset or 8
-	local gap = (opts :: any).gap or 6
-	local padLeft = inset + size + gap
-
-	local pad = Instance.new("UIPadding")
-	pad.PaddingLeft = UDim.new(0, padLeft)
-	pad.Parent = button
-
-	local img = Instance.new("ImageLabel")
-	img.BackgroundTransparency = 1
-	img.Image = "rbxassetid://" .. assetId
-	img.ImageColor3 = (opts :: any).color or Color3.fromRGB(240, 240, 240)
-	img.Size = UDim2.fromOffset(size, size)
+	local size = opts.size or 13
+	local pad = opts.pad or 8
+	local img = Icons.make(name, btn, { size = size, role = opts.role or "imageButtonText" })
 	img.AnchorPoint = Vector2.new(0, 0.5)
-	img.Position = UDim2.new(0, inset - padLeft, 0.5, 0)
-	img.ZIndex = button.ZIndex + 1
-	img.Parent = button
+	-- The padding below shifts children too, so pull the icon back left by the
+	-- padding amount: it must hug the button edge while only the TEXT centers
+	-- in the remaining region (otherwise icon and text collide).
+	img.Position = UDim2.new(0, -size, 0.5, 0)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, pad + size)
+	p.Parent = btn
 	return img
 end
 
-local function makeTextBox(default: string, parent: Instance, width: number?)
-	local tb = Instance.new("TextBox")
-	tb.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	tb.BorderSizePixel = 0
-	tb.TextColor3 = Color3.fromRGB(240, 240, 240)
-	tb.Font = Enum.Font.Code
-	tb.TextSize = 14
-	tb.Text = default
-	tb.ClearTextOnFocus = false
-	tb.Size = UDim2.new(0, width or 60, 0, 26)
-	corner(tb, 4)
-	tb.Parent = parent
-	return tb
+UI.addButtonIcon = addButtonIcon
+
+-- Kit button that opens a menu: chevron-down icon docked at the right edge.
+local function makeMenuButton(text: string, parent: Instance, opts): TextButton
+	local b = makeButton(text, parent, opts)
+	local arrow = Icons.make("chevronDown", b, { size = 9, role = "imageButtonText" })
+	arrow.AnchorPoint = Vector2.new(1, 0.5)
+	-- PaddingRight shifts children left too; push the arrow back out so it
+	-- docks near the edge, clear of the text-centering region.
+	arrow.Position = UDim2.new(1, 11, 0.5, 0)
+	local p = Instance.new("UIPadding")
+	p.PaddingRight = UDim.new(0, 18)
+	p.Parent = b
+	return b
 end
 
-local function makeSection(title: string, parent: Instance, order: number)
-	local frame = Instance.new("Frame")
-	frame.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
-	frame.BorderSizePixel = 0
-	frame.Size = UDim2.new(1, 0, 0, 0)
-	frame.AutomaticSize = Enum.AutomaticSize.Y
-	frame.LayoutOrder = order
-	corner(frame, 6)
-	stroke(frame, Color3.fromRGB(55, 57, 68), 1)
+UI.makeMenuButton = makeMenuButton
 
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 10)
-	pad.PaddingBottom = UDim.new(0, 10)
-	pad.PaddingLeft = UDim.new(0, 12)
-	pad.PaddingRight = UDim.new(0, 12)
-	pad.Parent = frame
+-- ---------------------------------------------------------------------------
+-- Inputs
 
-	local layout = Instance.new("UIListLayout")
-	layout.Padding = UDim.new(0, 8)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = frame
-
-	local header = Instance.new("TextLabel")
-	header.BackgroundTransparency = 1
-	header.TextColor3 = Color3.fromRGB(170, 180, 200)
-	header.Font = Enum.Font.GothamBold
-	header.TextSize = 12
-	header.TextXAlignment = Enum.TextXAlignment.Left
-	header.Text = title:upper()
-	header.Size = UDim2.new(1, 0, 0, 16)
-	header.LayoutOrder = -1
-	header.Parent = frame
-
-	frame.Parent = parent
-	return frame
+-- opts: { width?, height?, mono?, placeholder?, textSize?, clearOnFocus?, fullWidth? }
+local function makeTextBox(default: string, parent: Instance, opts): TextBox
+	opts = opts or {}
+	local t = Instance.new("TextBox")
+	t.Text = default or ""
+	t.PlaceholderText = opts.placeholder or ""
+	t.TextSize = opts.textSize or 13
+	t.ClearTextOnFocus = opts.clearOnFocus == true
+	t.Size = if opts.fullWidth
+		then UDim2.new(1, 0, 0, opts.height or 24)
+		else UDim2.new(0, opts.width or 60, 0, opts.height or 24)
+	t.BorderSizePixel = 0
+	t.TextXAlignment = Enum.TextXAlignment.Left
+	t.TextTruncate = Enum.TextTruncate.AtEnd
+	if opts.mono ~= false then
+		t.Font = Enum.Font.Code
+	else
+		applyFont(t)
+	end
+	Theme.mark(t, "inputBg")
+	onTheme(t, function()
+		t.TextColor3 = Theme.get().text
+		t.PlaceholderColor3 = Theme.get().dimText
+	end)
+	padding(t, 6, 2, 6, 2)
+	corner(t, 2)
+	themedStroke(t, "inputBorder")
+	t.Parent = parent
+	return t
 end
 
--- Horizontal slider control. Returns { setValue, getValue, frame }.
--- If `step` is set, ± buttons appear flanking the value for precise nudging.
--- `step` may be a function — evaluated per click so it can depend on state
--- (e.g. yaw/pitch step that scales with FOV).
-local function makeSliderImpl(widget: PluginGui, parent: Instance, opts: {
-	label: string,
-	min: number,
-	max: number,
-	default: number,
-	suffix: string?,
-	format: ((number) -> string)?,
-	step: (number | (() -> number))?,
-	onChange: ((number) -> ())?,
-})
-	local row = Instance.new("Frame")
+UI.makeTextBox = makeTextBox
+
+-- Numeric entry box. onCommit(n) fires on FocusLost with a validated number.
+-- opts: { width?, min?, max?, integer?, onCommit? }
+local function makeNumberBox(default: number, parent: Instance, opts)
+	opts = opts or {}
+	local box = makeTextBox(tostring(default), parent, { width = opts.width or 52 })
+	box.TextXAlignment = Enum.TextXAlignment.Center
+	local current = default
+	box.FocusLost:Connect(function()
+		local n = tonumber((box.Text:gsub("[^%d%+%-%.]", "")))
+		if n then
+			if opts.min then
+				n = math.max(opts.min, n)
+			end
+			if opts.max then
+				n = math.min(opts.max, n)
+			end
+			if opts.integer ~= false then
+				n = math.floor(n + 0.5)
+			end
+			current = n
+			box.Text = tostring(n)
+			if opts.onCommit then
+				opts.onCommit(n)
+			end
+		else
+			box.Text = tostring(current)
+		end
+	end)
+	return {
+		box = box,
+		getValue = function()
+			return current
+		end,
+		setValue = function(v, fireChange)
+			current = v
+			box.Text = tostring(v)
+			if fireChange and opts.onCommit then
+				opts.onCommit(v)
+			end
+		end,
+	}
+end
+
+UI.makeNumberBox = makeNumberBox
+
+-- Checkbox row. opts: { label, default, onChange? }
+local function makeCheckbox(parent: Instance, opts)
+	opts = opts or {}
+	local row = Instance.new("TextButton")
+	row.Text = ""
 	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 42)
+	row.Size = UDim2.new(1, 0, 0, 22)
 	row.Parent = parent
 
-	local lbl = Instance.new("TextLabel")
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.Gotham
-	lbl.TextSize = 13
-	lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = opts.label
-	lbl.Size = UDim2.new(0.45, 0, 0, 18)
-	lbl.Parent = row
+	local box = Instance.new("Frame")
+	box.Size = UDim2.fromOffset(15, 15)
+	box.Position = UDim2.new(0, 0, 0.5, 0)
+	box.AnchorPoint = Vector2.new(0, 0.5)
+	box.BorderSizePixel = 0
+	corner(box, 2)
+	local boxStroke = stroke(box, Theme.get().inputBorder)
+	box.Parent = row
 
-	-- Right-anchored container holding optional [-], value text, optional [+].
-	local valueGroup = Instance.new("Frame")
-	valueGroup.BackgroundTransparency = 1
-	valueGroup.AnchorPoint = Vector2.new(1, 0)
-	valueGroup.Position = UDim2.new(1, 0, 0, 0)
-	valueGroup.Size = UDim2.new(0.55, 0, 0, 18)
-	valueGroup.Parent = row
-	local valueList = Instance.new("UIListLayout")
-	valueList.FillDirection = Enum.FillDirection.Horizontal
-	valueList.HorizontalAlignment = Enum.HorizontalAlignment.Right
-	valueList.VerticalAlignment = Enum.VerticalAlignment.Center
-	valueList.Padding = UDim.new(0, 4)
-	valueList.SortOrder = Enum.SortOrder.LayoutOrder
-	valueList.Parent = valueGroup
+	local check = Icons.make("check", box, { size = 11, role = "imageAccentText" })
+	check.AnchorPoint = Vector2.new(0.5, 0.5)
+	-- +1px vertical bias: the check art's optical weight sits high, so true
+	-- centering reads as floating above the box's middle.
+	check.Position = UDim2.new(0.5, 0, 0.5, 1)
 
-	local valueText = Instance.new("TextLabel")
-	valueText.BackgroundTransparency = 1
-	valueText.Font = Enum.Font.Code
-	valueText.TextSize = 13
-	valueText.TextColor3 = Color3.fromRGB(230, 230, 240)
-	valueText.TextXAlignment = Enum.TextXAlignment.Right
-	valueText.AutomaticSize = Enum.AutomaticSize.X
-	valueText.Size = UDim2.new(0, 0, 1, 0)
-	valueText.LayoutOrder = 2
-	valueText.Parent = valueGroup
+	local label = makeLabel(opts.label or "", row, { size = 13 })
+	label.Position = UDim2.new(0, 22, 0, 0)
+	label.Size = UDim2.new(1, -22, 1, 0)
 
-	local track = Instance.new("Frame")
-	track.Active = true
-	track.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	track.BorderSizePixel = 0
-	track.Size = UDim2.new(1, 0, 0, 6)
-	track.Position = UDim2.new(0, 0, 0, 26)
-	corner(track, 3)
-	track.Parent = row
+	local value = opts.default == true
+	local function paint()
+		local t = Theme.get()
+		if value then
+			box.BackgroundColor3 = t.accent
+			boxStroke.Color = t.accent
+			check.Visible = true
+		else
+			box.BackgroundColor3 = t.input
+			boxStroke.Color = t.inputBorder
+			check.Visible = false
+		end
+	end
+	onTheme(row, paint)
 
-	-- Larger invisible hit area for easier clicking/dragging.
-	local hit = Instance.new("TextButton")
-	hit.Text = ""
-	hit.AutoButtonColor = false
-	hit.BackgroundTransparency = 1
-	hit.Size = UDim2.new(1, 0, 0, 24)
-	hit.Position = UDim2.new(0, 0, 0, 17)
-	hit.ZIndex = track.ZIndex
-	hit.Parent = row
+	local function setValue(v, fireChange)
+		value = v == true
+		paint()
+		if fireChange and opts.onChange then
+			opts.onChange(value)
+		end
+	end
+	row.MouseButton1Click:Connect(function()
+		setValue(not value, true)
+	end)
+	return {
+		setValue = setValue,
+		getValue = function()
+			return value
+		end,
+		frame = row,
+	}
+end
 
-	local fill = Instance.new("Frame")
-	fill.BackgroundColor3 = Color3.fromRGB(80, 130, 200)
-	fill.BorderSizePixel = 0
-	fill.Size = UDim2.new(0, 0, 1, 0)
-	corner(fill, 3)
-	fill.Parent = track
+UI.makeCheckbox = makeCheckbox
 
-	local thumb = Instance.new("TextButton")
-	thumb.Text = ""
-	thumb.AutoButtonColor = false
-	thumb.BackgroundColor3 = Color3.fromRGB(230, 230, 240)
-	thumb.BorderSizePixel = 0
-	thumb.Size = UDim2.new(0, 14, 0, 14)
-	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
-	thumb.Position = UDim2.new(0, 0, 0.5, 0)
-	corner(thumb, 7)
-	stroke(thumb, Color3.fromRGB(50, 50, 60), 1)
-	thumb.Parent = track
+-- Segmented control (2-4 options in one row of equal-width buttons).
+-- opts: { options: {string}, default, onChange?, height? }
+local function makeSegmented(parent: Instance, opts)
+	opts = opts or {}
+	local options = opts.options or {}
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, opts.height or 24)
+	row.BorderSizePixel = 0
+	Theme.mark(row, "inputBg")
+	corner(row, 2)
+	themedStroke(row, "inputBorder")
+	row.Parent = parent
+	padding(row, 2, 2, 2, 2)
+	hlist(row, 2)
 
-	local current = opts.default
-	local formatter = opts.format or function(v) return string.format("%d%s", math.floor(v + 0.5), opts.suffix or "") end
-
-	local function applyVisual(v: number)
-		local t = (v - opts.min) / (opts.max - opts.min)
-		t = math.clamp(t, 0, 1)
-		fill.Size = UDim2.new(t, 0, 1, 0)
-		thumb.Position = UDim2.new(t, 0, 0.5, 0)
-		valueText.Text = formatter(v)
+	local value = opts.default or options[1]
+	local buttons = {}
+	local function paint()
+		local t = Theme.get()
+		for name, b in buttons do
+			if name == value then
+				b.BackgroundTransparency = 0
+				b.BackgroundColor3 = t.accent
+				b.TextColor3 = t.accentText
+			else
+				b.BackgroundTransparency = 1
+				b.TextColor3 = t.subText
+			end
+		end
 	end
 
-	local function setValue(v: number, fireChange: boolean?)
-		v = math.clamp(v, opts.min, opts.max)
-		current = v
-		applyVisual(v)
-		if fireChange and opts.onChange then opts.onChange(v) end
+	local n = #options
+	for _, name in options do
+		local b = Instance.new("TextButton")
+		b.Text = name
+		b.TextSize = 12
+		b.AutoButtonColor = false
+		b.BorderSizePixel = 0
+		b.Size = UDim2.new(1 / n, -2, 1, 0)
+		applyFont(b, Enum.FontWeight.SemiBold)
+		corner(b, 2)
+		b.Parent = row
+		buttons[name] = b
+		b.MouseButton1Click:Connect(function()
+			if value ~= name then
+				value = name
+				paint()
+				if opts.onChange then
+					opts.onChange(value)
+				end
+			end
+		end)
 	end
-	applyVisual(current)
+	onTheme(row, paint)
 
-	if opts.step then
-		local function stepBtn(layoutOrder: number, text: string, direction: number)
-			local b = Instance.new("TextButton")
-			b.AutoButtonColor = false
-			b.Text = text
-			b.Font = Enum.Font.GothamBold
-			b.TextSize = 14
-			b.TextColor3 = Color3.fromRGB(230, 230, 240)
-			b.BackgroundColor3 = Color3.fromRGB(48, 50, 60)
-			b.BorderSizePixel = 0
-			b.Size = UDim2.new(0, 20, 0, 18)
-			b.LayoutOrder = layoutOrder
-			corner(b, 3)
-			b.Parent = valueGroup
-			b.MouseEnter:Connect(function() b.BackgroundColor3 = Color3.fromRGB(64, 66, 78) end)
-			b.MouseLeave:Connect(function() b.BackgroundColor3 = Color3.fromRGB(48, 50, 60) end)
-			b.MouseButton1Click:Connect(function()
-				local s = opts.step
-				local stepValue: number = if type(s) == "function" then s() else (s :: number)
-				setValue(current + direction * stepValue, true)
+	return {
+		frame = row,
+		getValue = function()
+			return value
+		end,
+		setValue = function(v, fireChange)
+			if buttons[v] then
+				value = v
+				paint()
+				if fireChange and opts.onChange then
+					opts.onChange(value)
+				end
+			end
+		end,
+	}
+end
+
+UI.makeSegmented = makeSegmented
+
+-- ---------------------------------------------------------------------------
+-- Panels
+
+-- Card-style section: bordered surface with an optional title row and a
+-- content frame using a vertical list. Returns { frame, content, titleRow,
+-- setCollapsed?, isCollapsed? }.
+-- opts: { title?, order?, collapsible?, startCollapsed?, onToggle?, gap?, pad? }
+local function makePanel(parent: Instance, opts)
+	opts = opts or {}
+	local card = Instance.new("Frame")
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.BorderSizePixel = 0
+	card.LayoutOrder = opts.order or 0
+	Theme.mark(card, "surfaceBg")
+	corner(card, 3)
+	themedStroke(card, "border")
+	card.Parent = parent
+
+	padding(card, opts.pad or 8)
+	vlist(card, opts.gap or 6)
+
+	local api = { frame = card }
+
+	local titleLabel = nil
+	if opts.title then
+		local titleRow = Instance.new("Frame")
+		titleRow.BackgroundTransparency = 1
+		titleRow.Size = UDim2.new(1, 0, 0, 20)
+		titleRow.LayoutOrder = -1
+		titleRow.Parent = card
+		api.titleRow = titleRow
+
+		if opts.collapsible then
+			local toggleBtn = Instance.new("TextButton")
+			toggleBtn.BackgroundTransparency = 1
+			toggleBtn.Size = UDim2.new(1, 0, 1, 0)
+			toggleBtn.Text = ""
+			toggleBtn.Parent = titleRow
+			local caret = Icons.make("chevronDown", toggleBtn, { size = 10, role = "imageSubText" })
+			caret.AnchorPoint = Vector2.new(0, 0.5)
+			caret.Position = UDim2.new(0, 0, 0.5, 0)
+			titleLabel = makeLabel(opts.title, toggleBtn, { size = 13, weight = Enum.FontWeight.SemiBold })
+			titleLabel.Position = UDim2.new(0, 16, 0, 0)
+			titleLabel.Size = UDim2.new(1, -16, 1, 0)
+			api._toggleBtn = toggleBtn
+			api._caret = caret
+		else
+			titleLabel = makeLabel(opts.title, titleRow, { size = 13, weight = Enum.FontWeight.SemiBold })
+			titleLabel.Size = UDim2.new(1, 0, 1, 0)
+		end
+	end
+
+	local content = Instance.new("Frame")
+	content.BackgroundTransparency = 1
+	content.AutomaticSize = Enum.AutomaticSize.Y
+	content.Size = UDim2.new(1, 0, 0, 0)
+	content.LayoutOrder = 0
+	content.Parent = card
+	vlist(content, opts.gap or 6)
+	api.content = content
+
+	if opts.collapsible and api._toggleBtn then
+		local collapsed = opts.startCollapsed == true
+		local function refresh()
+			content.Visible = not collapsed
+			Icons.set(api._caret, if collapsed then "chevronRight" else "chevronDown")
+		end
+		refresh()
+		api._toggleBtn.MouseButton1Click:Connect(function()
+			collapsed = not collapsed
+			refresh()
+			if opts.onToggle then
+				opts.onToggle(not collapsed)
+			end
+		end)
+		api.setCollapsed = function(v)
+			collapsed = v == true
+			refresh()
+		end
+		api.isCollapsed = function()
+			return collapsed
+		end
+	end
+
+	return api
+end
+
+UI.makePanel = makePanel
+
+-- Thin horizontal divider for list contexts.
+local function makeDivider(parent: Instance, order: number?): Frame
+	local d = Instance.new("Frame")
+	d.BorderSizePixel = 0
+	d.Size = UDim2.new(1, 0, 0, 1)
+	d.LayoutOrder = order or 0
+	Theme.mark(d, "headerBg")
+	d.Parent = parent
+	return d
+end
+
+UI.makeDivider = makeDivider
+
+-- Status pill: small label used for readiness states.
+-- setState(kind, text) with kind ∈ "success"|"info"|"warning"|"error"|"dim".
+local function makePill(parent: Instance)
+	local pill = Instance.new("TextLabel")
+	pill.AutomaticSize = Enum.AutomaticSize.X
+	pill.Size = UDim2.new(0, 0, 0, 18)
+	pill.BackgroundTransparency = 1
+	pill.TextSize = 11
+	pill.Text = ""
+	applyFont(pill, Enum.FontWeight.SemiBold)
+	pill.Parent = parent
+	local kind = "dim"
+	local function paint()
+		local t = Theme.get()
+		local map = { success = t.success, info = t.link, warning = t.warning, error = t.error, dim = t.dimText }
+		pill.TextColor3 = map[kind] or t.dimText
+	end
+	onTheme(pill, paint)
+	return {
+		label = pill,
+		setState = function(k, text)
+			kind = k
+			pill.Text = text
+			paint()
+		end,
+	}
+end
+
+UI.makePill = makePill
+
+-- ---------------------------------------------------------------------------
+-- Host-bound kit: mouse reading, popups, tooltips, sliders, dropdowns.
+
+-- host: a PluginGui (dock widget) or a ScreenGui in CoreGui.
+-- rootFrame: the full-size Frame popups are parented to and clamped within.
+function UI.bind(host: Instance, rootFrame: GuiObject?)
+	local bound = setmetatable({}, { __index = UI })
+	local isPluginGui = host:IsA("PluginGui")
+
+	local function getMouse(): Vector2
+		if isPluginGui then
+			return host:GetRelativeMousePosition()
+		end
+		-- ScreenGui with IgnoreGuiInset=false: shift into gui space.
+		local inset = GuiService:GetGuiInset()
+		local m = UserInputService:GetMouseLocation()
+		return Vector2.new(m.X - inset.X, m.Y - inset.Y)
+	end
+	bound.getMouse = getMouse
+
+	local function popupRoot(): GuiObject?
+		if rootFrame then
+			return rootFrame
+		end
+		return host:FindFirstChildWhichIsA("Frame")
+	end
+
+	-- Forward-declared so tooltips can see menu state: a tooltip must never
+	-- appear over (or under) an open menu — hovering the anchor of an already
+	-- open dropdown kept popping its hint.
+	local activeMenuClose: (() -> ())? = nil
+	local activeTipHide: (() -> ())? = nil
+
+	-- Tooltip: appears below the target after a short hover; parented to the
+	-- root to escape clipping; destroyed with its owner.
+	function bound.addTooltip(target: GuiObject, text: string)
+		local tip: TextLabel? = nil
+		local hoverToken = 0
+		local function hide()
+			hoverToken += 1
+			if tip then
+				tip.Visible = false
+			end
+			if activeTipHide == hide then
+				activeTipHide = nil
+			end
+		end
+		target.MouseEnter:Connect(function()
+			hoverToken += 1
+			local token = hoverToken
+			task.delay(0.4, function()
+				if token ~= hoverToken then
+					return
+				end
+				if activeMenuClose then
+					return
+				end
+				local root = popupRoot()
+				if not root or not target.Parent then
+					return
+				end
+				if not tip then
+					tip = Instance.new("TextLabel")
+					tip.TextWrapped = true
+					tip.TextSize = 12
+					tip.TextXAlignment = Enum.TextXAlignment.Left
+					tip.AutomaticSize = Enum.AutomaticSize.Y
+					tip.Size = UDim2.fromOffset(220, 0)
+					tip.ZIndex = 300
+					tip.BorderSizePixel = 0
+					applyFont(tip)
+					Theme.mark(tip, "titlebarBg")
+					onTheme(tip, function()
+						if tip then
+							tip.TextColor3 = Theme.get().text
+						end
+					end)
+					padding(tip, 8, 6)
+					corner(tip, 3)
+					themedStroke(tip, "border")
+					tip.Text = text
+					tip.Parent = root
+					target.Destroying:Connect(function()
+						if tip then
+							tip:Destroy()
+							tip = nil
+						end
+					end)
+				end
+				local rootPos = root.AbsolutePosition
+				local pos = target.AbsolutePosition - rootPos
+				local x = math.clamp(pos.X, 4, math.max(4, root.AbsoluteSize.X - 228))
+				tip.Position = UDim2.fromOffset(x, pos.Y + target.AbsoluteSize.Y + 4)
+				tip.Visible = true
+				activeTipHide = hide
 			end)
-		end
-		stepBtn(1, "−", -1)
-		stepBtn(3, "+", 1)
+		end)
+		target.MouseLeave:Connect(hide)
+		target.Destroying:Connect(hide)
 	end
 
-	local dragging = false
-	local dragConn: RBXScriptConnection? = nil
-
-	local function updateFromMouse()
-		local size = track.AbsoluteSize
-		if size.X <= 0 then return end
-		-- widget-relative mouse position works inside plugin DockWidgets where
-		-- UserInputService.InputChanged does not fire over the plugin GUI.
-		local mouse = widget:GetRelativeMousePosition()
-		local t = math.clamp((mouse.X - track.AbsolutePosition.X) / size.X, 0, 1)
-		setValue(opts.min + (opts.max - opts.min) * t, true)
-	end
-
-	local function stopDrag()
-		dragging = false
-		if dragConn then
-			dragConn:Disconnect()
-			dragConn = nil
+	-- Generic floating menu. entries: { {label, onClick, danger?, disabled?, checked?} }
+	-- Only one menu open at a time per binding. (activeMenuClose is declared
+	-- above addTooltip so tooltips can suppress themselves while a menu is up.)
+	function bound.closeMenus()
+		if activeMenuClose then
+			local f = activeMenuClose
+			activeMenuClose = nil
+			f()
 		end
 	end
+	function bound.openMenu(anchor: GuiObject, entries, widthPx: number?)
+		bound.closeMenus()
+		if activeTipHide then
+			activeTipHide()
+		end
+		local root = popupRoot()
+		if not root then
+			return
+		end
+		local width = widthPx or 160
 
-	local function startDrag()
-		if dragging then return end
-		dragging = true
-		updateFromMouse()
-		dragConn = RunService.Heartbeat:Connect(function()
-			if not dragging then return end
-			updateFromMouse()
+		local catcher = Instance.new("TextButton")
+		catcher.Text = ""
+		catcher.BackgroundTransparency = 1
+		catcher.Size = UDim2.fromScale(1, 1)
+		catcher.ZIndex = 250
+		catcher.Parent = root
+
+		local menu = Instance.new("ScrollingFrame")
+		menu.ZIndex = 251
+		menu.BorderSizePixel = 0
+		menu.ScrollBarThickness = 4
+		menu.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		menu.CanvasSize = UDim2.new()
+		Theme.mark(menu, "titlebarBg")
+		corner(menu, 3)
+		themedStroke(menu, "border")
+		menu.Parent = root
+		vlist(menu, 0)
+		padding(menu, 2, 2, 2, 2)
+
+		-- Reserve a left icon column only when some entry is checked, so plain
+		-- action menus don't carry a dead gutter.
+		local hasChecks = false
+		for _, e in entries do
+			if e.checked then
+				hasChecks = true
+				break
+			end
+		end
+
+		local rowH = 24
+		local count = 0
+		for _, e in entries do
+			count += 1
+			local r = Instance.new("TextButton")
+			r.Text = e.label
+			r.TextXAlignment = Enum.TextXAlignment.Left
+			r.TextSize = 12
+			r.BorderSizePixel = 0
+			r.BackgroundTransparency = 1
+			r.AutoButtonColor = false
+			r.Size = UDim2.new(1, 0, 0, rowH)
+			r.ZIndex = 252
+			applyFont(r)
+			padding(r, if hasChecks then 26 else 8, 0, 8, 0)
+			if e.checked then
+				-- Negative offset draws inside the padding gutter.
+				local chk = Icons.make("check", r, { size = 11, role = "imageText", zindex = 252 })
+				chk.AnchorPoint = Vector2.new(0, 0.5)
+				chk.Position = UDim2.new(0, -18, 0.5, 0)
+			end
+			local t = Theme.get()
+			r.TextColor3 = if e.disabled then t.dimText elseif e.danger then t.error else t.text
+			r.Parent = menu
+			if not e.disabled then
+				r.MouseEnter:Connect(function()
+					r.BackgroundTransparency = 0
+					r.BackgroundColor3 = Theme.get().selected
+				end)
+				r.MouseLeave:Connect(function()
+					r.BackgroundTransparency = 1
+				end)
+				r.MouseButton1Click:Connect(function()
+					bound.closeMenus()
+					if e.onClick then
+						e.onClick()
+					end
+				end)
+			end
+		end
+
+		local menuH = math.min(count, 12) * rowH + 4
+		menu.Size = UDim2.fromOffset(width, menuH)
+
+		-- Position under the anchor, right-aligned; flip above when overflowing.
+		local rootPos = root.AbsolutePosition
+		local aPos = anchor.AbsolutePosition - rootPos
+		local x = math.clamp(aPos.X + anchor.AbsoluteSize.X - width, 4, math.max(4, root.AbsoluteSize.X - width - 4))
+		local y = aPos.Y + anchor.AbsoluteSize.Y + 2
+		if y + menuH > root.AbsoluteSize.Y - 4 then
+			y = math.max(4, aPos.Y - menuH - 2)
+		end
+		menu.Position = UDim2.fromOffset(x, y)
+
+		local function close()
+			if catcher then
+				catcher:Destroy()
+			end
+			if menu then
+				menu:Destroy()
+			end
+		end
+		activeMenuClose = close
+		catcher.MouseButton1Click:Connect(function()
+			bound.closeMenus()
+		end)
+		anchor.Destroying:Connect(function()
+			if activeMenuClose == close then
+				activeMenuClose = nil
+			end
+			close()
 		end)
 	end
 
-	hit.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			startDrag()
+	-- Dropdown: label? + value button opening a menu of options.
+	-- opts: { label?, options: {string} | () -> {string}, default, onChange?,
+	--         labelScale? }
+	function bound.makeDropdown(parent: Instance, opts)
+		opts = opts or {}
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 24)
+		row.Parent = parent
+
+		local labelScale = opts.labelScale or (opts.label and 0.4 or 0)
+		if opts.label then
+			local l = makeLabel(opts.label, row, { size = 13 })
+			l.Size = UDim2.new(labelScale, -4, 1, 0)
 		end
-	end)
-	thumb.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			startDrag()
+
+		local btn = Instance.new("TextButton")
+		btn.Text = ""
+		btn.AutoButtonColor = true
+		btn.BorderSizePixel = 0
+		btn.Position = UDim2.new(labelScale, 0, 0, 0)
+		btn.Size = UDim2.new(1 - labelScale, 0, 1, 0)
+		Theme.mark(btn, "inputBg")
+		corner(btn, 2)
+		themedStroke(btn, "inputBorder")
+		btn.Parent = row
+
+		local valueLabel = makeLabel(tostring(opts.default or ""), btn, { size = 12 })
+		valueLabel.Position = UDim2.new(0, 8, 0, 0)
+		valueLabel.Size = UDim2.new(1, -26, 1, 0)
+
+		local arrow = Icons.make("chevronDown", btn, { size = 9, role = "imageDimText" })
+		arrow.AnchorPoint = Vector2.new(1, 0.5)
+		arrow.Position = UDim2.new(1, -7, 0.5, 0)
+
+		local value = opts.default
+		local function setValue(v, fireChange)
+			value = v
+			valueLabel.Text = tostring(v)
+			if fireChange and opts.onChange then
+				opts.onChange(v)
+			end
 		end
-	end)
-	-- Stop on global MouseButton1 release. Listen on multiple sources because
-	-- in plugin DockWidget context not all of them fire reliably.
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			stopDrag()
-		end
-	end)
-	hit.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			stopDrag()
-		end
-	end)
-	thumb.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			stopDrag()
-		end
-	end)
-
-	return { setValue = setValue, getValue = function() return current end, frame = row }
-end
-
--- Cycle picker: a label + ◀ button + value text + ▶ button.
-local function makeCycle(parent: Instance, opts: {
-	label: string,
-	options: { string },
-	default: string,
-	onChange: ((string) -> ())?,
-})
-	local row = Instance.new("Frame")
-	row.BackgroundTransparency = 1
-	row.Size = UDim2.new(1, 0, 0, 30)
-	row.Parent = parent
-
-	local lbl = Instance.new("TextLabel")
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.Gotham
-	lbl.TextSize = 13
-	lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = opts.label
-	lbl.Size = UDim2.new(0, 90, 1, 0)
-	lbl.Parent = row
-
-	local prevBtn = Instance.new("TextButton")
-	prevBtn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-	prevBtn.BorderSizePixel = 0
-	prevBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-	prevBtn.Font = Enum.Font.GothamBold
-	prevBtn.TextSize = 14
-	prevBtn.Text = "◀"
-	prevBtn.Size = UDim2.new(0, 26, 0, 26)
-	prevBtn.Position = UDim2.new(0, 90, 0, 2)
-	corner(prevBtn, 4)
-	prevBtn.Parent = row
-
-	local valueText = Instance.new("TextLabel")
-	valueText.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	valueText.BorderSizePixel = 0
-	valueText.TextColor3 = Color3.fromRGB(240, 240, 240)
-	valueText.Font = Enum.Font.GothamMedium
-	valueText.TextSize = 14
-	valueText.Text = opts.default
-	valueText.Size = UDim2.new(1, -90 - 26 - 26 - 8, 0, 26)
-	valueText.Position = UDim2.new(0, 90 + 26 + 4, 0, 2)
-	corner(valueText, 4)
-	valueText.Parent = row
-
-	local nextBtn = Instance.new("TextButton")
-	nextBtn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-	nextBtn.BorderSizePixel = 0
-	nextBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-	nextBtn.Font = Enum.Font.GothamBold
-	nextBtn.TextSize = 14
-	nextBtn.Text = "▶"
-	nextBtn.Size = UDim2.new(0, 26, 0, 26)
-	nextBtn.Position = UDim2.new(1, -26, 0, 2)
-	corner(nextBtn, 4)
-	nextBtn.Parent = row
-
-	local current = opts.default
-	local function indexOf(v: string): number
-		for i, o in opts.options do if o == v then return i end end
-		return 1
+		btn.MouseButton1Click:Connect(function()
+			local options = if typeof(opts.options) == "function" then opts.options() else opts.options
+			local entries = {}
+			for _, o in options or {} do
+				table.insert(entries, {
+					label = tostring(o),
+					checked = o == value,
+					onClick = function()
+						setValue(o, true)
+					end,
+				})
+			end
+			bound.openMenu(btn, entries, math.max(btn.AbsoluteSize.X, 120))
+		end)
+		return {
+			frame = row,
+			setValue = setValue,
+			getValue = function()
+				return value
+			end,
+			button = btn,
+		}
 	end
-	local function setValue(v: string, fireChange: boolean?)
-		current = v
-		valueText.Text = v
-		if fireChange and opts.onChange then opts.onChange(v) end
+
+	-- Slider with editable value box.
+	-- opts: { label, min, max, default, step? (number | () -> number), suffix?,
+	--         format?, onChange?, labelScale? }
+	function bound.makeSlider(parent: Instance, opts)
+		opts = opts or {}
+		local min, max = opts.min or 0, opts.max or 1
+		local value = math.clamp(opts.default or min, min, max)
+		local labelScale = opts.labelScale or 0.42
+
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 30)
+		row.Parent = parent
+
+		local label = makeLabel(opts.label or "", row, { size = 12, role = "subText" })
+		label.Size = UDim2.new(labelScale, -4, 0, 16)
+
+		local valueBox = Instance.new("TextBox")
+		valueBox.Text = ""
+		valueBox.TextSize = 12
+		valueBox.Font = Enum.Font.Code
+		valueBox.ClearTextOnFocus = false
+		valueBox.BorderSizePixel = 0
+		valueBox.TextXAlignment = Enum.TextXAlignment.Right
+		valueBox.AnchorPoint = Vector2.new(1, 0)
+		valueBox.Position = UDim2.new(1, 0, 0, 0)
+		valueBox.Size = UDim2.fromOffset(58, 16)
+		valueBox.BackgroundTransparency = 1
+		onTheme(valueBox, function()
+			valueBox.TextColor3 = Theme.get().text
+		end)
+		valueBox.Parent = row
+
+		local track = Instance.new("Frame")
+		track.BorderSizePixel = 0
+		track.Position = UDim2.new(0, 0, 0, 22)
+		track.Size = UDim2.new(1, 0, 0, 4)
+		Theme.mark(track, "inputBg")
+		corner(track, 2)
+		track.Parent = row
+
+		local fill = Instance.new("Frame")
+		fill.BorderSizePixel = 0
+		fill.Size = UDim2.new(0, 0, 1, 0)
+		Theme.mark(fill, "accentBg")
+		corner(fill, 2)
+		fill.Parent = track
+
+		local thumb = Instance.new("Frame")
+		thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+		thumb.Size = UDim2.fromOffset(12, 12)
+		thumb.BorderSizePixel = 0
+		thumb.ZIndex = 2
+		onTheme(thumb, function()
+			thumb.BackgroundColor3 = Theme.get().text
+		end)
+		corner(thumb, 6)
+		themedStroke(thumb, "border")
+		thumb.Parent = track
+
+		-- Oversized invisible hit area (easier to grab than a 4px track).
+		local hit = Instance.new("TextButton")
+		hit.Text = ""
+		hit.BackgroundTransparency = 1
+		hit.Position = UDim2.new(0, 0, 0, 14)
+		hit.Size = UDim2.new(1, 0, 0, 18)
+		hit.Parent = row
+
+		local function fmt(v: number): string
+			if opts.format then
+				return opts.format(v)
+			end
+			local s = if math.abs(v - math.floor(v + 0.5)) < 0.005
+				then tostring(math.floor(v + 0.5))
+				else string.format("%.2f", v)
+			return s .. (opts.suffix or "")
+		end
+
+		local function paint()
+			local frac = if max > min then (value - min) / (max - min) else 0
+			fill.Size = UDim2.new(frac, 0, 1, 0)
+			thumb.Position = UDim2.new(frac, 0, 0.5, 0)
+			valueBox.Text = fmt(value)
+		end
+
+		local function setValue(v, fireChange)
+			value = math.clamp(v, min, max)
+			paint()
+			if fireChange and opts.onChange then
+				opts.onChange(value)
+			end
+		end
+		paint()
+
+		valueBox.FocusLost:Connect(function()
+			local n = tonumber((valueBox.Text:gsub("[^%d%+%-%.]", "")))
+			if n then
+				setValue(n, true)
+			else
+				paint()
+			end
+		end)
+
+		-- Drag: Heartbeat poll against the host-relative mouse. Works in both
+		-- dock widgets (InputChanged never fires there) and CoreGui overlays.
+		-- Mixing host-relative mouse with AbsolutePosition works because the
+		-- host root sits at the gui origin in both cases.
+		local dragging = false
+		local dragConn: RBXScriptConnection? = nil
+		local function stopDrag()
+			dragging = false
+			if dragConn then
+				dragConn:Disconnect()
+				dragConn = nil
+			end
+		end
+		local function applyMouse()
+			local m = getMouse()
+			local trackPos, trackSize = track.AbsolutePosition, track.AbsoluteSize
+			if trackSize.X <= 0 then
+				return
+			end
+			local frac = math.clamp((m.X - trackPos.X) / trackSize.X, 0, 1)
+			local v = min + frac * (max - min)
+			local step = opts.step
+			if typeof(step) == "function" then
+				step = step()
+			end
+			if typeof(step) == "number" and step > 0 then
+				v = min + math.floor((v - min) / step + 0.5) * step
+			end
+			setValue(v, true)
+		end
+		local function beginDrag()
+			if dragging then
+				return
+			end
+			dragging = true
+			applyMouse()
+			dragConn = RunService.Heartbeat:Connect(function()
+				if not dragging then
+					return
+				end
+				applyMouse()
+			end)
+		end
+		hit.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				beginDrag()
+			end
+		end)
+		-- Stop on multiple sources: not all fire reliably in dock context. The
+		-- global listener is disconnected with the row so rebuilt UIs don't
+		-- accumulate connections.
+		hit.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				stopDrag()
+			end
+		end)
+		local globalEnd = UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				stopDrag()
+			end
+		end)
+		row.Destroying:Connect(function()
+			stopDrag()
+			globalEnd:Disconnect()
+		end)
+
+		return {
+			frame = row,
+			setValue = setValue,
+			getValue = function()
+				return value
+			end,
+		}
 	end
-	prevBtn.MouseButton1Click:Connect(function()
-		local i = indexOf(current)
-		i = ((i - 2) % #opts.options) + 1
-		setValue(opts.options[i], true)
-	end)
-	nextBtn.MouseButton1Click:Connect(function()
-		local i = indexOf(current)
-		i = (i % #opts.options) + 1
-		setValue(opts.options[i], true)
-	end)
 
-	return { setValue = setValue, getValue = function() return current end, frame = row }
-end
-
-local UI = {
-	corner = corner,
-	stroke = stroke,
-	makeLabel = makeLabel,
-	makeButton = makeButton,
-	addTooltip = addTooltip,
-	addLeftIcon = addLeftIcon,
-	makeTextBox = makeTextBox,
-	makeSection = makeSection,
-	makeCycle = makeCycle,
-}
-
--- Returns the same primitives plus a `makeSlider` bound to the given widget.
-function UI.bind(widget: PluginGui)
-	local bound = {}
-	for k, v in UI :: any do
-		if k ~= "bind" then bound[k] = v end
-	end
-	bound.makeSlider = function(parent, opts) return makeSliderImpl(widget, parent, opts) end
 	return bound
 end
 
