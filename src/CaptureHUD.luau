@@ -1,0 +1,822 @@
+--!nocheck
+-- The v2 capture experience: a CoreGui ScreenGui that turns the 3D viewport
+-- into the photo studio. Owns the resizable capture frame, the orbit rails,
+-- the interior camera quasimode, and (via HudActionBar.luau) the floating
+-- action bar + fine-tune flyout. Everything — including every popup menu —
+-- lives under this ONE ScreenGui, which is passed to Capture.create as the
+-- overlayGui dep so the whole HUD vanishes for the screenshot passes.
+--
+-- Coordinate discipline (do not break):
+--  * IgnoreGuiInset = false so gui space == Camera.ViewportSize space.
+--  * UserInputService:GetMouseLocation() includes the topbar inset; subtract
+--    GuiService:GetGuiInset() before any hit test.
+--  * The capture frame's truth is { cxFrac, cyFrac (viewport fractions),
+--    wPx, hPx (pixels) } — pixel size survives viewport resizes without
+--    aspect distortion. Every frame it is clamped, drawn, and mirrored to
+--    state.cropRect as normalized fractions (the value captureTarget and
+--    computeFitOrbit consume).
+--
+-- Interaction grammar (Model mode, target framed — camera is Scriptable so
+-- native Studio nav is inert):
+--  * corner handles / edge bars OUTSIDE the rect: mirror-resize about center
+--    (Ctrl/Cmd = keep aspect, in addition to the bar's persistent lock)
+--  * orbit rails just INSIDE the rect edges: drag = orbit
+--  * interior quasimode: LMB-drag >5px = orbit, Shift+drag = pan; a plain
+--    click re-dispatches as Studio selection via raycast
+--  * wheel over the rect = dolly; Ctrl/Cmd+wheel = FOV
+-- Whole-view mode: rect is a passive crop guide — movable by its title band,
+-- resizable by handles (non-mirrored). No camera gestures, no wheel (the
+-- camera stays Custom; Studio navigation is the framing tool).
+
+local CoreGui = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+
+local Theme = require(script.Parent.Theme)
+local HudActionBar = require(script.Parent.HudActionBar)
+
+local CaptureHUD = {}
+
+local ORBIT_DEG_PER_PIXEL = 0.35
+local WHEEL_ZOOM_STEP = 0.95
+local FOV_WHEEL_STEP = 2 -- degrees per wheel tick
+local DRAG_THRESHOLD = 5 -- px before an interior press becomes an orbit drag
+local HANDLE = 12        -- corner handle size
+local EDGE_BAR_L = 26    -- edge resize bar length
+local EDGE_BAR_T = 5     -- edge resize bar thickness
+local RAIL_T = 12        -- orbit rail thickness (inside the rect)
+local EDGE_MARGIN = 14   -- min gap between rect and viewport edges
+local BAR_RESERVE = 60   -- bottom strip reserved for the action bar
+local MIN_RECT = 140     -- min interactive rect (typed sizes may go below)
+
+-- Keyboard modifier tracking. IsKeyDown only reflects reality while the game
+-- view holds Studio's keyboard focus, so we also fold in key events received
+-- by the HUD's own full-screen frame (GuiObjects get keyboard input while
+-- hovered). Sources agree often enough that a simple union works.
+local SHIFT_KEYS = { Enum.KeyCode.LeftShift, Enum.KeyCode.RightShift }
+local LOCK_KEYS = { Enum.KeyCode.LeftControl, Enum.KeyCode.RightControl, Enum.KeyCode.LeftMeta, Enum.KeyCode.RightMeta }
+
+function CaptureHUD.create(deps)
+	local ui = deps.ui
+	local state = deps.state
+	local rig = deps.rig
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PixelForgeHUD"
+	gui.IgnoreGuiInset = false
+	-- Explicit: the whole HUD assumes Sibling semantics (children paint above
+	-- their parent; ZIndex only competes between siblings). Some Studio builds
+	-- default CoreGui ScreenGuis to Global, which paints the action bar and
+	-- badge OVER their own children — every control invisible.
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 100
+	gui.ResetOnSpawn = false
+	gui.Enabled = false
+	gui.Parent = CoreGui
+
+	local root = Instance.new("Frame")
+	root.BackgroundTransparency = 1
+	root.Size = UDim2.fromScale(1, 1)
+	root.Parent = gui
+
+	local bui = ui.bind(gui, root)
+
+	-- Shared mutable context for the sub-builders (keeps each function's
+	-- register count low and cross-wiring explicit).
+	local ctx = {
+		deps = deps,
+		state = state,
+		rig = rig,
+		gui = gui,
+		root = root,
+		ui = bui,
+		busy = false,
+		active = false,
+		-- rect truth per mode; state.cropRect mirrors the active one
+		rect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
+		sceneRect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
+		drag = nil,
+		lastRectPx = nil, -- {x, y, w, h} as last drawn
+		trackedKeys = {},
+	}
+
+	local function isScene(): boolean
+		return state.captureSource == "Whole view"
+	end
+	ctx.isScene = isScene
+
+	local function activeRect()
+		return if isScene() then ctx.sceneRect else ctx.rect
+	end
+	ctx.activeRect = activeRect
+
+	local function mouse(): Vector2
+		local inset = GuiService:GetGuiInset()
+		local m = UserInputService:GetMouseLocation()
+		return Vector2.new(m.X - inset.X, m.Y - inset.Y)
+	end
+	ctx.mouse = mouse
+
+	local function anyDown(keys): boolean
+		for _, k in keys do
+			if UserInputService:IsKeyDown(k) or ctx.trackedKeys[k] then
+				return true
+			end
+		end
+		return false
+	end
+	function ctx.shiftDown() return anyDown(SHIFT_KEYS) end
+	function ctx.lockDown() return anyDown(LOCK_KEYS) end
+
+	local function viewportSize(): Vector2
+		local cam = Workspace.CurrentCamera
+		return if cam then cam.ViewportSize else Vector2.new(0, 0)
+	end
+	ctx.viewportSize = viewportSize
+
+	-- ------------------------------------------------------------------
+	-- Rect model
+
+	-- Clamp the rect truth to the viewport working area and mirror it into
+	-- state.cropRect (normalized). Returns the pixel rect for drawing.
+	function ctx.resolveRect(): (number, number, number, number)
+		local vp = viewportSize()
+		if vp.X <= 0 or vp.Y <= 0 then return 0, 0, 0, 0 end
+		local r = activeRect()
+		if not r.initialized then
+			-- First open: centered, 60% of the working area, at the icon aspect.
+			local availW = vp.X - 2 * EDGE_MARGIN
+			local availH = vp.Y - 2 * EDGE_MARGIN - BAR_RESERVE
+			local ar = state.iconWidth / state.iconHeight
+			local w = availW * 0.6
+			local h = w / ar
+			if h > availH * 0.8 then
+				h = availH * 0.8
+				w = h * ar
+			end
+			r.wPx, r.hPx = w, h
+			r.cxFrac, r.cyFrac = 0.5, (EDGE_MARGIN + availH / 2) / vp.Y
+			r.initialized = true
+		end
+		local maxW = math.max(32, vp.X - 2 * EDGE_MARGIN)
+		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - BAR_RESERVE)
+		if not isScene() then
+			-- Model mode: the frame's aspect IS the output aspect, so the
+			-- working-area clamp must scale both axes by one factor.
+			-- Independent per-axis clamps silently squashed the frame (e.g. a
+			-- 512x512 badge over a wide rect on short viewports) and the
+			-- capture then cropped that wrong aspect.
+			r.wPx = math.max(r.wPx, 1)
+			r.hPx = math.max(r.hPx, 1)
+			local scale = math.min(1, maxW / r.wPx, maxH / r.hPx)
+			r.wPx *= scale
+			r.hPx *= scale
+			local shortSide = math.min(r.wPx, r.hPx)
+			if shortSide < 16 then
+				local up = 16 / shortSide
+				r.wPx *= up
+				r.hPx *= up
+			end
+		else
+			-- Whole view: the rect is free-form, so clamp each axis — but if
+			-- the clamp actually changed the rect, its aspect changed, and the
+			-- output W/H must follow so the badge never lies about the export.
+			local w0, h0 = r.wPx, r.hPx
+			r.wPx = math.clamp(r.wPx, 16, maxW)
+			r.hPx = math.clamp(r.hPx, 16, maxH)
+			if r.wPx ~= w0 or r.hPx ~= h0 then
+				ctx.syncOutputFromRect()
+			end
+		end
+		if not isScene() then
+			-- Model mode: centered on the working area (capture crop is
+			-- center-friendly; camera pan moves the subject).
+			r.cxFrac = 0.5
+			r.cyFrac = (EDGE_MARGIN + maxH / 2) / vp.Y
+		else
+			-- Free rect: clamp position so it stays inside the working area.
+			local cx = math.clamp(r.cxFrac * vp.X, EDGE_MARGIN + r.wPx / 2, EDGE_MARGIN + maxW - r.wPx / 2)
+			local cy = math.clamp(r.cyFrac * vp.Y, EDGE_MARGIN + r.hPx / 2, EDGE_MARGIN + maxH - r.hPx / 2)
+			r.cxFrac, r.cyFrac = cx / vp.X, cy / vp.Y
+		end
+		-- Snap the drawn rect to whole pixels. The truth stays fractional (so
+		-- aspect math never drifts), but everything positioned off these values
+		-- (outline, dim mask quadrants, handles) must share the SAME integers:
+		-- fractional offsets round independently at render time, leaving a
+		-- 1px uncovered seam between the rect and the dim mask.
+		local x = math.floor(r.cxFrac * vp.X - r.wPx / 2 + 0.5)
+		local y = math.floor(r.cyFrac * vp.Y - r.hPx / 2 + 0.5)
+		local w = math.floor(r.wPx + 0.5)
+		local h = math.floor(r.hPx + 0.5)
+		-- Mirror to state as normalized fractions — the capture contract.
+		-- Derived from the snapped rect so the capture crops exactly what the
+		-- frame shows.
+		state.cropRect = {
+			cx = (x + w / 2) / vp.X,
+			cy = (y + h / 2) / vp.Y,
+			w = w / vp.X,
+			h = h / vp.Y,
+		}
+		return x, y, w, h
+	end
+
+	-- Re-aspect the rect after output size changes (typed W/H, size menu,
+	-- preset apply). Keeps the long side, adjusts the short side.
+	function ctx.reaspectRect()
+		local r = activeRect()
+		if not r.initialized then return end
+		local ar = state.iconWidth / state.iconHeight
+		if r.wPx >= r.hPx then
+			r.hPx = r.wPx / ar
+		else
+			r.wPx = r.hPx * ar
+		end
+	end
+
+	-- After a handle drag changes the rect aspect, pull the output W/H along:
+	-- the chosen long-side resolution is kept, the short side follows the rect.
+	function ctx.syncOutputFromRect()
+		local r = activeRect()
+		if r.wPx <= 0 or r.hPx <= 0 then return end
+		local longSide = math.max(state.iconWidth, state.iconHeight)
+		local ar = r.wPx / r.hPx
+		local w, h
+		if ar >= 1 then
+			w = longSide
+			h = math.max(16, math.floor(longSide / ar + 0.5))
+		else
+			h = longSide
+			w = math.max(16, math.floor(longSide * ar + 0.5))
+		end
+		state.iconWidth, state.iconHeight = w, h
+		if ctx.bar then ctx.bar.syncSizeBoxes() end
+	end
+
+	-- ------------------------------------------------------------------
+	-- Chrome: dim mask, outline, badge, hint
+
+	local dimFrames = {}
+	local outline, outlineStroke, badge, badgeLabel, badgeIcon, badgePad, hintLabel
+	do
+		for i = 1, 4 do
+			local f = Instance.new("Frame")
+			f.BackgroundColor3 = Color3.new(0, 0, 0)
+			f.BackgroundTransparency = 0.55
+			f.BorderSizePixel = 0
+			f.Parent = root
+			dimFrames[i] = f
+		end
+
+		outline = Instance.new("Frame")
+		outline.BackgroundTransparency = 1
+		outline.BorderSizePixel = 0
+		outline.Parent = root
+		outlineStroke = ui.stroke(outline, Theme.get().accent, 2)
+
+		-- Badge: output size + ratio readout; the Whole-view move handle.
+		badge = Instance.new("TextButton")
+		badge.Text = ""
+		badge.AutoButtonColor = false
+		badge.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+		badge.BackgroundTransparency = 0.15
+		badge.BorderSizePixel = 0
+		badge.AutomaticSize = Enum.AutomaticSize.X
+		badge.Size = UDim2.fromOffset(0, 22)
+		badge.ZIndex = 12
+		badge.Parent = root
+		ui.corner(badge, 3)
+		badgeLabel = Instance.new("TextLabel")
+		badgeLabel.BackgroundTransparency = 1
+		badgeLabel.AutomaticSize = Enum.AutomaticSize.X
+		badgeLabel.Size = UDim2.fromOffset(0, 22)
+		badgeLabel.TextColor3 = Color3.fromRGB(240, 240, 240)
+		badgeLabel.TextSize = 12
+		ui.applyFont(badgeLabel, Enum.FontWeight.SemiBold)
+		badgeLabel.Text = ""
+		badgeLabel.Parent = badge
+		badgePad = Instance.new("UIPadding")
+		badgePad.PaddingLeft = UDim.new(0, 8)
+		badgePad.PaddingRight = UDim.new(0, 8)
+		badgePad.Parent = badgeLabel
+		-- Whole-view move-handle affordance (the badge drags the crop there).
+		-- Fixed light tint: the badge chrome is hardcoded dark in both themes.
+		badgeIcon = ui.makeIcon("move", badge, { size = 12, role = false })
+		badgeIcon.ImageColor3 = Color3.fromRGB(240, 240, 240)
+		badgeIcon.AnchorPoint = Vector2.new(0, 0.5)
+		badgeIcon.Position = UDim2.new(0, 7, 0.5, 0)
+		badgeIcon.Visible = false
+
+		-- Gesture hint under the badge; always shown while the HUD is idle so
+		-- the viewport controls stay discoverable.
+		hintLabel = Instance.new("TextLabel")
+		hintLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+		hintLabel.BackgroundTransparency = 0.35
+		hintLabel.BorderSizePixel = 0
+		hintLabel.AutomaticSize = Enum.AutomaticSize.XY
+		hintLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+		hintLabel.TextSize = 11
+		ui.applyFont(hintLabel)
+		hintLabel.ZIndex = 12
+		hintLabel.Parent = root
+		ui.corner(hintLabel, 3)
+		do
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 6)
+			pad.PaddingRight = UDim.new(0, 6)
+			pad.PaddingTop = UDim.new(0, 3)
+			pad.PaddingBottom = UDim.new(0, 3)
+			pad.Parent = hintLabel
+		end
+	end
+
+	-- ------------------------------------------------------------------
+	-- Drag plumbing (shared by handles, rails, interior, badge-move)
+
+	local function beginDrag(kind, info)
+		if ctx.busy then return end
+		local r = activeRect()
+		ctx.drag = {
+			kind = kind,
+			startMouse = mouse(),
+			startW = r.wPx,
+			startH = r.hPx,
+			startCx = r.cxFrac,
+			startCy = r.cyFrac,
+			startYaw = state.orbitYaw,
+			startPitch = state.orbitPitch,
+			startPanX = state.panX,
+			startPanY = state.panY,
+			startDist = state.orbitDistance,
+			shift = ctx.shiftDown(),
+			lock = ctx.lockDown(),
+			moved = false,
+			info = info or {},
+		}
+		if kind == "orbit" or kind == "interior" then
+			rig.cancelTween()
+		end
+	end
+	ctx.beginDrag = beginDrag
+
+	-- Rebase a drag when a modifier flips mid-gesture so the rect/camera never
+	-- jumps (the competitor-proven pattern).
+	local function rebaseDrag()
+		local d = ctx.drag
+		local r = activeRect()
+		d.startMouse = mouse()
+		d.startW, d.startH = r.wPx, r.hPx
+		d.startCx, d.startCy = r.cxFrac, r.cyFrac
+		d.startYaw, d.startPitch = state.orbitYaw, state.orbitPitch
+		d.startPanX, d.startPanY = state.panX, state.panY
+		d.startDist = state.orbitDistance
+	end
+
+	local function updateDrag()
+		local d = ctx.drag
+		if not d then return end
+		local m = mouse()
+		local dx = m.X - d.startMouse.X
+		local dy = m.Y - d.startMouse.Y
+		if not d.moved and (dx * dx + dy * dy) >= DRAG_THRESHOLD * DRAG_THRESHOLD then
+			d.moved = true
+		end
+
+		local shiftNow = ctx.shiftDown()
+		local lockNow = ctx.lockDown()
+
+		if d.kind == "resize" then
+			if lockNow ~= d.lock then
+				d.lock = lockNow
+				rebaseDrag()
+				m = mouse(); dx, dy = 0, 0
+			end
+			local r = activeRect()
+			local ax, ay = d.info.ax, d.info.ay -- -1/0/+1 per axis
+			local locked = lockNow or (ctx.bar and ctx.bar.aspectLocked())
+			if not isScene() then
+				-- Mirror about center: outward drag along the handle's direction
+				-- grows both sides.
+				local newW = math.max(MIN_RECT, d.startW + 2 * dx * ax)
+				local newH = math.max(MIN_RECT, d.startH + 2 * dy * ay)
+				if ax == 0 then newW = d.startW end
+				if ay == 0 then newH = d.startH end
+				if locked then
+					local ar = d.startW / d.startH
+					if ax ~= 0 and (ay == 0 or math.abs(dx) >= math.abs(dy)) then
+						newH = newW / ar
+					else
+						newW = newH * ar
+					end
+				end
+				r.wPx, r.hPx = newW, newH
+			else
+				-- Whole view: the grabbed edge follows the mouse; the opposite
+				-- edge stays.
+				local vp = viewportSize()
+				local left = d.startCx * vp.X - d.startW / 2
+				local top = d.startCy * vp.Y - d.startH / 2
+				local right = left + d.startW
+				local bottom = top + d.startH
+				if ax < 0 then left = math.min(left + dx, right - MIN_RECT) end
+				if ax > 0 then right = math.max(right + dx, left + MIN_RECT) end
+				if ay < 0 then top = math.min(top + dy, bottom - MIN_RECT) end
+				if ay > 0 then bottom = math.max(bottom + dy, top + MIN_RECT) end
+				if locked and ax ~= 0 and ay ~= 0 then
+					local ar = d.startW / d.startH
+					local w = right - left
+					local h = bottom - top
+					if math.abs(dx) >= math.abs(dy) then h = w / ar else w = h * ar end
+					if ax < 0 then left = right - w else right = left + w end
+					if ay < 0 then top = bottom - h else bottom = top + h end
+				end
+				r.wPx, r.hPx = right - left, bottom - top
+				r.cxFrac = (left + (right - left) / 2) / vp.X
+				r.cyFrac = (top + (bottom - top) / 2) / vp.Y
+			end
+			ctx.syncOutputFromRect()
+		elseif d.kind == "move" then
+			local vp = viewportSize()
+			local r = activeRect()
+			r.cxFrac = d.startCx + dx / vp.X
+			r.cyFrac = d.startCy + dy / vp.Y
+		elseif d.kind == "orbit" then
+			rig.gestureOrbit(d.startYaw - dx * ORBIT_DEG_PER_PIXEL, d.startPitch + dy * ORBIT_DEG_PER_PIXEL)
+		elseif d.kind == "interior" then
+			if not d.moved then return end
+			if shiftNow ~= d.shift then
+				d.shift = shiftNow
+				rebaseDrag()
+				return
+			end
+			if shiftNow then
+				-- Pan: drag the model with the cursor (world units per pixel at
+				-- the model plane, converted to radius-multiple pan units).
+				local dist, radius = rig.getFrameInfo()
+				if not dist or not radius or radius <= 0 then return end
+				local vp = viewportSize()
+				if vp.Y <= 0 then return end
+				local worldPerPixel = (2 * dist * math.tan(math.rad(state.fov) / 2)) / vp.Y
+				rig.gesturePan(
+					d.startPanX - (worldPerPixel * dx) / radius,
+					d.startPanY + (worldPerPixel * dy) / radius
+				)
+			else
+				rig.gestureOrbit(d.startYaw - dx * ORBIT_DEG_PER_PIXEL, d.startPitch + dy * ORBIT_DEG_PER_PIXEL)
+			end
+		end
+	end
+
+	-- A plain interior click (never crossed the drag threshold) re-dispatches
+	-- as Studio selection so the quasimode surface doesn't kill click-to-select.
+	local function dispatchInteriorClick(atGui: Vector2)
+		local cam = Workspace.CurrentCamera
+		if not cam then return end
+		local ray = cam:ViewportPointToRay(atGui.X, atGui.Y)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = {}
+		local hit = Workspace:Raycast(ray.Origin, ray.Direction * 10000, params)
+		local Selection = game:GetService("Selection")
+		if hit and hit.Instance then
+			-- Mimic Studio's first click: select the outermost Model under
+			-- Workspace, falling back to the part itself.
+			local target: Instance = hit.Instance
+			local node: Instance? = hit.Instance
+			while node and node ~= Workspace do
+				if node:IsA("Model") then target = node end
+				node = node.Parent
+			end
+			pcall(function() Selection:Set({ target }) end)
+		else
+			pcall(function() Selection:Set({}) end)
+		end
+	end
+
+	local function endDrag()
+		local d = ctx.drag
+		ctx.drag = nil
+		if not d then return end
+		if d.kind == "interior" and not d.moved then
+			dispatchInteriorClick(mouse())
+		end
+	end
+	ctx.endDrag = endDrag
+
+	-- ------------------------------------------------------------------
+	-- Handles, rails, interior surface
+
+	local handles = {} -- {frame, ax, ay}
+	local rails = {}   -- {frame, edge}
+	local interior
+	do
+		local function makeHandle(ax, ay)
+			local h = Instance.new("Frame")
+			local isCorner = ax ~= 0 and ay ~= 0
+			h.Size = if isCorner
+				then UDim2.fromOffset(HANDLE, HANDLE)
+				else (if ax == 0 then UDim2.fromOffset(EDGE_BAR_L, EDGE_BAR_T) else UDim2.fromOffset(EDGE_BAR_T, EDGE_BAR_L))
+			h.AnchorPoint = Vector2.new(0.5, 0.5)
+			h.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			h.BorderSizePixel = 0
+			h.Active = true
+			h.ZIndex = 11
+			h.Parent = root
+			ui.corner(h, 2)
+			ui.stroke(h, Color3.fromRGB(30, 30, 30), 1)
+			h.MouseEnter:Connect(function()
+				h.BackgroundColor3 = Theme.get().accent
+			end)
+			h.MouseLeave:Connect(function()
+				h.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			end)
+			h.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					beginDrag("resize", { ax = ax, ay = ay })
+				end
+			end)
+			table.insert(handles, { frame = h, ax = ax, ay = ay })
+		end
+		-- 4 corners + 4 edge bars
+		makeHandle(-1, -1); makeHandle(1, -1); makeHandle(-1, 1); makeHandle(1, 1)
+		makeHandle(0, -1); makeHandle(0, 1); makeHandle(-1, 0); makeHandle(1, 0)
+
+		local function makeRail(edge)
+			local rl = Instance.new("Frame")
+			rl.BackgroundColor3 = Theme.get().accent
+			rl.BackgroundTransparency = 1 -- invisible until hover
+			rl.BorderSizePixel = 0
+			rl.Active = true
+			rl.ZIndex = 10
+			rl.Parent = root
+			rl.MouseEnter:Connect(function()
+				if not ctx.busy then rl.BackgroundTransparency = 0.65 end
+			end)
+			rl.MouseLeave:Connect(function()
+				rl.BackgroundTransparency = 1
+			end)
+			rl.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					beginDrag("orbit", nil)
+				end
+			end)
+			table.insert(rails, { frame = rl, edge = edge })
+		end
+		makeRail("top"); makeRail("bottom"); makeRail("left"); makeRail("right")
+
+		-- Interior quasimode surface (mounted visible=Active only when a target
+		-- is framed in Model mode).
+		interior = Instance.new("TextButton")
+		interior.Text = ""
+		interior.BackgroundTransparency = 1
+		interior.AutoButtonColor = false
+		interior.Active = true
+		interior.ZIndex = 5
+		interior.Visible = false
+		interior.Parent = root
+		interior.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				beginDrag("interior", nil)
+			end
+		end)
+
+		-- Whole-view move handle: the badge itself.
+		badge.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 and isScene() then
+				beginDrag("move", nil)
+			end
+		end)
+	end
+
+	-- ------------------------------------------------------------------
+	-- Wheel: dolly / FOV over the rect (Model mode with a framed target only)
+
+	local function onWheel(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
+		if ctx.busy or isScene() then return end
+		if UserInputService:GetFocusedTextBox() then return end
+		if rig.getFrameInfo() == nil then return end
+		local r = ctx.lastRectPx
+		if not r then return end
+		local m = mouse()
+		if m.X < r.x or m.X > r.x + r.w or m.Y < r.y or m.Y > r.y + r.h then return end
+		local up = input.Position.Z > 0
+		if ctx.lockDown() then
+			local fov = state.fov + (if up then -FOV_WHEEL_STEP else FOV_WHEEL_STEP)
+			rig.gestureFov(fov)
+		else
+			local factor = if up then WHEEL_ZOOM_STEP else (1 / WHEEL_ZOOM_STEP)
+			rig.gestureDistance(state.orbitDistance * factor)
+		end
+	end
+
+	-- ------------------------------------------------------------------
+	-- Per-frame layout
+
+	local function layout()
+		local x, y, w, h = ctx.resolveRect()
+		local vp = viewportSize()
+		if w <= 0 or vp.X <= 0 then return end
+		ctx.lastRectPx = { x = x, y = y, w = w, h = h }
+
+		local framed = (not isScene()) and rig.getFrameInfo() ~= nil
+		local t = Theme.get()
+
+		-- Dim mask: lighter when nothing is framed yet (less "broken" feel).
+		local dimT = if isScene() then 0.6 elseif framed then 0.55 else 0.78
+		dimFrames[1].Position = UDim2.fromOffset(0, 0)
+		dimFrames[1].Size = UDim2.fromOffset(vp.X, y)
+		dimFrames[2].Position = UDim2.fromOffset(0, y + h)
+		dimFrames[2].Size = UDim2.fromOffset(vp.X, math.max(0, vp.Y - y - h))
+		dimFrames[3].Position = UDim2.fromOffset(0, y)
+		dimFrames[3].Size = UDim2.fromOffset(x, h)
+		dimFrames[4].Position = UDim2.fromOffset(x + w, y)
+		dimFrames[4].Size = UDim2.fromOffset(math.max(0, vp.X - x - w), h)
+		for _, f in dimFrames do
+			f.BackgroundTransparency = dimT
+		end
+
+		outline.Position = UDim2.fromOffset(x, y)
+		outline.Size = UDim2.fromOffset(w, h)
+		outlineStroke.Color = if framed or isScene() then t.accent else Color3.fromRGB(160, 160, 160)
+		outlineStroke.Transparency = if framed or isScene() then 0 else 0.35
+
+		-- Handles on corners/edges (outside look comes from centering on the line).
+		for _, hd in handles do
+			local hx = x + (hd.ax + 1) / 2 * w
+			local hy = y + (hd.ay + 1) / 2 * h
+			hd.frame.Position = UDim2.fromOffset(hx, hy)
+			hd.frame.Visible = not ctx.busy
+		end
+
+		-- Orbit rails: inside each edge, spanning between the corner zones.
+		local showRails = framed and not ctx.busy
+		local span = math.max(0, w - 2 * (HANDLE + EDGE_BAR_L))
+		local vspan = math.max(0, h - 2 * (HANDLE + EDGE_BAR_L))
+		for _, rl in rails do
+			rl.frame.Visible = showRails
+			if rl.edge == "top" then
+				rl.frame.Position = UDim2.fromOffset(x + (w - span) / 2, y + 2)
+				rl.frame.Size = UDim2.fromOffset(span, RAIL_T)
+			elseif rl.edge == "bottom" then
+				rl.frame.Position = UDim2.fromOffset(x + (w - span) / 2, y + h - RAIL_T - 2)
+				rl.frame.Size = UDim2.fromOffset(span, RAIL_T)
+			elseif rl.edge == "left" then
+				rl.frame.Position = UDim2.fromOffset(x + 2, y + (h - vspan) / 2)
+				rl.frame.Size = UDim2.fromOffset(RAIL_T, vspan)
+			else
+				rl.frame.Position = UDim2.fromOffset(x + w - RAIL_T - 2, y + (h - vspan) / 2)
+				rl.frame.Size = UDim2.fromOffset(RAIL_T, vspan)
+			end
+		end
+
+		-- Interior quasimode: inset past the rails so rail hits win.
+		interior.Visible = showRails
+		interior.Position = UDim2.fromOffset(x + RAIL_T + 2, y + RAIL_T + 2)
+		interior.Size = UDim2.fromOffset(math.max(0, w - 2 * (RAIL_T + 2)), math.max(0, h - 2 * (RAIL_T + 2)))
+
+		-- Badge + hint
+		badge.Position = UDim2.fromOffset(x + 6, y + 6)
+		local ratioTxt = ctx.ratioText(state.iconWidth, state.iconHeight)
+		local upscaled = ""
+		local scaleOS = if deps.getScaleOS then deps.getScaleOS() else 1
+		if math.max(w, h) * scaleOS < math.max(state.iconWidth, state.iconHeight) - 1 then
+			upscaled = "  ·  upscaled"
+		end
+		badgeIcon.Visible = isScene()
+		badgePad.PaddingLeft = UDim.new(0, if isScene() then 24 else 8)
+		badgeLabel.Text = string.format("%d × %d  ·  %s%s", state.iconWidth, state.iconHeight, ratioTxt, upscaled)
+
+		-- Always visible (except during a shot): the gesture cheat-sheet is the
+		-- only in-viewport reminder of the controls, and people forget them.
+		local showHint = not ctx.busy
+		hintLabel.Visible = showHint
+		if showHint then
+			-- Fixed at the viewport's top-left: riding the frame's corner put it
+			-- over the subject and got in the way.
+			hintLabel.Position = UDim2.fromOffset(10, 8)
+			if isScene() then
+				hintLabel.Text = "Frame with Studio's camera · drag the size badge to move the crop · handles resize"
+			elseif framed then
+				hintLabel.Text = "Drag inside to orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
+			else
+				hintLabel.Text = "Click a model in the viewport to frame it"
+			end
+		end
+
+		if ctx.bar then ctx.bar.layout(vp) end
+	end
+
+	function ctx.ratioText(w: number, h: number): string
+		local function gcd(a, b)
+			while b > 0 do a, b = b, a % b end
+			return a
+		end
+		local g = gcd(w, h)
+		local rw, rh = w / g, h / g
+		if rw > 32 or rh > 32 then
+			return string.format("%.2f:1", w / h)
+		end
+		return string.format("%d:%d", rw, rh)
+	end
+
+	-- ------------------------------------------------------------------
+	-- Action bar + flyout (separate module for register discipline)
+
+	ctx.bar = HudActionBar.build(ctx)
+
+	-- ------------------------------------------------------------------
+	-- Busy state (driven by init via the decoy capture-button adapter)
+
+	function ctx.setBusy(busy: boolean)
+		ctx.busy = busy
+		if busy then
+			ctx.drag = nil
+			-- Commit-on-hide safety: no HUD TextBox may hold focus into a shot.
+			local focused = UserInputService:GetFocusedTextBox()
+			if focused and focused:IsDescendantOf(gui) then
+				focused:ReleaseFocus(false)
+			end
+			ctx.ui.closeMenus()
+		end
+		ctx.bar.setBusy(busy)
+	end
+
+	-- ------------------------------------------------------------------
+	-- Lifecycle
+
+	local stepConn, endConn, wheelConn, keyDownConn, keyUpConn
+	local function setActive(active: boolean)
+		if ctx.active == active then return end
+		ctx.active = active
+		gui.Enabled = active
+		if stepConn then stepConn:Disconnect(); stepConn = nil end
+		if endConn then endConn:Disconnect(); endConn = nil end
+		if wheelConn then wheelConn:Disconnect(); wheelConn = nil end
+		if keyDownConn then keyDownConn:Disconnect(); keyDownConn = nil end
+		if keyUpConn then keyUpConn:Disconnect(); keyUpConn = nil end
+		ctx.drag = nil
+		table.clear(ctx.trackedKeys)
+		if active then
+			ctx.bar.refreshAll()
+			layout()
+			stepConn = RunService.RenderStepped:Connect(function()
+				if ctx.drag then updateDrag() end
+				layout()
+			end)
+			endConn = UserInputService.InputEnded:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.MouseButton1 then
+					endDrag()
+				elseif input.UserInputType == Enum.UserInputType.Keyboard then
+					ctx.trackedKeys[input.KeyCode] = nil
+				end
+			end)
+			wheelConn = UserInputService.InputChanged:Connect(onWheel)
+			keyDownConn = UserInputService.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.Keyboard then
+					ctx.trackedKeys[input.KeyCode] = true
+				end
+			end)
+			-- Fold in key events the HUD frame receives while hovered (covers
+			-- the game-view-not-focused case IsKeyDown misses).
+			keyUpConn = root.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.Keyboard then
+					ctx.trackedKeys[input.KeyCode] = true
+				end
+			end)
+		end
+	end
+
+	local function destroy()
+		setActive(false)
+		gui:Destroy()
+	end
+
+	-- External state changed (preset apply, fit, camera fold, mode switch):
+	-- re-aspect the rect and resync bar controls.
+	local function refreshFromState()
+		ctx.reaspectRect()
+		ctx.bar.refreshAll()
+	end
+
+	-- Start over: both per-mode rects re-derive from defaults on the next layout.
+	local function resetRects()
+		ctx.rect.initialized = false
+		ctx.sceneRect.initialized = false
+	end
+
+	return {
+		gui = gui,
+		setActive = setActive,
+		isActive = function() return ctx.active end,
+		setBusy = ctx.setBusy,
+		refreshFromState = refreshFromState,
+		resetRects = resetRects,
+		flashError = function(text) ctx.bar.flashError(text) end,
+		setStatus = function(text, isError) ctx.bar.setStatus(text, isError) end,
+		destroy = destroy,
+	}
+end
+
+return CaptureHUD

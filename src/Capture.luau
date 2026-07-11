@@ -465,10 +465,33 @@ function Capture.create(deps)
 	-- returns the cropped RGBA buffer at opts.iconWidth × opts.iconHeight, or
 	-- (nil, error). Writes no UI and mutates no shared state, so the
 	-- single-capture flow and the batch flow both call it.
-	-- opts: { iconWidth, iconHeight, backgroundMode, solidBg, sceneMode? }
+	-- opts: { iconWidth, iconHeight, backgroundMode, solidBg, sceneMode?,
+	--         cropRect? = {cx, cy, w, h} } — cropRect is the HUD capture frame in
+	-- NORMALIZED viewport fractions (IgnoreGuiInset=false space). Fractions are
+	-- scale-free, so they map straight onto the screenshot even when the OS
+	-- display scale makes the EditableImage larger than Camera.ViewportSize.
+	-- Without cropRect the crop falls back to the centered aspect fit.
 	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
 		local iconWidth, iconHeight = opts.iconWidth, opts.iconHeight
+		local cropRect = opts.cropRect
 		local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
+			if cropRect and typeof(cropRect.w) == "number" and typeof(cropRect.h) == "number"
+				and cropRect.w > 0.005 and cropRect.h > 0.005 then
+				local cw = math.min(cropRect.w, 1) * srcW
+				local ch = math.min(cropRect.h, 1) * srcH
+				-- Snap to the exact output aspect (centered on the rect) so the
+				-- resample never stretches; the HUD keeps rect and W/H in sync,
+				-- so this correction is sub-pixel in practice.
+				local iconAR = iconWidth / iconHeight
+				if cw / ch > iconAR then
+					cw = ch * iconAR
+				else
+					ch = cw / iconAR
+				end
+				local cx = math.clamp((cropRect.cx or 0.5) * srcW - cw / 2, 0, math.max(0, srcW - cw))
+				local cy = math.clamp((cropRect.cy or 0.5) * srcH - ch / 2, 0, math.max(0, srcH - ch))
+				return cx, cy, cw, ch
+			end
 			return CaptureMath.computeCrop(srcW, srcH, iconWidth, iconHeight)
 		end
 
@@ -510,6 +533,10 @@ function Capture.create(deps)
 			local srcEdit = loadEditableFromContent(contentId)
 			if not srcEdit then error("Failed to load capture into EditableImage") end
 			local sz = srcEdit.Size
+			-- Diagnostic for the HUD's "upscaled" badge: screenshots are OS-scale
+			-- larger than Camera.ViewportSize on high-DPI displays, and this is
+			-- the only place that true pixel size is observable.
+			deps.state.lastCaptureSourceSize = sz
 			local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
 			srcEdit:Destroy()
 			return pixels, sz
@@ -649,6 +676,7 @@ function Capture.create(deps)
 			keyA = state.keyA,
 			keyB = state.keyB,
 			solidBg = state.solidBg,
+			cropRect = state.cropRect,
 		})
 
 		captureButton.AutoButtonColor = true
@@ -662,6 +690,10 @@ function Capture.create(deps)
 		state.originalWidth = state.iconWidth
 		state.originalHeight = state.iconHeight
 		state.originalBuffer = capturedBuf
+		state.capturedName = if sceneMode then "Viewport Capture" else (model :: any).Name
+		state.capturedHasTransparency = CaptureMath.hasTransparency(
+			capturedBuf, state.iconWidth, state.iconHeight
+		)
 
 		local PREVIEW_MAX = 128
 		local prevW, prevH = state.iconWidth, state.iconHeight
@@ -706,6 +738,9 @@ function Capture.create(deps)
 		local hasEdits = state.hueShift ~= 0 or state.saturation ~= 0
 			or state.brightness ~= 0 or state.contrast ~= 0
 			or state.outlineThickness > 0
+			or state.chromaticEnabled
+			or state.glowEnabled
+			or state.shadowEnabled
 		if hasEdits then
 			editor.applyEdits()
 			previewImage.ImageContent = Content.fromObject(state.previewEditableImage)

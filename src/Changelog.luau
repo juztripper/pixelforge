@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "1.8.0"
+Changelog.VERSION = "2.0.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,32 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.0.0",
+		date = "2026-07-11",
+		changes = {
+			"Complete frontend remake. Capturing now happens entirely in the viewport: a resizable capture frame with corner and edge handles, live output size and ratio readouts, and a floating action bar with everything you need — mode, size, background, view angles, fine-tune camera, presets, and Capture.",
+			"Direct-manipulation camera: drag inside the frame to orbit, hold Shift to pan, scroll to zoom, Ctrl/Cmd+scroll for FOV, or drag the rails along the frame edges. Clicking a model still selects it, and Studio's own camera moves keep flowing into your framing.",
+			"New PixelForge Studio dock: every capture lands in a session filmstrip, so you can shoot several angles and pick the best. Each shot keeps its own name and effects; removing one offers Undo, and nothing is lost until you say so.",
+			"The editor is a full workspace: big preview with checker/dark/light backdrops and 128/64 px confidence views, Looks (Clean, Sticker, Neon, Dramatic), color grading, outline, glow, drop shadow, and chromatic aberration — with Save PNG and Upload always in reach.",
+			"Whole-view mode gets a movable, resizable crop frame: position it anywhere over your scene and capture exactly that region.",
+			"Presets are one system everywhere: apply or save them from the viewport bar or manage them in the dock; they still carry camera, size, background, and the full effects stack.",
+			"Live Studio theme: the entire plugin now follows light/dark theme changes instantly, and every dialog was rebuilt to match Studio's native look.",
+			"Batch Export and Library keep their proven flows in the new visual language.",
+		},
+	},
+	{
+		version = "1.9.0",
+		date = "2026-07-11",
+		changes = {
+			"PixelForge has a new Studio-native frontend: Source Sans Pro, Studio theme colors, flat property groups, compact spacing, editable numeric fields, real dropdowns, visible checkboxes, and fixed action bars replace the old rounded-card form.",
+			"The workflow is now Capture → Edit. Output size, background, and framing all live before Capture; Edit opens on a deliberate preview workspace with a stable output name, always-visible Uploader status, Retake, Save PNG, and Upload actions.",
+			"A much stronger Effects editor adds chromatic aberration, outer glow, and soft drop shadows alongside color grading and outline. Clean, Sticker, Neon, and Dramatic looks are one-click starting points, every value remains editable, and presets plus Batch Export reproduce the complete effect stack. Silhouette effects appear for transparent model captures, where a real subject alpha boundary exists.",
+			"Batch Export now starts from the current Explorer selection, shows a removable target queue, accepts loose Parts inside folders, uses the current main-window setup without requiring a saved preset, auto-fits models by default, and keeps Export above long review grids.",
+			"The viewport guide explains its controls in place, becomes passive in Viewport mode, and disappears during Edit. Clicking PixelForge during a playtest now explains the editor-only limitation instead of silently doing nothing.",
+			"Library now follows the same Studio-native visual system, exposes an explicit Move to menu, shows folder paths in global search results, and has accurate empty-folder guidance. Captured names also stay attached to their capture instead of changing when Explorer selection changes.",
+		},
+	},
 	{
 		version = "1.8.0",
 		date = "2026-07-06",

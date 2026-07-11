@@ -314,6 +314,17 @@ function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number): buf
 	return buf
 end
 
+-- Whether a buffer contains any pixel that is not fully opaque. Silhouette
+-- effects (outline / glow / shadow) need that alpha boundary; on a Solid or
+-- Whole-view capture the entire canvas is opaque, so applying them would either
+-- do nothing or outline the rectangular image edge instead of the subject.
+function CaptureMath.hasTransparency(buf: buffer, width: number, height: number): boolean
+	for i = 0, width * height - 1 do
+		if buffer.readu8(buf, i * 4 + 3) < 255 then return true end
+	end
+	return false
+end
+
 -- HSV-style adjustments on an RGBA8 buffer.
 --   hueShift   : degrees, -180..180   (0 = no change)
 --   satAdj     : -1..1                 (-1 = grayscale, 0 = no change, 1 = boost)
@@ -534,6 +545,297 @@ function CaptureMath.applyOutline(
 		buffer.writeu8(out, off + 1, math.clamp(math.floor(resG + 0.5), 0, 255))
 		buffer.writeu8(out, off + 2, math.clamp(math.floor(resB + 0.5), 0, 255))
 		buffer.writeu8(out, off + 3, math.clamp(math.floor(resAf * 255 + 0.5), 0, 255))
+	end
+	return out
+end
+
+-- One separable box-blur pass over a one-byte-per-pixel alpha field. Running
+-- sums keep the pass O(width*height), rather than rescanning every tap for every
+-- pixel. Samples outside the image are transparent (zero), so effects naturally
+-- fade into -- and clip at -- the canvas edge.
+local function boxBlurAlpha(alpha: buffer, width: number, height: number, radius: number): buffer
+	local total = width * height
+	local out = buffer.create(total)
+	if radius <= 0 or total == 0 then
+		buffer.copy(out, 0, alpha, 0, total)
+		return out
+	end
+
+	local horizontal = buffer.create(total)
+	local kernelSize = radius * 2 + 1
+	for y = 0, height - 1 do
+		local row = y * width
+		local sum = 0
+		for x = 0, math.min(width - 1, radius) do
+			sum += buffer.readu8(alpha, row + x)
+		end
+		for x = 0, width - 1 do
+			buffer.writeu8(horizontal, row + x, math.clamp(math.floor(sum / kernelSize + 0.5), 0, 255))
+			local leaving = x - radius
+			local entering = x + radius + 1
+			if leaving >= 0 then
+				sum -= buffer.readu8(alpha, row + leaving)
+			end
+			if entering < width then
+				sum += buffer.readu8(alpha, row + entering)
+			end
+		end
+	end
+
+	for x = 0, width - 1 do
+		local sum = 0
+		for y = 0, math.min(height - 1, radius) do
+			sum += buffer.readu8(horizontal, y * width + x)
+		end
+		for y = 0, height - 1 do
+			buffer.writeu8(out, y * width + x, math.clamp(math.floor(sum / kernelSize + 0.5), 0, 255))
+			local leaving = y - radius
+			local entering = y + radius + 1
+			if leaving >= 0 then
+				sum -= buffer.readu8(horizontal, leaving * width + x)
+			end
+			if entering < height then
+				sum += buffer.readu8(horizontal, entering * width + x)
+			end
+		end
+	end
+	return out
+end
+
+-- A few small box blurs convolved together give a much softer, more circular
+-- falloff than one large box. Splitting the requested radius across at most
+-- three passes keeps the total support equal to `radius`, while each pass uses
+-- running sums, so this remains O(width*height) for a fixed number of passes
+-- (and comfortably within the requested O(width*height*radius) ceiling).
+local function softenAlpha(alpha: buffer, width: number, height: number, radius: number): buffer
+	local roundedRadius = math.max(0, math.floor(radius + 0.5))
+	local total = width * height
+	if roundedRadius <= 0 or total == 0 then
+		local copy = buffer.create(total)
+		buffer.copy(copy, 0, alpha, 0, total)
+		return copy
+	end
+
+	local current = alpha
+	local baseRadius = math.floor(roundedRadius / 3)
+	local extra = roundedRadius % 3
+	for pass = 1, 3 do
+		local passRadius = baseRadius + (if pass <= extra then 1 else 0)
+		if passRadius > 0 then
+			current = boxBlurAlpha(current, width, height, passRadius)
+		end
+	end
+	return current
+end
+
+-- Bilinear alpha lookup with transparent sampling beyond the canvas. Fractional
+-- offsets therefore move a shadow smoothly instead of snapping it to pixels.
+local function sampleAlpha(srcBuf: buffer, width: number, height: number, x: number, y: number): number
+	local x0 = math.floor(x)
+	local y0 = math.floor(y)
+	local tx = x - x0
+	local ty = y - y0
+	local value = 0
+	for iy = 0, 1 do
+		local py = y0 + iy
+		if py >= 0 and py < height then
+			local wy = if iy == 0 then 1 - ty else ty
+			for ix = 0, 1 do
+				local px = x0 + ix
+				if px >= 0 and px < width then
+					local wx = if ix == 0 then 1 - tx else tx
+					value += buffer.readu8(srcBuf, (py * width + px) * 4 + 3) * wx * wy
+				end
+			end
+		end
+	end
+	return value
+end
+
+-- Composite a constant-colour alpha field UNDER an RGBA source. Inputs and
+-- output use straight (un-premultiplied) RGBA, so RGB is accumulated in
+-- premultiplied form and divided by the combined alpha only at the end:
+--   A = As + Ab(1-As)
+--   C = (Cs*As + Cb*Ab(1-As)) / A
+-- Fully-transparent pixels retain the source's RGB bleed. It is invisible at
+-- this stage but prevents Roblox's later, alpha-unweighted mipmaps from pulling
+-- black into the silhouette.
+local function compositeTintUnder(
+	srcBuf: buffer,
+	alpha: buffer,
+	width: number,
+	height: number,
+	color: Color3,
+	opacity: number
+): buffer
+	local total = width * height
+	local out = buffer.create(total * 4)
+	local opacityClamped = math.clamp(opacity, 0, 1)
+	if opacityClamped <= 0 then
+		buffer.copy(out, 0, srcBuf, 0, total * 4)
+		return out
+	end
+
+	local tintR = math.clamp(color.R, 0, 1) * 255
+	local tintG = math.clamp(color.G, 0, 1) * 255
+	local tintB = math.clamp(color.B, 0, 1) * 255
+	for i = 0, total - 1 do
+		local off = i * 4
+		local srcA = buffer.readu8(srcBuf, off + 3) / 255
+		local backA = buffer.readu8(alpha, i) / 255 * opacityClamped
+		local backWeight = backA * (1 - srcA)
+		local resultA = srcA + backWeight
+
+		if resultA > 1e-6 then
+			local resultR = (buffer.readu8(srcBuf, off + 0) * srcA + tintR * backWeight) / resultA
+			local resultG = (buffer.readu8(srcBuf, off + 1) * srcA + tintG * backWeight) / resultA
+			local resultB = (buffer.readu8(srcBuf, off + 2) * srcA + tintB * backWeight) / resultA
+			buffer.writeu8(out, off + 0, math.clamp(math.floor(resultR + 0.5), 0, 255))
+			buffer.writeu8(out, off + 1, math.clamp(math.floor(resultG + 0.5), 0, 255))
+			buffer.writeu8(out, off + 2, math.clamp(math.floor(resultB + 0.5), 0, 255))
+		else
+			-- Preserve capture-time alpha bleed when neither layer is visible.
+			buffer.writeu8(out, off + 0, buffer.readu8(srcBuf, off + 0))
+			buffer.writeu8(out, off + 1, buffer.readu8(srcBuf, off + 1))
+			buffer.writeu8(out, off + 2, buffer.readu8(srcBuf, off + 2))
+		end
+		buffer.writeu8(out, off + 3, math.clamp(math.floor(resultA * 255 + 0.5), 0, 255))
+	end
+	return out
+end
+
+-- Add a blurred, offset copy of the source silhouette beneath the image.
+-- Offsets and blurRadius are measured in pixels; offsets may be fractional.
+-- The canvas size is unchanged, so a shadow extending beyond it is clipped.
+function CaptureMath.applyDropShadow(
+	srcBuf: buffer,
+	width: number,
+	height: number,
+	offsetX: number,
+	offsetY: number,
+	blurRadius: number,
+	color: Color3,
+	opacity: number
+): buffer
+	local total = width * height
+	if total == 0 or opacity <= 0 then
+		local out = buffer.create(total * 4)
+		buffer.copy(out, 0, srcBuf, 0, total * 4)
+		return out
+	end
+
+	local shiftedAlpha = buffer.create(total)
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			-- output(x,y) = source(x-offset), which moves the silhouette by offset.
+			local a = sampleAlpha(srcBuf, width, height, x - offsetX, y - offsetY)
+			buffer.writeu8(shiftedAlpha, y * width + x, math.clamp(math.floor(a + 0.5), 0, 255))
+		end
+	end
+	local shadowAlpha = softenAlpha(shiftedAlpha, width, height, blurRadius)
+	return compositeTintUnder(srcBuf, shadowAlpha, width, height, color, opacity)
+end
+
+-- Add a soft colour halo around the source alpha silhouette. The blurred alpha
+-- is composited underneath the unmodified source, so opaque source pixels stay
+-- byte-for-byte visually unchanged and anti-aliased edges combine correctly.
+function CaptureMath.applyOuterGlow(
+	srcBuf: buffer,
+	width: number,
+	height: number,
+	radius: number,
+	color: Color3,
+	opacity: number
+): buffer
+	local total = width * height
+	local roundedRadius = math.max(0, math.floor(radius + 0.5))
+	if total == 0 or roundedRadius <= 0 or opacity <= 0 then
+		local out = buffer.create(total * 4)
+		buffer.copy(out, 0, srcBuf, 0, total * 4)
+		return out
+	end
+
+	local sourceAlpha = buffer.create(total)
+	for i = 0, total - 1 do
+		buffer.writeu8(sourceAlpha, i, buffer.readu8(srcBuf, i * 4 + 3))
+	end
+	local glowAlpha = softenAlpha(sourceAlpha, width, height, roundedRadius)
+	return compositeTintUnder(srcBuf, glowAlpha, width, height, color, opacity)
+end
+
+-- Alpha-weighted bilinear sample of one straight-RGB channel. Weighting RGB by
+-- alpha before interpolation prevents fully-transparent bleed colours from
+-- becoming visible when a shifted channel crosses the silhouette boundary.
+local function sampleColorChannel(
+	srcBuf: buffer,
+	width: number,
+	height: number,
+	x: number,
+	y: number,
+	channel: number
+): number
+	local x0 = math.floor(x)
+	local y0 = math.floor(y)
+	local tx = x - x0
+	local ty = y - y0
+	local weightedColor = 0
+	local weightedAlpha = 0
+	for iy = 0, 1 do
+		local py = y0 + iy
+		if py >= 0 and py < height then
+			local wy = if iy == 0 then 1 - ty else ty
+			for ix = 0, 1 do
+				local px = x0 + ix
+				if px >= 0 and px < width then
+					local wx = if ix == 0 then 1 - tx else tx
+					local off = (py * width + px) * 4
+					local weight = wx * wy * buffer.readu8(srcBuf, off + 3)
+					weightedColor += buffer.readu8(srcBuf, off + channel) * weight
+					weightedAlpha += weight
+				end
+			end
+		end
+	end
+	return if weightedAlpha > 1e-6 then weightedColor / weightedAlpha else 0
+end
+
+-- Horizontal RGB channel separation. Red is shifted left and blue right by
+-- `amount` pixels while green remains anchored; a negative amount reverses the
+-- direction. The original alpha is preserved exactly, so the effect changes
+-- colour without growing or eroding the icon silhouette. Fractional amounts
+-- use alpha-correct bilinear sampling for smooth live-slider updates.
+function CaptureMath.applyChromaticAberration(
+	srcBuf: buffer,
+	width: number,
+	height: number,
+	amount: number
+): buffer
+	local total = width * height
+	local out = buffer.create(total * 4)
+	if total == 0 or math.abs(amount) < 1e-6 then
+		buffer.copy(out, 0, srcBuf, 0, total * 4)
+		return out
+	end
+
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			local off = (y * width + x) * 4
+			local alpha = buffer.readu8(srcBuf, off + 3)
+			if alpha == 0 then
+				-- Effect is invisible here; retain the source's mip-safe RGB bleed.
+				buffer.writeu8(out, off + 0, buffer.readu8(srcBuf, off + 0))
+				buffer.writeu8(out, off + 1, buffer.readu8(srcBuf, off + 1))
+				buffer.writeu8(out, off + 2, buffer.readu8(srcBuf, off + 2))
+			else
+				-- Sampling x+amount moves the red image left; x-amount moves blue right.
+				local red = sampleColorChannel(srcBuf, width, height, x + amount, y, 0)
+				local blue = sampleColorChannel(srcBuf, width, height, x - amount, y, 2)
+				buffer.writeu8(out, off + 0, math.clamp(math.floor(red + 0.5), 0, 255))
+				buffer.writeu8(out, off + 1, buffer.readu8(srcBuf, off + 1))
+				buffer.writeu8(out, off + 2, math.clamp(math.floor(blue + 0.5), 0, 255))
+			end
+			buffer.writeu8(out, off + 3, alpha)
+		end
 	end
 	return out
 end

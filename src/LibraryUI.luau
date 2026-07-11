@@ -4,31 +4,34 @@
 -- Builds a separate DockWidgetPluginGui populated from the Library store. The
 -- root view shows folders (sorted newest first) followed by items in the root;
 -- entering a folder swaps the list to that folder's items. Renames happen via
--- double-click → inline TextBox; moving an item happens via the Move ▾ popup
+-- double-click → inline TextBox; moving an item happens via the Move to… popup
 -- or by drag-and-drop onto a folder row (or onto the Back button when inside
 -- a folder, which drops it back to the root).
 --
 -- Wired in init.server.luau via:
 --   LibraryUI.create({ widget, plugin, ui, library })
 -- The caller owns the widget creation (so it can be linked to a toolbar button)
--- and just hands the configured PluginGui to this module to fill in.
+-- and just hands the configured PluginGui to this module to fill in. `ui` is
+-- the v2 kit bound to the widget (UI.bind); colors come from Theme roles or
+-- live `ui.theme.*` reads at paint time so the dock re-themes on Studio flips.
 
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local AssetService = game:GetService("AssetService")
 
+local Theme = require(script.Parent.Theme)
+
 local LibraryUI = {}
 
-local CARD_HEIGHT = 86
+-- 8px pad top/bottom + the 64px thumbnail exactly: anything taller leaves a
+-- dead strip under the thumb.
+local CARD_HEIGHT = 80
 local THUMB_SIZE = 64
 local FOLDER_ROW_HEIGHT = 40
 local ACTION_COL_W = 96
 -- Two MouseButton1Click events within this window count as a double-click.
 -- Roblox has no built-in DoubleClick on GuiObject, so we track timing manually.
 local DOUBLE_CLICK_S = 0.4
-
-local FOLDER_ROW_BG = Color3.fromRGB(38, 40, 48)
-local FOLDER_ROW_BG_HOVER = Color3.fromRGB(48, 51, 64)
 
 local function trim(s: string): string
 	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -105,7 +108,6 @@ local function makeRenameableName(parent: Instance, opts: {
 	text: string,
 	font: Enum.Font,
 	textSize: number,
-	color: Color3,
 	position: UDim2,
 	size: UDim2,
 	placeholder: string?,
@@ -114,7 +116,6 @@ local function makeRenameableName(parent: Instance, opts: {
 })
 	local label = Instance.new("TextLabel")
 	label.BackgroundTransparency = 1
-	label.TextColor3 = opts.color
 	label.Font = opts.font
 	label.TextSize = opts.textSize
 	label.TextXAlignment = Enum.TextXAlignment.Left
@@ -122,21 +123,22 @@ local function makeRenameableName(parent: Instance, opts: {
 	label.Text = opts.text
 	label.Size = opts.size
 	label.Position = opts.position
+	Theme.mark(label, "text")
 	label.Parent = parent
 
 	local input = Instance.new("TextBox")
 	input.BackgroundTransparency = 1
-	input.TextColor3 = opts.color
 	input.Font = opts.font
 	input.TextSize = opts.textSize
 	input.TextXAlignment = Enum.TextXAlignment.Left
 	input.ClearTextOnFocus = false
 	input.Text = opts.text
 	input.PlaceholderText = opts.placeholder or ""
-	input.PlaceholderColor3 = Color3.fromRGB(120, 122, 135)
+	input.PlaceholderColor3 = Theme.get().dimText
 	input.Visible = false
 	input.Size = opts.size
 	input.Position = opts.position
+	Theme.mark(input, "text")
 	input.Parent = parent
 
 	local catcher = Instance.new("TextButton")
@@ -166,6 +168,7 @@ local function makeRenameableName(parent: Instance, opts: {
 		label.Visible = false
 		catcher.Visible = false
 		input.Text = label.Text
+		input.PlaceholderColor3 = Theme.get().dimText -- live read: theme may have flipped
 		input.Visible = true
 		input:CaptureFocus()
 		task.defer(function()
@@ -222,8 +225,17 @@ function LibraryUI.create(deps: {
 
 	local corner = ui.corner
 	local stroke = ui.stroke
+	local themedStroke = ui.themedStroke
+	local onTheme = ui.onTheme
+	local makeLabel = ui.makeLabel
 	local makeButton = ui.makeButton
-	local addLeftIcon = ui.addLeftIcon
+	local makeGlyphButton = ui.makeGlyphButton
+	local makeTextBox = ui.makeTextBox
+	local applyFont = ui.applyFont
+	-- Live token proxy: every `theme.X` read resolves against the CURRENT
+	-- Studio theme, so reading it inside paint/refresh functions (instead of
+	-- caching Color3s at create time) keeps state-driven colors theme-correct.
+	local theme = ui.theme
 
 	-- Track which folder we are looking at. nil = root.
 	local currentFolderId: number? = nil
@@ -239,19 +251,23 @@ function LibraryUI.create(deps: {
 		end
 	end
 
-	-- Root background.
+	-- Root background. Registered with Theme so every role-marked descendant
+	-- (including rows built later by rebuild) repaints on Studio theme flips.
 	local root = Instance.new("Frame")
-	root.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 	root.BorderSizePixel = 0
 	root.Size = UDim2.fromScale(1, 1)
+	Theme.mark(root, "mainBg")
 	root.Parent = widget
+	Theme.addRoot(root)
 
-	-- Header: title + breadcrumb + navigation + live search.
-	local HEADER_H = 120
+	-- Header: title + breadcrumb (left) with the nav buttons right-aligned on
+	-- the SAME band (bottom-aligned to the crumb line — a separate button row
+	-- left a strip of dead space), then the live search below.
+	local HEADER_H = 96
 	local header = Instance.new("Frame")
-	header.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 	header.BorderSizePixel = 0
 	header.Size = UDim2.new(1, 0, 0, HEADER_H)
+	Theme.mark(header, "titlebarBg")
 	header.Parent = root
 
 	local headerPad = Instance.new("UIPadding")
@@ -261,63 +277,44 @@ function LibraryUI.create(deps: {
 	headerPad.PaddingRight = UDim.new(0, 12)
 	headerPad.Parent = header
 
-	local title = Instance.new("TextLabel")
-	title.BackgroundTransparency = 1
-	title.Font = Enum.Font.GothamBold
-	title.TextSize = 16
-	title.TextColor3 = Color3.fromRGB(240, 240, 250)
-	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.Text = "Library"
-	title.Size = UDim2.new(1, 0, 0, 22)
+	local title = makeLabel("Library", header, { size = 16, weight = Enum.FontWeight.Bold, height = 22 })
 	title.Position = UDim2.new(0, 0, 0, 0)
-	title.Parent = header
 
-	local crumb = Instance.new("TextLabel")
-	crumb.BackgroundTransparency = 1
-	crumb.Font = Enum.Font.Gotham
-	crumb.TextSize = 12
-	crumb.TextColor3 = Color3.fromRGB(150, 152, 165)
-	crumb.TextXAlignment = Enum.TextXAlignment.Left
-	crumb.TextTruncate = Enum.TextTruncate.AtEnd
-	crumb.Text = "All icons"
-	crumb.Size = UDim2.new(1, 0, 0, 16)
+	local crumb = makeLabel("All icons", header, { size = 12, role = "subText", height = 16 })
 	crumb.Position = UDim2.new(0, 0, 0, 24)
-	crumb.Parent = header
+	-- Buttons share this band now; keep long folder names from running under them.
+	crumb.Size = UDim2.new(1, -212, 0, 16)
 
-	local backBtn = makeButton("Back", header)
-	backBtn.Size = UDim2.new(0, 78, 0, 26)
-	backBtn.Position = UDim2.new(0, 0, 0, 46)
-	backBtn.TextSize = 12
-	backBtn.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
+	local newFolderBtn = makeButton("New folder", header, { variant = "primary", width = 116, height = 26, size = 12 })
+	newFolderBtn.AnchorPoint = Vector2.new(1, 1)
+	newFolderBtn.Position = UDim2.new(1, 0, 0, 40)
+	ui.addButtonIcon(newFolderBtn, "folderPlus", { size = 13, role = "imageAccentText" })
+
+	local backBtn = makeButton("Back", header, { width = 78, height = 26, size = 12 })
+	backBtn.AnchorPoint = Vector2.new(1, 1)
+	backBtn.Position = UDim2.new(1, -124, 0, 40)
 	backBtn.Visible = false
-	addLeftIcon(backBtn, "133828432805973", { size = 14 })
+	ui.addButtonIcon(backBtn, "chevronLeft", { size = 10 })
 
-	local newFolderBtn = makeButton("New folder", header)
-	newFolderBtn.Size = UDim2.new(0, 116, 0, 26)
-	newFolderBtn.Position = UDim2.new(1, -116, 0, 46)
-	newFolderBtn.TextSize = 12
-	newFolderBtn.BackgroundColor3 = Color3.fromRGB(70, 130, 90)
-	addLeftIcon(newFolderBtn, "131089953504032", { size = 14 })
-
-	local searchBox = Instance.new("TextBox")
-	searchBox.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
-	searchBox.BorderSizePixel = 0
-	searchBox.TextColor3 = Color3.fromRGB(235, 235, 242)
-	searchBox.PlaceholderColor3 = Color3.fromRGB(125, 128, 142)
-	searchBox.PlaceholderText = "Search icons, folders, or asset IDs"
-	searchBox.Font = Enum.Font.Gotham
-	searchBox.TextSize = 12
-	searchBox.TextXAlignment = Enum.TextXAlignment.Left
-	searchBox.ClearTextOnFocus = false
-	searchBox.Text = ""
-	searchBox.Size = UDim2.new(1, 0, 0, 28)
-	searchBox.Position = UDim2.new(0, 0, 0, 80)
-	corner(searchBox, 4)
-	local searchPad = Instance.new("UIPadding")
-	searchPad.PaddingLeft = UDim.new(0, 9)
-	searchPad.PaddingRight = UDim.new(0, 9)
-	searchPad.Parent = searchBox
-	searchBox.Parent = header
+	local searchBox = makeTextBox("", header, {
+		fullWidth = true,
+		height = 28,
+		mono = false,
+		textSize = 12,
+		placeholder = "Search icons, folders, or asset IDs",
+	})
+	searchBox.Position = UDim2.new(0, 0, 0, 48)
+	do
+		-- Magnifier inside the field; widen the box's text padding past it.
+		local mag = ui.makeIcon("magnifier", searchBox, { size = 13, role = "imageDimText" })
+		mag.AnchorPoint = Vector2.new(0, 0.5)
+		mag.Position = UDim2.new(0, 0, 0.5, 0)
+		local boxPad = searchBox:FindFirstChildWhichIsA("UIPadding")
+		if boxPad then
+			boxPad.PaddingLeft = UDim.new(0, 24)
+			mag.Position = UDim2.new(0, -17, 0.5, 0)
+		end
+	end
 
 	-- Scrolling content area for folders + item cards.
 	local scroll = Instance.new("ScrollingFrame")
@@ -327,8 +324,8 @@ function LibraryUI.create(deps: {
 	scroll.CanvasSize = UDim2.new()
 	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	scroll.ScrollBarThickness = 6
-	scroll.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90)
 	scroll.BorderSizePixel = 0
+	onTheme(scroll, function() scroll.ScrollBarImageColor3 = theme.separator end)
 	scroll.Parent = root
 
 	local scrollPad = Instance.new("UIPadding")
@@ -344,19 +341,15 @@ function LibraryUI.create(deps: {
 	scrollList.Parent = scroll
 
 	-- Empty-state label (shown when the current view has no items + no folders).
-	local emptyLabel = Instance.new("TextLabel")
-	emptyLabel.BackgroundTransparency = 1
-	emptyLabel.Font = Enum.Font.Gotham
-	emptyLabel.TextSize = 13
-	emptyLabel.TextColor3 = Color3.fromRGB(150, 152, 165)
-	emptyLabel.TextXAlignment = Enum.TextXAlignment.Center
+	local emptyLabel = makeLabel(
+		"No icons yet.\n\nUpload one from PixelForge to start your library.",
+		scroll,
+		{ size = 13, role = "subText", wrap = true, xAlign = Enum.TextXAlignment.Center }
+	)
 	emptyLabel.TextYAlignment = Enum.TextYAlignment.Top
-	emptyLabel.TextWrapped = true
-	emptyLabel.Text = "No icons yet.\n\nUpload one from PixelForge to start your library."
 	emptyLabel.Size = UDim2.new(1, 0, 0, 80)
 	emptyLabel.LayoutOrder = 1000
 	emptyLabel.Visible = false
-	emptyLabel.Parent = scroll
 
 	local rebuild: () -> ()
 
@@ -392,15 +385,16 @@ function LibraryUI.create(deps: {
 		catcher.MouseButton1Click:Connect(closePopup)
 
 		local card = Instance.new("Frame")
-		card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
 		card.BorderSizePixel = 0
 		card.AnchorPoint = Vector2.new(0.5, 0.5)
 		card.Position = UDim2.fromScale(0.5, 0.5)
 		card.Size = UDim2.new(1, -40, 0, 0)
 		card.AutomaticSize = Enum.AutomaticSize.Y
 		card.ZIndex = 101
-		corner(card, 6)
-		stroke(card, Color3.fromRGB(180, 90, 90), 1)
+		Theme.mark(card, "surfaceBg")
+		corner(card, 3)
+		-- Danger accent: paint-time read is enough for a transient dialog.
+		stroke(card, theme.error, 1)
 		card.Parent = root
 
 		local pad = Instance.new("UIPadding")
@@ -415,34 +409,24 @@ function LibraryUI.create(deps: {
 		list.SortOrder = Enum.SortOrder.LayoutOrder
 		list.Parent = card
 
-		local titleLbl = Instance.new("TextLabel")
-		titleLbl.BackgroundTransparency = 1
-		titleLbl.Font = Enum.Font.GothamBold
-		titleLbl.TextSize = 15
-		titleLbl.TextColor3 = Color3.fromRGB(240, 240, 250)
-		titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-		titleLbl.TextWrapped = true
-		titleLbl.Text = opts.title
-		titleLbl.Size = UDim2.new(1, 0, 0, 0)
-		titleLbl.AutomaticSize = Enum.AutomaticSize.Y
+		local titleLbl = makeLabel(opts.title, card, {
+			size = 15,
+			weight = Enum.FontWeight.Bold,
+			wrap = true,
+			autoHeight = true,
+		})
 		titleLbl.LayoutOrder = 1
 		titleLbl.ZIndex = 102
-		titleLbl.Parent = card
 
-		local bodyLbl = Instance.new("TextLabel")
-		bodyLbl.BackgroundTransparency = 1
-		bodyLbl.Font = Enum.Font.Gotham
-		bodyLbl.TextSize = 13
-		bodyLbl.TextColor3 = Color3.fromRGB(200, 200, 215)
-		bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
+		local bodyLbl = makeLabel(opts.body, card, {
+			size = 13,
+			role = "subText",
+			wrap = true,
+			autoHeight = true,
+		})
 		bodyLbl.TextYAlignment = Enum.TextYAlignment.Top
-		bodyLbl.TextWrapped = true
-		bodyLbl.Text = opts.body
-		bodyLbl.Size = UDim2.new(1, 0, 0, 0)
-		bodyLbl.AutomaticSize = Enum.AutomaticSize.Y
 		bodyLbl.LayoutOrder = 2
 		bodyLbl.ZIndex = 102
-		bodyLbl.Parent = card
 
 		local row = Instance.new("Frame")
 		row.BackgroundTransparency = 1
@@ -458,18 +442,14 @@ function LibraryUI.create(deps: {
 		rowLayout.SortOrder = Enum.SortOrder.LayoutOrder
 		rowLayout.Parent = row
 
-		local cancelBtn = makeButton("Cancel", row)
+		local cancelBtn = makeButton("Cancel", row, { size = 13 })
 		cancelBtn.Size = UDim2.new(0, 84, 1, 0)
-		cancelBtn.TextSize = 13
-		cancelBtn.BackgroundColor3 = Color3.fromRGB(60, 62, 75)
 		cancelBtn.LayoutOrder = 1
 		cancelBtn.ZIndex = 103
 		cancelBtn.MouseButton1Click:Connect(closePopup)
 
-		local confirmBtn = makeButton(opts.confirmLabel, row)
+		local confirmBtn = makeButton(opts.confirmLabel, row, { variant = "danger", size = 13 })
 		confirmBtn.Size = UDim2.new(0, 140, 1, 0)
-		confirmBtn.TextSize = 13
-		confirmBtn.BackgroundColor3 = Color3.fromRGB(160, 70, 70)
 		confirmBtn.LayoutOrder = 2
 		confirmBtn.ZIndex = 103
 		confirmBtn.MouseButton1Click:Connect(function()
@@ -484,10 +464,17 @@ function LibraryUI.create(deps: {
 	end
 
 	-- Small popup menu (the kebab ⋯ button on rows/cards uses this). Entries
-	-- are `{ label, onClick, danger? }`. A transparent click-catcher beneath
+	-- are `{ label, onClick, danger?, disabled? }`. A transparent click-catcher beneath
 	-- the menu dismisses it on outside-click; clicks on entries take input
 	-- first thanks to ZIndex layering.
-	local function openMenu(anchor: GuiObject, entries: { { label: string, onClick: () -> (), danger: boolean? } })
+	-- Kept local (not the kit's openMenu) so the single-popup discipline
+	-- (`activePopupClose`) covers menus AND confirm dialogs together.
+	local function openMenu(anchor: GuiObject, entries: { {
+		label: string,
+		onClick: () -> (),
+		danger: boolean?,
+		disabled: boolean?,
+	} }, width: number?)
 		closePopup()
 
 		local catcher = Instance.new("TextButton")
@@ -500,14 +487,18 @@ function LibraryUI.create(deps: {
 		catcher.Parent = root
 		catcher.MouseButton1Click:Connect(closePopup)
 
-		local menu = Instance.new("Frame")
-		menu.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+		local menu = Instance.new("ScrollingFrame")
 		menu.BorderSizePixel = 0
 		menu.ZIndex = 51
-		menu.AutomaticSize = Enum.AutomaticSize.Y
-		menu.AnchorPoint = Vector2.new(1, 0)
-		corner(menu, 4)
-		stroke(menu, Color3.fromRGB(80, 80, 95), 1)
+		menu.CanvasSize = UDim2.new()
+		menu.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		menu.ScrollBarThickness = 4
+		menu.ScrollBarImageColor3 = theme.border -- transient popup: painted at open
+		menu.ScrollingDirection = Enum.ScrollingDirection.Y
+		menu.AnchorPoint = Vector2.zero
+		Theme.mark(menu, "titlebarBg")
+		corner(menu, 3)
+		themedStroke(menu, "border")
 
 		local pad = Instance.new("UIPadding")
 		pad.PaddingTop = UDim.new(0, 4)
@@ -519,46 +510,89 @@ function LibraryUI.create(deps: {
 		list.Parent = menu
 
 		for i, entry in entries do
-			local restColor = if entry.danger then Color3.fromRGB(220, 130, 130) else Color3.fromRGB(230, 230, 240)
-			local hoverColor = if entry.danger then Color3.fromRGB(80, 40, 40) else Color3.fromRGB(55, 60, 75)
+			-- Entry colors read live at open; the menu never outlives a flip.
+			local restColor = if entry.disabled then theme.dimText
+				elseif entry.danger then theme.error
+				else theme.text
 			local b = Instance.new("TextButton")
 			b.AutoButtonColor = false
-			b.BackgroundColor3 = Color3.fromRGB(35, 37, 45)
+			b.BackgroundTransparency = 1
 			b.BorderSizePixel = 0
 			b.TextColor3 = restColor
-			b.Font = Enum.Font.Gotham
+			applyFont(b)
 			b.TextSize = 12
 			b.TextXAlignment = Enum.TextXAlignment.Left
+			b.TextTruncate = Enum.TextTruncate.AtEnd
 			b.Text = "  " .. entry.label
 			b.Size = UDim2.new(1, 0, 0, 24)
 			b.ZIndex = 52
 			b.LayoutOrder = i
 			b.Parent = menu
-			b.MouseEnter:Connect(function() b.BackgroundColor3 = hoverColor end)
-			b.MouseLeave:Connect(function() b.BackgroundColor3 = Color3.fromRGB(35, 37, 45) end)
-			b.MouseButton1Click:Connect(function()
-				closePopup()
-				entry.onClick()
-			end)
+			if not entry.disabled then
+				b.MouseEnter:Connect(function()
+					b.BackgroundTransparency = 0
+					b.BackgroundColor3 = theme.selected
+				end)
+				b.MouseLeave:Connect(function()
+					b.BackgroundTransparency = 1
+				end)
+				b.MouseButton1Click:Connect(function()
+					closePopup()
+					entry.onClick()
+				end)
+			end
 		end
 
-		-- Position the menu so its right edge aligns with the anchor's right
-		-- edge (kebab buttons live near the right of the row; this keeps the
-		-- menu inside the widget rather than spilling past the right margin).
+		-- Keep long Move-to lists bounded and scrollable, then flip above a low
+		-- anchor when needed. Clamp both axes so every destination stays reachable.
 		local anchorPos = anchor.AbsolutePosition
 		local anchorSize = anchor.AbsoluteSize
 		local rootPos = root.AbsolutePosition
-		menu.Position = UDim2.fromOffset(
-			anchorPos.X + anchorSize.X - rootPos.X,
-			anchorPos.Y + anchorSize.Y - rootPos.Y + 2
-		)
-		menu.Size = UDim2.new(0, 140, 0, 0)
+		local menuWidth = math.min(width or 140, math.max(120, root.AbsoluteSize.X - 8))
+		local menuHeight = math.min(#entries, 10) * 24 + 8
+		menuHeight = math.min(menuHeight, math.max(32, root.AbsoluteSize.Y - 8))
+		local x = anchorPos.X + anchorSize.X - rootPos.X - menuWidth
+		local y = anchorPos.Y + anchorSize.Y - rootPos.Y + 2
+		if y + menuHeight > root.AbsoluteSize.Y - 4 then
+			y = anchorPos.Y - rootPos.Y - menuHeight - 2
+		end
+		x = math.clamp(x, 4, math.max(4, root.AbsoluteSize.X - menuWidth - 4))
+		y = math.clamp(y, 4, math.max(4, root.AbsoluteSize.Y - menuHeight - 4))
+		menu.Position = UDim2.fromOffset(x, y)
+		menu.Size = UDim2.fromOffset(menuWidth, menuHeight)
 		menu.Parent = root
 
 		activePopupClose = function()
 			pcall(function() menu:Destroy() end)
 			pcall(function() catcher:Destroy() end)
 		end
+	end
+
+	-- Discoverable alternative to thumbnail drag-and-drop. The Library store
+	-- already owns `moveItem`, so this picker is only UI: root plus every flat
+	-- folder, with the current destination visibly checked and disabled.
+	local function openMoveMenu(anchor: GuiObject, item: any)
+		local entries = {}
+		table.insert(entries, {
+			label = if item.folderId == nil then "✓ All icons" else "All icons",
+			disabled = item.folderId == nil,
+			onClick = function() library.moveItem(item.id, nil) end,
+		})
+
+		local folders = table.clone(library.getFolders())
+		table.sort(folders, function(a, b)
+			return string.lower(a.name) < string.lower(b.name)
+		end)
+		for _, folder in folders do
+			local isCurrent = item.folderId == folder.id
+			table.insert(entries, {
+				label = (if isCurrent then "✓ " else "") .. folder.name,
+				disabled = isCurrent,
+				onClick = function() library.moveItem(item.id, folder.id) end,
+			})
+		end
+
+		openMenu(anchor, entries, 190)
 	end
 
 	-- Navigate between root and a folder. Thin wrapper around `currentFolderId
@@ -594,10 +628,9 @@ function LibraryUI.create(deps: {
 	-- was unreliable in plugin context and aborted the drag immediately.
 
 	local DRAG_THRESHOLD = 6
-	-- Drop-target tint: a calm blue rather than green. Green clashed with the
-	-- red × button and washed out the gray item count next to it.
-	local DROP_HIGHLIGHT = Color3.fromRGB(70, 130, 200)
-	local BACK_BTN_BG = Color3.fromRGB(55, 57, 68)
+	-- Drop-target tint: the theme's selection blue rather than green. Green
+	-- clashed with the danger red and washed out the gray item count. Read
+	-- live (`theme.selected`) at highlight time, never cached.
 
 	-- Lookup of currently-rendered folder rows. Each entry stores the row
 	-- TextButton plus a couple of callbacks: `refresh()` recomputes the
@@ -618,7 +651,7 @@ function LibraryUI.create(deps: {
 			drag.hoveredFolderId = nil
 		end
 		if drag.hoveredBack then
-			pcall(function() backBtn.BackgroundColor3 = BACK_BTN_BG end)
+			pcall(function() backBtn.BackgroundColor3 = theme.button end)
 			drag.hoveredBack = false
 		end
 	end
@@ -658,7 +691,7 @@ function LibraryUI.create(deps: {
 			drag.hoveredFolderId = nil
 		end
 		if drag.hoveredBack then
-			pcall(function() backBtn.BackgroundColor3 = BACK_BTN_BG end)
+			pcall(function() backBtn.BackgroundColor3 = theme.button end)
 			drag.hoveredBack = false
 		end
 
@@ -685,7 +718,7 @@ function LibraryUI.create(deps: {
 				and mouse.Y >= pos.Y and mouse.Y < pos.Y + size.Y
 			then
 				drag.hoveredBack = true
-				backBtn.BackgroundColor3 = DROP_HIGHLIGHT
+				backBtn.BackgroundColor3 = theme.selected
 			end
 		end
 	end
@@ -713,16 +746,17 @@ function LibraryUI.create(deps: {
 				drag.started = true
 				-- Materialize the ghost only once we've crossed the threshold,
 				-- so a normal click on the thumbnail doesn't flash a ghost.
+				-- Ghost colors are paint-time reads; it lives for one drag.
 				local ghost = Instance.new("Frame")
-				ghost.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+				ghost.BackgroundColor3 = theme.input
 				ghost.BackgroundTransparency = 0.15
 				ghost.BorderSizePixel = 0
 				ghost.ClipsDescendants = true
 				ghost.AnchorPoint = Vector2.new(0.5, 0.5)
 				ghost.Size = UDim2.fromOffset(THUMB_SIZE, THUMB_SIZE)
 				ghost.ZIndex = 200
-				corner(ghost, 4)
-				stroke(ghost, Color3.fromRGB(120, 180, 220), 2)
+				corner(ghost, 2)
+				stroke(ghost, theme.link, 2)
 				local ghostChecker = Instance.new("ImageLabel")
 				ghostChecker.BackgroundTransparency = 1
 				ghostChecker.BorderSizePixel = 0
@@ -772,27 +806,30 @@ function LibraryUI.create(deps: {
 		local row = Instance.new("TextButton")
 		row.AutoButtonColor = false
 		row.Text = ""
-		row.BackgroundColor3 = FOLDER_ROW_BG
 		row.BorderSizePixel = 0
 		row.Size = UDim2.new(1, 0, 0, FOLDER_ROW_HEIGHT)
 		row.LayoutOrder = order
-		corner(row, 6)
-		stroke(row, Color3.fromRGB(55, 57, 68), 1)
+		corner(row, 3)
+		themedStroke(row, "border")
 		row.Parent = scroll
 
 		local hovered = false
 		local dragHover = false
 
+		-- All three states read tokens live so a theme flip mid-hover (or the
+		-- sweep after one) never strands a stale color.
 		local function refreshBg()
 			if dragHover then
-				row.BackgroundColor3 = DROP_HIGHLIGHT
+				row.BackgroundColor3 = theme.selected
 			elseif hovered then
-				row.BackgroundColor3 = FOLDER_ROW_BG_HOVER
+				row.BackgroundColor3 = theme.buttonHover
 			else
-				row.BackgroundColor3 = FOLDER_ROW_BG
+				row.BackgroundColor3 = theme.surface
 			end
 		end
-		refreshBg()
+		-- onTheme paints now AND re-asserts the state-derived color on flips
+		-- (a plain Theme.mark can't know about hover/dragHover).
+		onTheme(row, refreshBg)
 
 		row.MouseEnter:Connect(function()
 			hovered = true
@@ -812,14 +849,15 @@ function LibraryUI.create(deps: {
 		pad.PaddingRight = UDim.new(0, 10)
 		pad.Parent = row
 
-		-- Folder glyph
+		-- Folder glyph (image asset kept; only its tint is themed).
 		local glyph = Instance.new("ImageLabel")
 		glyph.BackgroundTransparency = 1
-		glyph.Image = "rbxassetid://131089953504032"
-		glyph.ImageColor3 = Color3.fromRGB(220, 180, 100)
-		glyph.Size = UDim2.fromOffset(18, 18)
+		glyph.Image = ui.ICONS.folder
+		glyph.ScaleType = Enum.ScaleType.Fit
+		glyph.Size = UDim2.fromOffset(16, 16)
 		glyph.AnchorPoint = Vector2.new(0, 0.5)
 		glyph.Position = UDim2.new(0, 0, 0.5, 0)
+		onTheme(glyph, function() glyph.ImageColor3 = theme.warning end)
 		glyph.Parent = row
 
 		-- The name catcher forwards single clicks to the row's open action
@@ -828,9 +866,8 @@ function LibraryUI.create(deps: {
 		-- exclusively through the kebab menu (which calls enterEditMode).
 		local nameHandle = makeRenameableName(row, {
 			text = folder.name,
-			font = Enum.Font.GothamMedium,
+			font = Enum.Font.SourceSansSemibold,
 			textSize = 13,
-			color = Color3.fromRGB(230, 230, 240),
 			size = UDim2.new(1, -130, 1, 0),
 			position = UDim2.new(0, 22, 0, 0),
 			placeholder = "Folder name",
@@ -840,42 +877,24 @@ function LibraryUI.create(deps: {
 			end,
 		})
 
-		local countLabel = Instance.new("TextLabel")
-		countLabel.BackgroundTransparency = 1
-		countLabel.Font = Enum.Font.Gotham
-		countLabel.TextSize = 11
-		countLabel.TextColor3 = Color3.fromRGB(140, 142, 155)
-		countLabel.TextXAlignment = Enum.TextXAlignment.Right
-		countLabel.Text = string.format("%d item%s", itemCount, if itemCount == 1 then "" else "s")
+		local countLabel = makeLabel(
+			string.format("%d item%s", itemCount, if itemCount == 1 then "" else "s"),
+			row,
+			{ size = 11, role = "dimText", xAlign = Enum.TextXAlignment.Right }
+		)
 		countLabel.Size = UDim2.new(0, 70, 1, 0)
 		countLabel.Position = UDim2.new(1, -104, 0, 0)
 		-- A bare TextLabel doesn't absorb clicks, so the row's MouseButton1Click
 		-- still fires when the user clicks over the count text. Good — keeps
 		-- the open-on-click affordance broad.
-		countLabel.Parent = row
 
-		-- Kebab menu: replaces the old × delete button. Hosts Rename + Delete.
-		local kebab = Instance.new("TextButton")
-		kebab.AutoButtonColor = false
-		kebab.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-		kebab.BorderSizePixel = 0
-		kebab.Text = ""
-		kebab.Size = UDim2.new(0, 26, 0, 24)
-		kebab.Position = UDim2.new(1, -26, 0.5, -12)
-		corner(kebab, 4)
-		kebab.Parent = row
+		-- Kebab menu (kit glyph button; hover handled by AutoButtonColor).
+		-- Hosts Rename + Delete.
+		local kebab = makeGlyphButton("⋯", row, { size = 24, glyphSize = 14, variant = "button" })
+		kebab.AnchorPoint = Vector2.new(1, 0.5)
+		kebab.Position = UDim2.new(1, 0, 0.5, 0)
 		if ui.addTooltip then ui.addTooltip(kebab, "Rename or delete this folder.") end
 
-		local kebabIcon = Instance.new("ImageLabel")
-		kebabIcon.BackgroundTransparency = 1
-		kebabIcon.Image = "rbxassetid://90740928016748"
-		kebabIcon.ImageColor3 = Color3.fromRGB(230, 230, 240)
-		kebabIcon.Size = UDim2.fromOffset(16, 16)
-		kebabIcon.AnchorPoint = Vector2.new(0.5, 0.5)
-		kebabIcon.Position = UDim2.fromScale(0.5, 0.5)
-		kebabIcon.Parent = kebab
-		kebab.MouseEnter:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(72, 75, 88) end)
-		kebab.MouseLeave:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(55, 57, 68) end)
 		kebab.MouseButton1Click:Connect(function()
 			openMenu(kebab, {
 				{ label = "Rename", onClick = function() nameHandle.enterEditMode() end },
@@ -930,14 +949,14 @@ function LibraryUI.create(deps: {
 
 	-- ---------- Item card -------------------------------------------------
 
-	local function buildItemCard(item: any, order: number)
+	local function buildItemCard(item: any, order: number, folderPath: string?)
 		local card = Instance.new("Frame")
-		card.BackgroundColor3 = Color3.fromRGB(38, 40, 48)
 		card.BorderSizePixel = 0
 		card.Size = UDim2.new(1, 0, 0, CARD_HEIGHT)
 		card.LayoutOrder = order
-		corner(card, 6)
-		stroke(card, Color3.fromRGB(55, 57, 68), 1)
+		Theme.mark(card, "surfaceBg")
+		corner(card, 3)
+		themedStroke(card, "border")
 		card.Parent = scroll
 
 		local pad = Instance.new("UIPadding")
@@ -953,13 +972,13 @@ function LibraryUI.create(deps: {
 		-- input directly; AutoButtonColor off so we don't get the default
 		-- tint on press.
 		local thumbWrap = Instance.new("Frame")
-		thumbWrap.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
 		thumbWrap.BorderSizePixel = 0
 		thumbWrap.ClipsDescendants = true
 		thumbWrap.Size = UDim2.fromOffset(THUMB_SIZE, THUMB_SIZE)
-		thumbWrap.Position = UDim2.new(0, 0, 0, 1)
-		corner(thumbWrap, 4)
-		stroke(thumbWrap, Color3.fromRGB(55, 57, 68), 1)
+		thumbWrap.Position = UDim2.new(0, 0, 0, 0)
+		Theme.mark(thumbWrap, "sunkenBg")
+		corner(thumbWrap, 2)
+		themedStroke(thumbWrap, "border")
 		thumbWrap.Parent = card
 
 		local checkerBg = Instance.new("ImageLabel")
@@ -1006,9 +1025,8 @@ function LibraryUI.create(deps: {
 		local MID_LEFT = THUMB_SIZE + 12
 		local nameHandle = makeRenameableName(card, {
 			text = item.name,
-			font = Enum.Font.GothamMedium,
+			font = Enum.Font.SourceSansSemibold,
 			textSize = 13,
-			color = Color3.fromRGB(230, 230, 240),
 			size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 20),
 			position = UDim2.new(0, MID_LEFT, 0, 0),
 			placeholder = "Icon name",
@@ -1018,9 +1036,7 @@ function LibraryUI.create(deps: {
 		})
 
 		local idBox = Instance.new("TextBox")
-		idBox.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
 		idBox.BorderSizePixel = 0
-		idBox.TextColor3 = Color3.fromRGB(190, 200, 220)
 		idBox.Font = Enum.Font.Code
 		idBox.TextSize = 12
 		idBox.Text = item.assetId
@@ -1032,7 +1048,10 @@ function LibraryUI.create(deps: {
 		idBox.TextTruncate = Enum.TextTruncate.AtEnd
 		idBox.Size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 20)
 		idBox.Position = UDim2.new(0, MID_LEFT, 0, 22)
-		corner(idBox, 3)
+		Theme.mark(idBox, "inputBg")
+		onTheme(idBox, function() idBox.TextColor3 = theme.subText end)
+		corner(idBox, 2)
+		themedStroke(idBox, "inputBorder")
 		local idPad = Instance.new("UIPadding")
 		idPad.PaddingLeft = UDim.new(0, 6)
 		idPad.PaddingRight = UDim.new(0, 6)
@@ -1045,16 +1064,33 @@ function LibraryUI.create(deps: {
 			end)
 		end)
 
-		local dateLbl = Instance.new("TextLabel")
-		dateLbl.BackgroundTransparency = 1
-		dateLbl.Font = Enum.Font.Gotham
-		dateLbl.TextSize = 10
-		dateLbl.TextColor3 = Color3.fromRGB(120, 122, 135)
-		dateLbl.TextXAlignment = Enum.TextXAlignment.Left
-		dateLbl.Text = shortDate(item.createdAt)
-		dateLbl.Size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 14)
-		dateLbl.Position = UDim2.new(0, MID_LEFT, 0, 46)
-		dateLbl.Parent = card
+		local dateText = shortDate(item.createdAt)
+		if folderPath then
+			-- Root search spans every folder. Make a nested result's location
+			-- explicit and clickable so the user can jump straight to its folder.
+			local pathBtn = Instance.new("TextButton")
+			pathBtn.AutoButtonColor = false
+			pathBtn.BackgroundTransparency = 1
+			pathBtn.BorderSizePixel = 0
+			applyFont(pathBtn)
+			pathBtn.TextSize = 11
+			pathBtn.TextXAlignment = Enum.TextXAlignment.Left
+			pathBtn.TextTruncate = Enum.TextTruncate.AtEnd
+			pathBtn.Text = folderPath .. (if dateText ~= "" then "  ·  " .. dateText else "")
+			pathBtn.Size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 14)
+			pathBtn.Position = UDim2.new(0, MID_LEFT, 0, 46)
+			Theme.mark(pathBtn, "subText")
+			pathBtn.Parent = card
+			-- Hover swaps to the live link color; leave re-reads subText.
+			pathBtn.MouseEnter:Connect(function() pathBtn.TextColor3 = theme.link end)
+			pathBtn.MouseLeave:Connect(function() pathBtn.TextColor3 = theme.subText end)
+			pathBtn.MouseButton1Click:Connect(function() navigate(item.folderId) end)
+			if ui.addTooltip then ui.addTooltip(pathBtn, "Open this icon's folder.") end
+		else
+			local dateLbl = makeLabel(dateText, card, { size = 11, role = "dimText" })
+			dateLbl.Size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 14)
+			dateLbl.Position = UDim2.new(0, MID_LEFT, 0, 46)
+		end
 
 		-- Right column: action buttons stacked vertically.
 		local actionCol = Instance.new("Frame")
@@ -1066,24 +1102,15 @@ function LibraryUI.create(deps: {
 		local actionList = Instance.new("UIListLayout")
 		actionList.Padding = UDim.new(0, 4)
 		actionList.SortOrder = Enum.SortOrder.LayoutOrder
+		actionList.VerticalAlignment = Enum.VerticalAlignment.Center
 		actionList.Parent = actionCol
 
-		-- Move-to-folder is handled by drag-and-drop on the thumbnail now.
-		-- No Move ▾ button — keeps the action column to the two things you
-		-- can't do via gesture (clipboard copy, removal).
+		-- Keep the compact two-row action column: Move is an explicit entry in
+		-- the More menu below, and thumbnail drag-and-drop remains the fast path.
 
-		local copyBtn = Instance.new("TextButton")
-		copyBtn.AutoButtonColor = true
-		copyBtn.BackgroundColor3 = Color3.fromRGB(60, 100, 130)
-		copyBtn.BorderSizePixel = 0
-		copyBtn.TextColor3 = Color3.fromRGB(240, 240, 240)
-		copyBtn.Font = Enum.Font.GothamMedium
-		copyBtn.TextSize = 12
-		copyBtn.Text = "Copy ID"
-		copyBtn.Size = UDim2.new(1, 0, 0, 22)
+		local copyBtn = makeButton("Copy ID", actionCol, { size = 12, height = 22 })
 		copyBtn.LayoutOrder = 2
-		corner(copyBtn, 4)
-		copyBtn.Parent = actionCol
+		ui.addButtonIcon(copyBtn, "copy", { size = 11, pad = 6 })
 		copyBtn.MouseButton1Click:Connect(function()
 			local copied = tryClipboard(item.assetId)
 			-- Always reselect for the manual Ctrl+C fallback.
@@ -1097,33 +1124,21 @@ function LibraryUI.create(deps: {
 			task.delay(1.0, function() copyBtn.Text = prev end)
 		end)
 
-		-- Kebab menu: replaces the old Remove button. Holds Rename + Remove
-		-- (parallel to the folder row kebab) so users who don't know the
-		-- double-click rename trick still have a discoverable path.
-		local kebab = Instance.new("TextButton")
-		kebab.AutoButtonColor = false
-		kebab.BackgroundColor3 = Color3.fromRGB(55, 57, 68)
-		kebab.BorderSizePixel = 0
-		kebab.Text = ""
-		kebab.Size = UDim2.new(1, 0, 0, 22)
+		-- Kebab menu (full-width kit button carrying the ⋯ glyph). Holds Move,
+		-- Rename + Remove (parallel to the folder row kebab) so users who don't
+		-- know the double-click rename trick still have a discoverable path.
+		local kebab = makeButton("", actionCol, { size = 14, height = 22 })
 		kebab.LayoutOrder = 3
-		corner(kebab, 4)
-		kebab.Parent = actionCol
-		if ui.addTooltip then ui.addTooltip(kebab, "Rename, copy a legacy Decal ID, or remove this icon.") end
+		do
+			local dots = ui.makeIcon("kebab", kebab, { size = 12, role = "imageButtonText" })
+			dots.AnchorPoint = Vector2.new(0.5, 0.5)
+			dots.Position = UDim2.fromScale(0.5, 0.5)
+		end
 
-		local kebabIcon = Instance.new("ImageLabel")
-		kebabIcon.BackgroundTransparency = 1
-		kebabIcon.Image = "rbxassetid://90141488086499"
-		kebabIcon.ImageColor3 = Color3.fromRGB(230, 230, 240)
-		kebabIcon.Size = UDim2.fromOffset(14, 14)
-		kebabIcon.AnchorPoint = Vector2.new(0.5, 0.5)
-		kebabIcon.Position = UDim2.fromScale(0.5, 0.5)
-		kebabIcon.Parent = kebab
-		kebab.MouseEnter:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(72, 75, 88) end)
-		kebab.MouseLeave:Connect(function() kebab.BackgroundColor3 = Color3.fromRGB(55, 57, 68) end)
 		kebab.MouseButton1Click:Connect(function()
 			local entries = {
 				{ label = "Rename", onClick = function() nameHandle.enterEditMode() end },
+				{ label = "Move to…", onClick = function() openMoveMenu(kebab, item) end },
 			}
 			-- "Copy Decal ID" only when an older upload stored a Decal wrapper id
 			-- distinct from the Image id. New Image uploads have no Decal id and
@@ -1250,14 +1265,21 @@ function LibraryUI.create(deps: {
 		end
 		for _, it in visibleItems do
 			order = order + 1
-			buildItemCard(it, order)
+			local folderPath = nil
+			if query ~= "" and currentFolderId == nil and it.folderId ~= nil then
+				local resultFolder = library.getFolder(it.folderId)
+				if resultFolder then
+					folderPath = "All icons  ›  " .. resultFolder.name
+				end
+			end
+			buildItemCard(it, order, folderPath)
 		end
 
 		emptyLabel.Visible = (#visibleFolders == 0 and #visibleItems == 0)
 		if query ~= "" then
 			emptyLabel.Text = "No matches for \"" .. searchBox.Text .. "\"."
 		elseif currentFolderId ~= nil then
-			emptyLabel.Text = "This folder is empty.\n\nUse Move on any icon to add it here."
+			emptyLabel.Text = "This folder is empty.\n\nGo back to All icons, then drag an icon onto this folder or choose Move to… from its More menu."
 		else
 			emptyLabel.Text = "No icons yet.\n\nUpload one from PixelForge to start your library."
 		end
