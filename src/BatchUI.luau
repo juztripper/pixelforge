@@ -98,6 +98,10 @@ local function gatherTargets(roots)
 	return normalized
 end
 
+-- Shared with the Workflow editor's Preview so a folder selection expands to
+-- the exact same queue a real Batch run would use.
+BatchUI.gatherTargets = gatherTargets
+
 -- Fire-and-forget progress brackets so the Uploader dashboard shows a bar.
 -- localhost only — the plugin never talks to any other host.
 local function batchSignal(endpoint, headers)
@@ -261,7 +265,7 @@ function BatchUI.create(deps)
 			if not workflow then
 				return {
 					jobs = {}, skipped = {}, totalBytes = 0, blocking = true,
-					diagnostics = { { severity = "error", message = "Choose or create a Capture Workflow." } },
+					diagnostics = { { severity = "error", message = "Pick a workflow, or click New to create one." } },
 				}
 			end
 			return WorkflowCompiler.compile(WorkflowSchema, workflow, s.sources, {
@@ -698,9 +702,25 @@ function BatchUI.create(deps)
 
 		-- Export: name, naming mode + live preview, preset, auto-fit.
 		local expPanel = ui.makePanel(cnt, { title = "Capture setup", order = 2 })
+		-- The segmented shows plain labels; s.planMode keeps the internal
+		-- "Simple"/"Workflow" values every other code path compares against.
+		-- Options and the reverse lookup both derive from this ONE table so a
+		-- label reword can never silently break the mapping.
+		local PLAN_MODE_LABELS = { Simple = "One icon each", Workflow = "Use a workflow" }
+		local PLAN_MODE_VALUES = {}
+		for value, label in PLAN_MODE_LABELS do PLAN_MODE_VALUES[label] = value end
+		local modeHint = nil
+		local function refreshModeHint()
+			if not modeHint then return end
+			modeHint.Text = if s.planMode == "Workflow"
+				then "A workflow is a saved recipe that can make several icons per model — variants, recolors, filters."
+				else "Every model in the queue gets one icon, using the naming and preset below."
+		end
 		workflowUi.mode = ui.makeSegmented(expPanel.content, {
-			options = { "Simple", "Workflow" }, default = s.planMode,
-			onChange = function(value)
+			options = { PLAN_MODE_LABELS.Simple, PLAN_MODE_LABELS.Workflow },
+			default = PLAN_MODE_LABELS[s.planMode] or PLAN_MODE_LABELS.Simple,
+			onChange = function(displayValue)
+				local value = PLAN_MODE_VALUES[displayValue] or "Simple"
 				s.planMode = value
 				if value == "Workflow" and not findWorkflow(s.workflowId) then
 					local first = workflowStore.list()[1]
@@ -708,11 +728,15 @@ function BatchUI.create(deps)
 				end
 				if workflowUi.group then workflowUi.group.Visible = value == "Workflow" end
 				for _, control in simpleControls do control.Visible = value == "Simple" end
+				refreshModeHint()
 				if refreshNaming then refreshNaming() end
 				if refreshPlan then refreshPlan() end
 			end,
 		})
-		workflowUi.mode.frame.LayoutOrder = 0
+		workflowUi.mode.frame.LayoutOrder = -1
+		modeHint = ui.makeLabel("", expPanel.content, { size = 10, role = "dimText", wrap = true, autoHeight = true })
+		modeHint.LayoutOrder = 0
+		refreshModeHint()
 		workflowUi.group = Instance.new("Frame")
 		workflowUi.group.BackgroundTransparency = 1
 		workflowUi.group.AutomaticSize = Enum.AutomaticSize.Y
@@ -733,7 +757,7 @@ function BatchUI.create(deps)
 				for _, workflow in workflowStore.list() do table.insert(names, workflow.name) end
 				return names
 			end,
-			default = selectedWorkflow and selectedWorkflow.name or "Create one…",
+			default = selectedWorkflow and selectedWorkflow.name or "None yet — click New",
 			onChange = function(name)
 				for _, workflow in workflowStore.list() do
 					if workflow.name == name then s.workflowId = workflow.id; break end
