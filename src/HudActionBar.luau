@@ -208,7 +208,7 @@ function HudActionBar.build(ctx)
 		aspectLocked = not aspectLocked
 		paintLock()
 	end)
-	ui.addTooltip(lockBtn, "Aspect lock: when on, resizing the frame or typing a size keeps the current ratio.")
+	ui.addTooltip(lockBtn, "Aspect lock: when on, resizing the frame or typing a size keeps the current ratio.", "above")
 
 	local sizeBtn = ui.makeMenuButton("Size", bar, { width = 58, height = 24, size = 12 })
 	sizeBtn.LayoutOrder = nextOrder()
@@ -234,7 +234,7 @@ function HudActionBar.build(ctx)
 		end
 		ui.openMenu(sizeBtn, entries, 110)
 	end)
-	ui.addTooltip(sizeBtn, "Output resolution (long side). The short side follows the frame's ratio.")
+	ui.addTooltip(sizeBtn, "Output resolution (long side). The short side follows the frame's ratio.", "above")
 
 	divider()
 
@@ -265,7 +265,7 @@ function HudActionBar.build(ctx)
 
 	local tuneBtn = ui.makeGlyphButton("⚙", bar, { size = 24, glyphSize = 15, variant = "solid" })
 	tuneBtn.LayoutOrder = nextOrder()
-	ui.addTooltip(tuneBtn, "Fine-tune camera: numeric FOV, angles, distance, pan, and the framing pivot.")
+	ui.addTooltip(tuneBtn, "Fine-tune camera: numeric FOV, angles, distance, pan, and the framing pivot.", "above")
 
 	local flyout = Instance.new("Frame")
 	flyout.BorderSizePixel = 0
@@ -279,6 +279,23 @@ function HudActionBar.build(ctx)
 	flyout.Parent = ctx.root
 	ui.padding(flyout, 10, 8, 10, 8)
 	ui.vlist(flyout, 2)
+
+	-- Match dropdown dismissal: a transparent layer behind the flyout consumes
+	-- the next click anywhere else and closes the settings.
+	local flyoutCatcher = Instance.new("TextButton")
+	flyoutCatcher.Text = ""
+	flyoutCatcher.BackgroundTransparency = 1
+	flyoutCatcher.Size = UDim2.fromScale(1, 1)
+	flyoutCatcher.ZIndex = 24
+	flyoutCatcher.Visible = false
+	flyoutCatcher.Parent = ctx.root
+	local function setFlyoutVisible(visible: boolean)
+		flyout.Visible = visible
+		flyoutCatcher.Visible = visible
+	end
+	flyoutCatcher.MouseButton1Click:Connect(function()
+		setFlyoutVisible(false)
+	end)
 
 	do
 		local R = rig.RANGES
@@ -340,7 +357,7 @@ function HudActionBar.build(ctx)
 	end
 
 	tuneBtn.MouseButton1Click:Connect(function()
-		flyout.Visible = not flyout.Visible
+		setFlyoutVisible(not flyout.Visible)
 		if flyout.Visible then
 			api.refreshControls()
 		end
@@ -361,31 +378,31 @@ function HudActionBar.build(ctx)
 			table.insert(entries, {
 				label = name,
 				onClick = function() deps.applyPresetByName(name) end,
+				actions = {
+					{ label = "Rename", icon = "editName", width = 28, onClick = function()
+						ui.openTextPrompt(presetsBtn, "Rename preset", name, function(newName)
+							deps.renamePresetByName(name, newName)
+						end, 250, "center")
+					end },
+					{ label = "Delete", icon = "deletePreset", width = 28, danger = true, onClick = function()
+						deps.deletePresetByName(name)
+					end },
+				},
 			})
 		end
 		table.insert(entries, { label = "———", disabled = true })
 		table.insert(entries, { label = "Save current setup", onClick = function()
-			deps.saveCurrentPreset()
+			local defaultName = if state.captureSource == "Whole view"
+				then string.format("View %d", #names + 1)
+				else string.format("Preset %d", #names + 1)
+			ui.openTextPrompt(presetsBtn, "Name preset", defaultName, function(name)
+				deps.saveCurrentPreset(name)
+			end, 250, "center")
 		end })
-		if #names > 0 then
-			-- Second-level menu: the dock's preset panel is gone, so deletion
-			-- must live here too.
-			table.insert(entries, { label = "Delete a preset…", onClick = function()
-				local delEntries = {}
-				for _, name in deps.getPresetNames() do
-					table.insert(delEntries, {
-						label = name,
-						danger = true,
-						onClick = function() deps.deletePresetByName(name) end,
-					})
-				end
-				ui.openMenu(presetsBtn, delEntries, 170)
-			end })
-		end
 		table.insert(entries, { label = "Batch export…", onClick = function()
 			deps.openBatch()
 		end })
-		ui.openMenu(presetsBtn, entries, 170)
+		ui.openMenu(presetsBtn, entries, if #names > 0 then 250 else 170, "center")
 	end)
 
 	divider()
@@ -414,7 +431,7 @@ function HudActionBar.build(ctx)
 		captureBtn.TextColor3 = if busy then t.dimText else t.accentText
 		captureIcon.ImageColor3 = if busy then t.dimText else t.accentText
 		if busy then
-			flyout.Visible = false
+			setFlyoutVisible(false)
 			ui.closeMenus()
 		end
 	end
@@ -439,7 +456,7 @@ function HudActionBar.build(ctx)
 		viewBtn.Visible = not scene
 		tuneBtn.Visible = not scene
 		if scene then
-			flyout.Visible = false
+			setFlyoutVisible(false)
 		end
 		api.refreshControls()
 	end
@@ -458,8 +475,14 @@ function HudActionBar.build(ctx)
 		statusLabel.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, vp.Y - 10 - BAR_H - 8)
 		if flyout.Visible then
 			local barPos = bar.AbsolutePosition - ctx.root.AbsolutePosition
+			local tunePos = tuneBtn.AbsolutePosition - ctx.root.AbsolutePosition
+			local flyoutW = flyout.AbsoluteSize.X
 			flyout.Position = UDim2.fromOffset(
-				math.clamp(barPos.X + bar.AbsoluteSize.X - 250, 4, math.max(4, vp.X - 258)),
+				math.clamp(
+					tunePos.X + (tuneBtn.AbsoluteSize.X - flyoutW) / 2,
+					4,
+					math.max(4, vp.X - flyoutW - 4)
+				),
 				math.max(4, barPos.Y - flyout.AbsoluteSize.Y - 8)
 			)
 		end

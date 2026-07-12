@@ -12,7 +12,7 @@
 --   LibraryUI/Library       — the uploaded-icon library
 --
 -- The capture session = HUD active. The toolbar Capture button toggles the
--- HUD + Studio dock together; closing the dock alone pauses nothing. The
+-- HUD + Studio dock together; closing the dock exits the whole session. The
 -- Studio camera snapshot is owned by the HUD lifecycle exclusively.
 --
 -- Register budget: the main chunk must stay under Luau's 200-local limit —
@@ -311,18 +311,21 @@ local setSessionActive -- forward
 do
 	local userReady = false
 	local priming = true
-	local programmaticOpen = false
+	local programmaticWidgetChange = false
+	local function setWidgetEnabled(enabled: boolean)
+		if widget.Enabled == enabled then return end
+		programmaticWidgetChange = true
+		widget.Enabled = enabled
+		programmaticWidgetChange = false
+	end
 
 	setSessionActive = function(active: boolean)
 		if active == hud.isActive() then
-			-- Repair paths: session on but dock closed → reopen the dock;
-			-- session off but dock somehow open → close it.
+			-- Repair paths for any external/programmatic widget state drift.
 			if active and not widget.Enabled then
-				programmaticOpen = true
-				widget.Enabled = true
-				programmaticOpen = false
+				setWidgetEnabled(true)
 			elseif not active and widget.Enabled then
-				widget.Enabled = false
+				setWidgetEnabled(false)
 			end
 			return
 		end
@@ -331,9 +334,7 @@ do
 			hud.setActive(true)
 			task.defer(rig.resumeCamera)
 			if not widget.Enabled then
-				programmaticOpen = true
-				widget.Enabled = true
-				programmaticOpen = false
+				setWidgetEnabled(true)
 			end
 			editorUI.refreshUploaderReadiness()
 		else
@@ -341,7 +342,7 @@ do
 			rig.rememberCamera()
 			studio.restore()
 			if widget.Enabled then
-				widget.Enabled = false
+				setWidgetEnabled(false)
 			end
 		end
 		toggleButton:SetActive(active)
@@ -349,23 +350,27 @@ do
 
 	editorCallbacks.openDock = function()
 		userReady = true
-		programmaticOpen = true
-		widget.Enabled = true
-		programmaticOpen = false
+		setWidgetEnabled(true)
 	end
 
 	-- Dock enable handler: camera-side-effect-free (the HUD owns the snapshot).
 	-- Keeps the userReady veto against Studio's async layout restore.
 	widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 		if priming then return end
-		if widget.Enabled and not userReady and not programmaticOpen then
-			widget.Enabled = false
+		if widget.Enabled and not userReady and not programmaticWidgetChange then
+			setWidgetEnabled(false)
 			return
 		end
 		if widget.Enabled and massExportActive() then
-			widget.Enabled = false
+			setWidgetEnabled(false)
 			notifyMassBusy()
 			return
+		end
+		-- The dock is the visible owner of the capture experience. Closing it
+		-- with Studio's X exits the HUD and restores the camera just like the
+		-- toolbar toggle; programmatic closes are already inside that lifecycle.
+		if not widget.Enabled and hud.isActive() and not programmaticWidgetChange then
+			setSessionActive(false)
 		end
 	end)
 
@@ -389,9 +394,6 @@ do
 			return
 		end
 		if not hud.isActive() then
-			setSessionActive(true)
-		elseif not widget.Enabled then
-			-- Session alive but dock closed: bring the dock back.
 			setSessionActive(true)
 		else
 			setSessionActive(false)
@@ -663,8 +665,11 @@ do
 	hudDeps.applyPresetByName = function(name)
 		presetHooks.apply(name)
 	end
-	hudDeps.saveCurrentPreset = function()
-		presetHooks.saveCurrent("")
+	hudDeps.saveCurrentPreset = function(name)
+		presetHooks.saveCurrent(name)
+	end
+	hudDeps.renamePresetByName = function(name, newName)
+		presetHooks.rename(name, newName)
 	end
 	hudDeps.deletePresetByName = function(name)
 		presetHooks.remove(name)
@@ -824,11 +829,19 @@ do
 			local cam = Workspace.CurrentCamera
 			if not cam then setStatus("No camera to save.", true) return end
 			if name == "" then name = string.format("View %d", #scenePresets + 1) end
+			if findIndex(scenePresets, name) then
+				setStatus("A preset named " .. name .. " already exists.", true)
+				return
+			end
 			table.insert(scenePresets, Presets.sceneFromState(name, state, cam.CFrame, cam.FieldOfView))
 			saveScenePresets()
 			setStatus("Saved view preset: " .. name .. " (manage it in the Studio dock)")
 		else
 			if name == "" then name = string.format("Preset %d", #presets + 1) end
+			if findIndex(presets, name) then
+				setStatus("A preset named " .. name .. " already exists.", true)
+				return
+			end
 			table.insert(presets, Presets.fromState(name, state))
 			savePresets()
 			setStatus("Saved preset: " .. name .. " (manage it in the Studio dock)")
@@ -854,6 +867,26 @@ do
 			end
 		end
 		editorUI.refreshPresetLists()
+	end
+
+	presetHooks.rename = function(oldName, rawName)
+		local list = if state.captureSource == "Whole view" then scenePresets else presets
+		local name = (tostring(rawName or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+		if name == "" then
+			setStatus("Preset name cannot be empty.", true)
+			return
+		end
+		local existing = findIndex(list, name)
+		if existing and name ~= oldName then
+			setStatus("A preset named " .. name .. " already exists.", true)
+			return
+		end
+		local i = findIndex(list, oldName)
+		if not i then return end
+		list[i].name = name
+		if state.captureSource == "Whole view" then saveScenePresets() else savePresets() end
+		editorUI.refreshPresetLists()
+		setStatus("Renamed preset: " .. oldName .. " → " .. name)
 	end
 
 	presetHooks.remove = function(name)

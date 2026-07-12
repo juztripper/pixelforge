@@ -1,6 +1,6 @@
 --!nocheck
 -- The v2 capture experience: a CoreGui ScreenGui that turns the 3D viewport
--- into the photo studio. Owns the resizable capture frame, the orbit rails,
+-- into the photo studio. Owns the resizable capture frame,
 -- the interior camera quasimode, and (via HudActionBar.luau) the floating
 -- action bar + fine-tune flyout. Everything — including every popup menu —
 -- lives under this ONE ScreenGui, which is passed to Capture.create as the
@@ -20,7 +20,6 @@
 -- native Studio nav is inert):
 --  * corner handles / edge bars OUTSIDE the rect: mirror-resize about center
 --    (Ctrl/Cmd = keep aspect, in addition to the bar's persistent lock)
---  * orbit rails just INSIDE the rect edges: drag = orbit
 --  * interior quasimode: LMB-drag >5px = orbit, Shift+drag = pan; a plain
 --    click re-dispatches as Studio selection via raycast
 --  * wheel over the rect = dolly; Ctrl/Cmd+wheel = FOV
@@ -46,10 +45,12 @@ local DRAG_THRESHOLD = 5 -- px before an interior press becomes an orbit drag
 local HANDLE = 12        -- corner handle size
 local EDGE_BAR_L = 26    -- edge resize bar length
 local EDGE_BAR_T = 5     -- edge resize bar thickness
-local RAIL_T = 12        -- orbit rail thickness (inside the rect)
+local INTERIOR_INSET = HANDLE / 2 + 2 -- keep orbit input clear of inward-facing handle halves
 local EDGE_MARGIN = 14   -- min gap between rect and viewport edges
 local BAR_RESERVE = 60   -- bottom strip reserved for the action bar
 local MIN_RECT = 140     -- min interactive rect (typed sizes may go below)
+local HINT_INTRO_SECONDS = 5
+local HINT_NOVICE_CAPTURES = 3
 
 -- Keyboard modifier tracking. IsKeyDown only reflects reality while the game
 -- view holds Studio's keyboard focus, so we also fold in key events received
@@ -100,6 +101,7 @@ function CaptureHUD.create(deps)
 		drag = nil,
 		lastRectPx = nil, -- {x, y, w, h} as last drawn
 		trackedKeys = {},
+		hintForcedUntil = 0,
 	}
 
 	local function isScene(): boolean
@@ -332,7 +334,7 @@ function CaptureHUD.create(deps)
 	end
 
 	-- ------------------------------------------------------------------
-	-- Drag plumbing (shared by handles, rails, interior, badge-move)
+	-- Drag plumbing (shared by handles, interior, badge-move)
 
 	local function beginDrag(kind, info)
 		if ctx.busy then return end
@@ -354,7 +356,7 @@ function CaptureHUD.create(deps)
 			moved = false,
 			info = info or {},
 		}
-		if kind == "orbit" or kind == "interior" then
+		if kind == "interior" then
 			rig.cancelTween()
 		end
 	end
@@ -441,8 +443,6 @@ function CaptureHUD.create(deps)
 			local r = activeRect()
 			r.cxFrac = d.startCx + dx / vp.X
 			r.cyFrac = d.startCy + dy / vp.Y
-		elseif d.kind == "orbit" then
-			rig.gestureOrbit(d.startYaw - dx * ORBIT_DEG_PER_PIXEL, d.startPitch + dy * ORBIT_DEG_PER_PIXEL)
 		elseif d.kind == "interior" then
 			if not d.moved then return end
 			if shiftNow ~= d.shift then
@@ -505,10 +505,9 @@ function CaptureHUD.create(deps)
 	ctx.endDrag = endDrag
 
 	-- ------------------------------------------------------------------
-	-- Handles, rails, interior surface
+	-- Handles and interior surface
 
 	local handles = {} -- {frame, ax, ay}
-	local rails = {}   -- {frame, edge}
 	local interior
 	do
 		local function makeHandle(ax, ay)
@@ -541,29 +540,6 @@ function CaptureHUD.create(deps)
 		-- 4 corners + 4 edge bars
 		makeHandle(-1, -1); makeHandle(1, -1); makeHandle(-1, 1); makeHandle(1, 1)
 		makeHandle(0, -1); makeHandle(0, 1); makeHandle(-1, 0); makeHandle(1, 0)
-
-		local function makeRail(edge)
-			local rl = Instance.new("Frame")
-			rl.BackgroundColor3 = Theme.get().accent
-			rl.BackgroundTransparency = 1 -- invisible until hover
-			rl.BorderSizePixel = 0
-			rl.Active = true
-			rl.ZIndex = 10
-			rl.Parent = root
-			rl.MouseEnter:Connect(function()
-				if not ctx.busy then rl.BackgroundTransparency = 0.65 end
-			end)
-			rl.MouseLeave:Connect(function()
-				rl.BackgroundTransparency = 1
-			end)
-			rl.InputBegan:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 then
-					beginDrag("orbit", nil)
-				end
-			end)
-			table.insert(rails, { frame = rl, edge = edge })
-		end
-		makeRail("top"); makeRail("bottom"); makeRail("left"); makeRail("right")
 
 		-- Interior quasimode surface (mounted visible=Active only when a target
 		-- is framed in Model mode).
@@ -650,31 +626,15 @@ function CaptureHUD.create(deps)
 			hd.frame.Visible = not ctx.busy
 		end
 
-		-- Orbit rails: inside each edge, spanning between the corner zones.
-		local showRails = framed and not ctx.busy
-		local span = math.max(0, w - 2 * (HANDLE + EDGE_BAR_L))
-		local vspan = math.max(0, h - 2 * (HANDLE + EDGE_BAR_L))
-		for _, rl in rails do
-			rl.frame.Visible = showRails
-			if rl.edge == "top" then
-				rl.frame.Position = UDim2.fromOffset(x + (w - span) / 2, y + 2)
-				rl.frame.Size = UDim2.fromOffset(span, RAIL_T)
-			elseif rl.edge == "bottom" then
-				rl.frame.Position = UDim2.fromOffset(x + (w - span) / 2, y + h - RAIL_T - 2)
-				rl.frame.Size = UDim2.fromOffset(span, RAIL_T)
-			elseif rl.edge == "left" then
-				rl.frame.Position = UDim2.fromOffset(x + 2, y + (h - vspan) / 2)
-				rl.frame.Size = UDim2.fromOffset(RAIL_T, vspan)
-			else
-				rl.frame.Position = UDim2.fromOffset(x + w - RAIL_T - 2, y + (h - vspan) / 2)
-				rl.frame.Size = UDim2.fromOffset(RAIL_T, vspan)
-			end
-		end
-
-		-- Interior quasimode: inset past the rails so rail hits win.
-		interior.Visible = showRails
-		interior.Position = UDim2.fromOffset(x + RAIL_T + 2, y + RAIL_T + 2)
-		interior.Size = UDim2.fromOffset(math.max(0, w - 2 * (RAIL_T + 2)), math.max(0, h - 2 * (RAIL_T + 2)))
+		-- Nearly the whole framed area supports orbit/pan. Leave a narrow inner
+		-- gutter so the inward-facing half of every resize handle receives input
+		-- reliably instead of the orbit surface underneath it.
+		interior.Visible = framed and not ctx.busy
+		interior.Position = UDim2.fromOffset(x + INTERIOR_INSET, y + INTERIOR_INSET)
+		interior.Size = UDim2.fromOffset(
+			math.max(0, w - 2 * INTERIOR_INSET),
+			math.max(0, h - 2 * INTERIOR_INSET)
+		)
 
 		-- Badge + hint
 		badge.Position = UDim2.fromOffset(x + 6, y + 6)
@@ -688,22 +648,25 @@ function CaptureHUD.create(deps)
 		badgePad.PaddingLeft = UDim.new(0, if isScene() then 24 else 8)
 		badgeLabel.Text = string.format("%d × %d  ·  %s%s", state.iconWidth, state.iconHeight, ratioTxt, upscaled)
 
-		-- Always visible (except during a shot): the gesture cheat-sheet is the
-		-- only in-viewport reminder of the controls, and people forget them.
-		local showHint = not ctx.busy
-		hintLabel.Visible = showHint
-		if showHint then
-			-- Fixed at the viewport's top-left: riding the frame's corner put it
-			-- over the subject and got in the way.
-			hintLabel.Position = UDim2.fromOffset(10, 8)
-			if isScene() then
-				hintLabel.Text = "Frame with Studio's camera · drag the size badge to move the crop · handles resize"
-			elseif framed then
-				hintLabel.Text = "Drag inside to orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
-			else
-				hintLabel.Text = "Click a model in the viewport to frame it"
-			end
+		-- Fixed at the viewport's top-left: riding the frame's corner put it
+		-- over the subject and got in the way. Once its introductory grace period
+		-- expires, hide it only while the capture rect intersects it.
+		hintLabel.Position = UDim2.fromOffset(10, 8)
+		if isScene() then
+			hintLabel.Text = "Frame with Studio's camera · drag the size badge to move the crop · handles resize"
+		elseif framed then
+			hintLabel.Text = "Drag inside to orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
+		else
+			hintLabel.Text = "Click a model in the viewport to frame it"
 		end
+		local hintPos = hintLabel.AbsolutePosition - root.AbsolutePosition
+		local hintSize = hintLabel.AbsoluteSize
+		local overlapsHint = x < hintPos.X + hintSize.X
+			and x + w > hintPos.X
+			and y < hintPos.Y + hintSize.Y
+			and y + h > hintPos.Y
+		local forceIntro = os.clock() < ctx.hintForcedUntil
+		hintLabel.Visible = not ctx.busy and (forceIntro or not overlapsHint)
 
 		if ctx.bar then ctx.bar.layout(vp) end
 	end
@@ -759,6 +722,10 @@ function CaptureHUD.create(deps)
 		ctx.drag = nil
 		table.clear(ctx.trackedKeys)
 		if active then
+			local hintCount = if deps.getHintCount then deps.getHintCount() else 0
+			ctx.hintForcedUntil = if hintCount < HINT_NOVICE_CAPTURES
+				then os.clock() + HINT_INTRO_SECONDS
+				else 0
 			ctx.bar.refreshAll()
 			layout()
 			stepConn = RunService.RenderStepped:Connect(function()

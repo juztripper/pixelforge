@@ -28,6 +28,8 @@ Icons.IDS = {
 	folderPlus = "rbxassetid://104614371245329",
 	magnifier = "rbxassetid://106301267499645",
 	info = "rbxassetid://79731502084766",
+	editName = "rbxassetid://132868828295650",
+	deletePreset = "rbxassetid://70647243995937",
 }
 
 -- Tinted icon ImageLabel. opts: { size?=14, role? (a Theme image* role,
