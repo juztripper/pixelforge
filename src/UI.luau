@@ -713,9 +713,9 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 	local activeMenuClose: (() -> ())? = nil
 	local activeTipHide: (() -> ())? = nil
 
-	-- Tooltip: appears below the target after a short hover; parented to the
-	-- root to escape clipping; destroyed with its owner.
-	function bound.addTooltip(target: GuiObject, text: string)
+	-- Tooltip: appears below the target by default, or above when requested;
+	-- parented to the root to escape clipping; destroyed with its owner.
+	function bound.addTooltip(target: GuiObject, text: string, placement: string?)
 		local tip: TextLabel? = nil
 		local hoverToken = 0
 		local function hide()
@@ -772,7 +772,13 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				local rootPos = root.AbsolutePosition
 				local pos = target.AbsolutePosition - rootPos
 				local x = math.clamp(pos.X, 4, math.max(4, root.AbsoluteSize.X - 228))
-				tip.Position = UDim2.fromOffset(x, pos.Y + target.AbsoluteSize.Y + 4)
+				if placement == "above" then
+					tip.AnchorPoint = Vector2.new(0, 1)
+					tip.Position = UDim2.fromOffset(x, math.max(4, pos.Y - 4))
+				else
+					tip.AnchorPoint = Vector2.zero
+					tip.Position = UDim2.fromOffset(x, pos.Y + target.AbsoluteSize.Y + 4)
+				end
 				tip.Visible = true
 				activeTipHide = hide
 			end)
@@ -781,7 +787,8 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		target.Destroying:Connect(hide)
 	end
 
-	-- Generic floating menu. entries: { {label, onClick, danger?, disabled?, checked?} }
+	-- Generic floating menu. Entries may also carry trailing text actions:
+	-- { label = "Preset", onClick = ..., actions = { { label = "Rename", onClick = ... } } }
 	-- Only one menu open at a time per binding. (activeMenuClose is declared
 	-- above addTooltip so tooltips can suppress themselves while a menu is up.)
 	function bound.closeMenus()
@@ -791,7 +798,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			f()
 		end
 	end
-	function bound.openMenu(anchor: GuiObject, entries, widthPx: number?)
+	function bound.openMenu(anchor: GuiObject, entries, widthPx: number?, alignment: string?)
 		bound.closeMenus()
 		if activeTipHide then
 			activeTipHide()
@@ -810,6 +817,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		catcher.Parent = root
 
 		local menu = Instance.new("ScrollingFrame")
+		menu.Name = "PixelForgePopupMenu"
 		menu.ZIndex = 251
 		menu.BorderSizePixel = 0
 		menu.ScrollBarThickness = 4
@@ -846,7 +854,11 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			r.Size = UDim2.new(1, 0, 0, rowH)
 			r.ZIndex = 252
 			applyFont(r)
-			padding(r, if hasChecks then 26 else 8, 0, 8, 0)
+			local actionWidth = 0
+			for _, action in e.actions or {} do
+				actionWidth += action.width or 54
+			end
+			padding(r, if hasChecks then 26 else 8, 0, 8 + actionWidth, 0)
 			if e.checked then
 				-- Negative offset draws inside the padding gutter.
 				local chk = Icons.make("check", r, { size = 11, role = "imageText", zindex = 252 })
@@ -856,6 +868,36 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			local t = Theme.get()
 			r.TextColor3 = if e.disabled then t.dimText elseif e.danger then t.error else t.text
 			r.Parent = menu
+			if not e.disabled and e.actions then
+				local xOffset = 0
+				for i = #e.actions, 1, -1 do
+					local action = e.actions[i]
+					local actionW = action.width or 54
+					local actionBtn = makeButton(if action.icon then "" else action.label, r, {
+						width = actionW - 4, height = rowH - 4, size = 10,
+						variant = if action.danger then "danger" else "ghost",
+					})
+					actionBtn.AnchorPoint = Vector2.new(1, 0.5)
+					-- UIPadding shrinks the coordinate space used by descendants;
+					-- compensate for the reserved right gutter so actions hug the row edge.
+					actionBtn.Position = UDim2.new(1, 6 + actionWidth - xOffset, 0.5, 0)
+					actionBtn.ZIndex = 253
+					if action.icon then
+						local icon = Icons.make(action.icon, actionBtn, {
+							size = action.iconSize or 12,
+							role = if action.danger then "imageError" else "imageText",
+							zindex = 254,
+						})
+						icon.AnchorPoint = Vector2.new(0.5, 0.5)
+						icon.Position = UDim2.fromScale(0.5, 0.5)
+					end
+					actionBtn.MouseButton1Click:Connect(function()
+						bound.closeMenus()
+						if action.onClick then action.onClick() end
+					end)
+					xOffset += actionW
+				end
+			end
 			if not e.disabled then
 				r.MouseEnter:Connect(function()
 					r.BackgroundTransparency = 0
@@ -876,10 +918,14 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		local menuH = math.min(count, 12) * rowH + 4
 		menu.Size = UDim2.fromOffset(width, menuH)
 
-		-- Position under the anchor, right-aligned; flip above when overflowing.
+		-- Position under the anchor. Most menus preserve the historical
+		-- right-alignment; individual callers can request centered placement.
 		local rootPos = root.AbsolutePosition
 		local aPos = anchor.AbsolutePosition - rootPos
-		local x = math.clamp(aPos.X + anchor.AbsoluteSize.X - width, 4, math.max(4, root.AbsoluteSize.X - width - 4))
+		local idealX = if alignment == "center"
+			then aPos.X + (anchor.AbsoluteSize.X - width) / 2
+			else aPos.X + anchor.AbsoluteSize.X - width
+		local x = math.clamp(idealX, 4, math.max(4, root.AbsoluteSize.X - width - 4))
 		local y = aPos.Y + anchor.AbsoluteSize.Y + 2
 		if y + menuH > root.AbsoluteSize.Y - 4 then
 			y = math.max(4, aPos.Y - menuH - 2)
@@ -904,6 +950,46 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 			close()
 		end)
+	end
+
+	-- Anchored one-field prompt for lightweight rename flows.
+	function bound.openTextPrompt(anchor: GuiObject, title: string, defaultValue: string, onSubmit, widthPx: number?, alignment: string?)
+		local submitted = false
+		bound.openMenu(anchor, {
+			{ label = title, disabled = true },
+			-- The row is only a layout host for the TextBox below. Marking it
+			-- disabled prevents the menu's blue row-hover treatment showing
+			-- through the focused input.
+			{ label = "", disabled = true },
+		}, widthPx or 240, alignment)
+		local root = popupRoot()
+		if not root then return end
+		local menu = root:FindFirstChild("PixelForgePopupMenu")
+		if not menu then return end
+		local rows = {}
+		for _, child in menu:GetChildren() do
+			if child:IsA("TextButton") then table.insert(rows, child) end
+		end
+		table.sort(rows, function(a, b) return a.AbsolutePosition.Y < b.AbsolutePosition.Y end)
+		local host = rows[2]
+		if not host then return end
+		local box = makeTextBox(defaultValue, host, { fullWidth = true, height = 20, textSize = 12 })
+		box.Position = UDim2.fromOffset(4, 2)
+		box.Size = UDim2.new(1, -8, 0, 20)
+		box.ZIndex = 254
+		local function submit()
+			if submitted then return end
+			submitted = true
+			local value = box.Text
+			bound.closeMenus()
+			onSubmit(value)
+		end
+		box.FocusLost:Connect(function(enterPressed)
+			if enterPressed then submit() end
+		end)
+		box:CaptureFocus()
+		box.CursorPosition = #box.Text + 1
+		box.SelectionStart = 1
 	end
 
 	-- Dropdown: label? + value button opening a menu of options.

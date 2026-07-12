@@ -239,6 +239,7 @@ function LibraryUI.create(deps: {
 
 	-- Track which folder we are looking at. nil = root.
 	local currentFolderId: number? = nil
+	local pendingEditFolderId: number? = nil
 
 	-- Only one popup may be open at a time. Closing destroys both the menu
 	-- and the click-catcher overlay that dismisses it on outside-click.
@@ -945,6 +946,12 @@ function LibraryUI.create(deps: {
 				kebab.Visible = not active
 			end,
 		}
+		if pendingEditFolderId == folder.id then
+			pendingEditFolderId = nil
+			-- Let the rebuilt row finish joining the scrolling layout before
+			-- focusing and selecting its full default name.
+			task.defer(nameHandle.enterEditMode)
+		end
 	end
 
 	-- ---------- Item card -------------------------------------------------
@@ -1307,7 +1314,12 @@ function LibraryUI.create(deps: {
 			n = n + 1
 			name = base .. " " .. n
 		end
-		library.addFolder(name)
+		local folder = library.addFolder(name)
+		-- addFolder notifies subscribers before returning, so that first rebuild
+		-- creates the row normally. Rebuild once more with its id marked to enter
+		-- the existing inline rename mode immediately.
+		pendingEditFolderId = folder.id
+		rebuild()
 	end)
 
 	-- Debounce typing: rebuild() tears down and recreates every card (and
