@@ -1315,7 +1315,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 
 	-- Dropdown: label? + value button opening a menu of options.
 	-- opts: { label?, options: {string} | () -> {string}, default, onChange?,
-	--         labelScale? }
+	--         labelScale?, enabled? }
 	function bound.makeDropdown(parent: Instance, opts)
 		opts = opts or {}
 		local row = Instance.new("Frame")
@@ -1349,6 +1349,14 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		arrow.Position = UDim2.new(1, -7, 0.5, 0)
 
 		local value = opts.default
+		local enabled = opts.enabled ~= false
+		local function setEnabled(nextEnabled)
+			enabled = nextEnabled == true
+			btn.Active = enabled
+			btn.AutoButtonColor = enabled
+			valueLabel.TextTransparency = if enabled then 0 else 0.45
+			arrow.ImageTransparency = if enabled then 0 else 0.55
+		end
 		local function setValue(v, fireChange)
 			value = v
 			valueLabel.Text = tostring(v)
@@ -1357,6 +1365,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 		end
 		btn.MouseButton1Click:Connect(function()
+			if not enabled then return end
 			local options = if typeof(opts.options) == "function" then opts.options() else opts.options
 			local entries = {}
 			for _, o in options or {} do
@@ -1370,6 +1379,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 			bound.openMenu(btn, entries, math.max(btn.AbsoluteSize.X, 120))
 		end)
+		setEnabled(enabled)
 		return {
 			frame = row,
 			setValue = setValue,
@@ -1377,6 +1387,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				return value
 			end,
 			button = btn,
+			setEnabled = setEnabled,
 		}
 	end
 

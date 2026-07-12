@@ -18,8 +18,13 @@ export type Entry = {
 Changelog.ENTRIES = {
 	{
 		version = "2.0.0",
-		date = "2026-07-11",
+		date = "2026-07-12",
 		changes = {
+			"Batch Export now supports saved Capture Workflows: build multi-column variant matrices, filter targets and outputs with typed All/Any/Not conditions, mix presets and output names, dry-run the expanded plan, and review every generated or skipped icon before export.",
+			"Workflow Dry Run is now a complete preflight workspace with search, status filters, target/group views, resolved property changes, explained skips and errors, Explorer navigation, direct group editing, memory estimates, and a safe handoff into Batch Export.",
+			"Workflow authoring now includes workflow/group/variant duplication, reusable group templates, safe primitive-only JSON import/export, and spreadsheet TSV or simple CSV paste for variant matrices.",
+			"Every workflow output carries an execution trace through conditions, mutations, sandbox preload, framing, capture, effects, and Review recapture. Skipped and failed Review cards expose Inspect with the source selected in Explorer.",
+			"Workflow captures are non-destructive. Every output is replayed from a disposable clone of the original target, with typed visual-property changes, per-output dimensions and effects, bounded job/memory preflight, grouped Review, and deterministic reframe/retry.",
 			"The viewport HUD opens independently, PixelForge Studio appears after the first capture, and its Studio button toggles the editor without ending the capture session.",
 			"Animation posing is built in for selected rigs that contain animations, previewed efficiently on the real Workspace model.",
 			"PixelForge Studio is a side-by-side workspace with the live result always visible, session history below it, clearer opt-in effects, and color adjustments disabled until requested.",
