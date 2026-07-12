@@ -1016,17 +1016,72 @@ do
 		"rbxassetid://135005198461733"
 	)
 	local batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float, false, true, 480, 640, 400, 460
+		Enum.InitialDockState.Float, false, true, 520, 760, 440, 560
 	))
 	batchWidget.Title = "PixelForge - Batch Export"
 	batchWidget.Name = "PixelForgeBatchExport"
+
+	local batchViewportSnapshot = nil
+	local batchFrameKeys = {
+		"captureSource", "iconWidth", "iconHeight", "cropRect", "fov",
+		"orbitYaw", "orbitPitch", "orbitRoll", "orbitDistance", "panX", "panY",
+		"centerMode", "centerCustomPart",
+	}
+	local function readBatchFrame()
+		local out = {}
+		for _, key in batchFrameKeys do out[key] = state[key] end
+		local crop = state.cropRect
+		if crop then
+			out.cropRect = if crop.cx then { crop.cx, crop.cy, crop.w, crop.h }
+				else { crop[1], crop[2], crop[3], crop[4] }
+		end
+		return out
+	end
+	local batchViewport = {}
+	function batchViewport.begin(target, values)
+		if batchViewportSnapshot then batchViewport.finish() end
+		local rawFrame = {}
+		for _, key in batchFrameKeys do rawFrame[key] = state[key] end
+		batchViewportSnapshot = { frame = rawFrame, selection = Selection:Get() }
+		for _, key in batchFrameKeys do
+			if values[key] ~= nil then state[key] = values[key] end
+		end
+		state.captureSource = "Selected model"
+		Selection:Set({ target })
+		hud.setBatchMode(true)
+		hud.setActive(true)
+		if values.cropRect then hud.applyCropRect(values.cropRect) end
+		hud.refreshFromState()
+	end
+	function batchViewport.snapshot()
+		return readBatchFrame()
+	end
+	function batchViewport.applyCropRect(cropRect)
+		if cropRect then hud.applyCropRect(cropRect) end
+	end
+	function batchViewport.setBusy(busy)
+		hud.setBusy(busy)
+	end
+	function batchViewport.finish()
+		local result = readBatchFrame()
+		hud.setBusy(false)
+		hud.setActive(false)
+		hud.setBatchMode(false)
+		if batchViewportSnapshot then
+			for _, key in batchFrameKeys do state[key] = batchViewportSnapshot.frame[key] end
+			pcall(function() Selection:Set(batchViewportSnapshot.selection) end)
+			batchViewportSnapshot = nil
+		end
+		return result
+	end
 
 	local handle = BatchUI.create({
 		plugin = plugin,
 		widget = batchWidget,
 		UIModule = UIModule,
 		state = state,
-		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, computeFitOrbit = rig.computeFitOrbit },
+		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, RANGES = rig.RANGES },
+		viewport = batchViewport,
 		captureTarget = captureCtl.captureTarget,
 		CaptureMath = CaptureMath,
 		Presets = Presets,
