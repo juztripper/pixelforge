@@ -70,7 +70,11 @@ function StudioSnapshot.create()
 		end
 	end
 
-	return { take = take, restore = restore }
+	local function cameraFov(): number?
+		return if snapshot and snapshot.camera then snapshot.camera.fov else nil
+	end
+
+	return { take = take, restore = restore, cameraFov = cameraFov }
 end
 
 return StudioSnapshot

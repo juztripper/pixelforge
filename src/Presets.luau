@@ -24,12 +24,15 @@ export type PresetValues = {
 	keyA: { number },       -- {R, G, B} floats 0..1
 	keyB: { number },
 	solidBg: { number },
+	cropRect: { number }?, -- normalized {cx, cy, w, h}; exact HUD capture area
 	-- Post-capture editor. All optional: older presets default these to no-op.
 	hueShift: number,           -- degrees, -180..180
+	adjustmentsEnabled: boolean,
 	saturation: number,         -- -1..1 (0 = no change)
 	brightness: number,         -- -1..1
 	contrast: number,           -- -1..1
 	outlineThickness: number,   -- pixels, 0..16
+	outlineEnabled: boolean,
 	outlineColor: { number },   -- {R, G, B}
 	outlineOpacity: number,     -- 0..1
 	chromaticEnabled: boolean,
@@ -44,6 +47,12 @@ export type PresetValues = {
 	shadowBlur: number,
 	shadowColor: { number },
 	shadowOpacity: number,
+	innerShadowEnabled: boolean,
+	innerShadowOffsetX: number,
+	innerShadowOffsetY: number,
+	innerShadowBlur: number,
+	innerShadowColor: { number },
+	innerShadowOpacity: number,
 }
 
 export type Preset = {
@@ -57,6 +66,25 @@ end
 
 local function isRGB(t: any): boolean
 	return type(t) == "table" and type(t[1]) == "number" and type(t[2]) == "number" and type(t[3]) == "number"
+end
+
+local function cropFromState(state: any): { number }?
+	local r = state.cropRect
+	if type(r) ~= "table" then return nil end
+	if type(r.cx) ~= "number" or type(r.cy) ~= "number" or type(r.w) ~= "number" or type(r.h) ~= "number" then
+		return nil
+	end
+	return { r.cx, r.cy, r.w, r.h }
+end
+
+local function sanitizeCrop(raw: any): { number }?
+	if type(raw) ~= "table" then return nil end
+	for i = 1, 4 do if type(raw[i]) ~= "number" then return nil end end
+	if raw[3] <= 0 or raw[4] <= 0 then return nil end
+	return {
+		math.clamp(raw[1], 0, 1), math.clamp(raw[2], 0, 1),
+		math.clamp(raw[3], 0.005, 1), math.clamp(raw[4], 0.005, 1),
+	}
 end
 
 function Presets.fromState(name: string, state: any): Preset
@@ -78,11 +106,14 @@ function Presets.fromState(name: string, state: any): Preset
 			keyA = rgbFromColor3(state.keyA),
 			keyB = rgbFromColor3(state.keyB),
 			solidBg = rgbFromColor3(state.solidBg),
+			cropRect = cropFromState(state),
 			hueShift = state.hueShift,
+			adjustmentsEnabled = state.adjustmentsEnabled,
 			saturation = state.saturation,
 			brightness = state.brightness,
 			contrast = state.contrast,
 			outlineThickness = state.outlineThickness,
+			outlineEnabled = state.outlineEnabled,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
 			chromaticEnabled = state.chromaticEnabled,
@@ -97,6 +128,12 @@ function Presets.fromState(name: string, state: any): Preset
 			shadowBlur = state.shadowBlur,
 			shadowColor = rgbFromColor3(state.shadowColor),
 			shadowOpacity = state.shadowOpacity,
+			innerShadowEnabled = state.innerShadowEnabled,
+			innerShadowOffsetX = state.innerShadowOffsetX,
+			innerShadowOffsetY = state.innerShadowOffsetY,
+			innerShadowBlur = state.innerShadowBlur,
+			innerShadowColor = rgbFromColor3(state.innerShadowColor),
+			innerShadowOpacity = state.innerShadowOpacity,
 		},
 	}
 end
@@ -144,11 +181,14 @@ function Presets.sanitize(raw: any): Preset?
 			keyA = rgb(v.keyA, { 1, 0, 1 }),
 			keyB = rgb(v.keyB, { 0, 1, 0 }),
 			solidBg = rgb(v.solidBg, { 40 / 255, 44 / 255, 52 / 255 }),
+			cropRect = sanitizeCrop(v.cropRect),
 			hueShift = num(v.hueShift, 0),
+			adjustmentsEnabled = bool(v.adjustmentsEnabled, false),
 			saturation = num(v.saturation, 0),
 			brightness = num(v.brightness, 0),
 			contrast = num(v.contrast, 0),
 			outlineThickness = num(v.outlineThickness, 0),
+			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
 			chromaticEnabled = bool(v.chromaticEnabled, false),
@@ -163,6 +203,12 @@ function Presets.sanitize(raw: any): Preset?
 			shadowBlur = num(v.shadowBlur, 8),
 			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
 			shadowOpacity = num(v.shadowOpacity, 0.55),
+			innerShadowEnabled = bool(v.innerShadowEnabled, false),
+			innerShadowOffsetX = num(v.innerShadowOffsetX, 3),
+			innerShadowOffsetY = num(v.innerShadowOffsetY, 3),
+			innerShadowBlur = num(v.innerShadowBlur, 6),
+			innerShadowColor = rgb(v.innerShadowColor, { 0, 0, 0 }),
+			innerShadowOpacity = num(v.innerShadowOpacity, 0.35),
 		},
 	}
 end
@@ -187,11 +233,14 @@ export type ScenePresetValues = {
 	aspectRatio: string,
 	fov: number,
 	cam: { number }, -- CFrame:GetComponents(), 12 numbers
+	cropRect: { number }?,
 	hueShift: number,
+	adjustmentsEnabled: boolean,
 	saturation: number,
 	brightness: number,
 	contrast: number,
 	outlineThickness: number,
+	outlineEnabled: boolean,
 	outlineColor: { number },
 	outlineOpacity: number,
 	chromaticEnabled: boolean,
@@ -206,6 +255,12 @@ export type ScenePresetValues = {
 	shadowBlur: number,
 	shadowColor: { number },
 	shadowOpacity: number,
+	innerShadowEnabled: boolean,
+	innerShadowOffsetX: number,
+	innerShadowOffsetY: number,
+	innerShadowBlur: number,
+	innerShadowColor: { number },
+	innerShadowOpacity: number,
 }
 
 export type ScenePreset = {
@@ -224,11 +279,14 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			aspectRatio = state.aspectRatio,
 			fov = camFov,
 			cam = { camCFrame:GetComponents() },
+			cropRect = cropFromState(state),
 			hueShift = state.hueShift,
+			adjustmentsEnabled = state.adjustmentsEnabled,
 			saturation = state.saturation,
 			brightness = state.brightness,
 			contrast = state.contrast,
 			outlineThickness = state.outlineThickness,
+			outlineEnabled = state.outlineEnabled,
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
 			chromaticEnabled = state.chromaticEnabled,
@@ -243,6 +301,12 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			shadowBlur = state.shadowBlur,
 			shadowColor = rgbFromColor3(state.shadowColor),
 			shadowOpacity = state.shadowOpacity,
+			innerShadowEnabled = state.innerShadowEnabled,
+			innerShadowOffsetX = state.innerShadowOffsetX,
+			innerShadowOffsetY = state.innerShadowOffsetY,
+			innerShadowBlur = state.innerShadowBlur,
+			innerShadowColor = rgbFromColor3(state.innerShadowColor),
+			innerShadowOpacity = state.innerShadowOpacity,
 		},
 	}
 end
@@ -283,11 +347,14 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 			aspectRatio = str(v.aspectRatio, "1:1"),
 			fov = num(v.fov, 70),
 			cam = cam,
+			cropRect = sanitizeCrop(v.cropRect),
 			hueShift = num(v.hueShift, 0),
+			adjustmentsEnabled = bool(v.adjustmentsEnabled, false),
 			saturation = num(v.saturation, 0),
 			brightness = num(v.brightness, 0),
 			contrast = num(v.contrast, 0),
 			outlineThickness = num(v.outlineThickness, 0),
+			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
 			chromaticEnabled = bool(v.chromaticEnabled, false),
@@ -302,6 +369,12 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 			shadowBlur = num(v.shadowBlur, 8),
 			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
 			shadowOpacity = num(v.shadowOpacity, 0.55),
+			innerShadowEnabled = bool(v.innerShadowEnabled, false),
+			innerShadowOffsetX = num(v.innerShadowOffsetX, 3),
+			innerShadowOffsetY = num(v.innerShadowOffsetY, 3),
+			innerShadowBlur = num(v.innerShadowBlur, 6),
+			innerShadowColor = rgb(v.innerShadowColor, { 0, 0, 0 }),
+			innerShadowOpacity = num(v.innerShadowOpacity, 0.35),
 		},
 	}
 end

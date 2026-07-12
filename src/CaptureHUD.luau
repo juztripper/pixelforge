@@ -32,6 +32,7 @@ local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local UserInputService = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
+local ContextActionService = game:GetService("ContextActionService")
 
 local Theme = require(script.Parent.Theme)
 local HudActionBar = require(script.Parent.HudActionBar)
@@ -164,54 +165,53 @@ function CaptureHUD.create(deps)
 		end
 		local maxW = math.max(32, vp.X - 2 * EDGE_MARGIN)
 		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - BAR_RESERVE)
+		-- Preserve the user's dimensions across Studio's transient dock-resize
+		-- frames. Only the display copy is constrained to the current viewport.
+		local drawW = math.max(r.wPx, 1)
+		local drawH = math.max(r.hPx, 1)
 		if not isScene() then
 			-- Model mode: the frame's aspect IS the output aspect, so the
 			-- working-area clamp must scale both axes by one factor.
 			-- Independent per-axis clamps silently squashed the frame (e.g. a
 			-- 512x512 badge over a wide rect on short viewports) and the
 			-- capture then cropped that wrong aspect.
-			r.wPx = math.max(r.wPx, 1)
-			r.hPx = math.max(r.hPx, 1)
-			local scale = math.min(1, maxW / r.wPx, maxH / r.hPx)
-			r.wPx *= scale
-			r.hPx *= scale
-			local shortSide = math.min(r.wPx, r.hPx)
+			local scale = math.min(1, maxW / drawW, maxH / drawH)
+			drawW *= scale
+			drawH *= scale
+			local shortSide = math.min(drawW, drawH)
 			if shortSide < 16 then
 				local up = 16 / shortSide
-				r.wPx *= up
-				r.hPx *= up
+				drawW *= up
+				drawH *= up
 			end
 		else
 			-- Whole view: the rect is free-form, so clamp each axis — but if
-			-- the clamp actually changed the rect, its aspect changed, and the
-			-- output W/H must follow so the badge never lies about the export.
-			local w0, h0 = r.wPx, r.hPx
-			r.wPx = math.clamp(r.wPx, 16, maxW)
-			r.hPx = math.clamp(r.hPx, 16, maxH)
-			if r.wPx ~= w0 or r.hPx ~= h0 then
-				ctx.syncOutputFromRect()
-			end
+			-- the display is smaller, keep the stored crop unchanged.
+			drawW = math.clamp(drawW, 16, maxW)
+			drawH = math.clamp(drawH, 16, maxH)
 		end
+		local drawCxFrac = r.cxFrac
+		local drawCyFrac = r.cyFrac
 		if not isScene() then
 			-- Model mode: centered on the working area (capture crop is
 			-- center-friendly; camera pan moves the subject).
-			r.cxFrac = 0.5
-			r.cyFrac = (EDGE_MARGIN + maxH / 2) / vp.Y
+			drawCxFrac = 0.5
+			drawCyFrac = (EDGE_MARGIN + maxH / 2) / vp.Y
 		else
 			-- Free rect: clamp position so it stays inside the working area.
-			local cx = math.clamp(r.cxFrac * vp.X, EDGE_MARGIN + r.wPx / 2, EDGE_MARGIN + maxW - r.wPx / 2)
-			local cy = math.clamp(r.cyFrac * vp.Y, EDGE_MARGIN + r.hPx / 2, EDGE_MARGIN + maxH - r.hPx / 2)
-			r.cxFrac, r.cyFrac = cx / vp.X, cy / vp.Y
+			local cx = math.clamp(r.cxFrac * vp.X, EDGE_MARGIN + drawW / 2, EDGE_MARGIN + maxW - drawW / 2)
+			local cy = math.clamp(r.cyFrac * vp.Y, EDGE_MARGIN + drawH / 2, EDGE_MARGIN + maxH - drawH / 2)
+			drawCxFrac, drawCyFrac = cx / vp.X, cy / vp.Y
 		end
 		-- Snap the drawn rect to whole pixels. The truth stays fractional (so
 		-- aspect math never drifts), but everything positioned off these values
 		-- (outline, dim mask quadrants, handles) must share the SAME integers:
 		-- fractional offsets round independently at render time, leaving a
 		-- 1px uncovered seam between the rect and the dim mask.
-		local x = math.floor(r.cxFrac * vp.X - r.wPx / 2 + 0.5)
-		local y = math.floor(r.cyFrac * vp.Y - r.hPx / 2 + 0.5)
-		local w = math.floor(r.wPx + 0.5)
-		local h = math.floor(r.hPx + 0.5)
+		local x = math.floor(drawCxFrac * vp.X - drawW / 2 + 0.5)
+		local y = math.floor(drawCyFrac * vp.Y - drawH / 2 + 0.5)
+		local w = math.floor(drawW + 0.5)
+		local h = math.floor(drawH + 0.5)
 		-- Mirror to state as normalized fractions — the capture contract.
 		-- Derived from the snapped rect so the capture crops exactly what the
 		-- frame shows.
@@ -710,6 +710,15 @@ function CaptureHUD.create(deps)
 	-- Lifecycle
 
 	local stepConn, endConn, wheelConn, keyDownConn, keyUpConn
+	local FIT_ACTION = "PixelForgeFitSelection"
+	local lastFitShortcut = 0
+	local function requestFitShortcut()
+		if ctx.busy or isScene() or UserInputService:GetFocusedTextBox() ~= nil then return end
+		local now = os.clock()
+		if now - lastFitShortcut < 0.12 then return end
+		lastFitShortcut = now
+		deps.fitToFrame()
+	end
 	local function setActive(active: boolean)
 		if ctx.active == active then return end
 		ctx.active = active
@@ -719,9 +728,22 @@ function CaptureHUD.create(deps)
 		if wheelConn then wheelConn:Disconnect(); wheelConn = nil end
 		if keyDownConn then keyDownConn:Disconnect(); keyDownConn = nil end
 		if keyUpConn then keyUpConn:Disconnect(); keyUpConn = nil end
+		pcall(function() ContextActionService:UnbindAction(FIT_ACTION) end)
 		ctx.drag = nil
 		table.clear(ctx.trackedKeys)
 		if active then
+			pcall(function()
+				ContextActionService:BindActionAtPriority(
+					FIT_ACTION,
+					function(_, inputState)
+						if inputState == Enum.UserInputState.Begin then requestFitShortcut() end
+						return Enum.ContextActionResult.Sink
+					end,
+					false,
+					Enum.ContextActionPriority.High.Value,
+					Enum.KeyCode.F
+				)
+			end)
 			local hintCount = if deps.getHintCount then deps.getHintCount() else 0
 			ctx.hintForcedUntil = if hintCount < HINT_NOVICE_CAPTURES
 				then os.clock() + HINT_INTRO_SECONDS
@@ -743,6 +765,7 @@ function CaptureHUD.create(deps)
 			keyDownConn = UserInputService.InputBegan:Connect(function(input)
 				if input.UserInputType == Enum.UserInputType.Keyboard then
 					ctx.trackedKeys[input.KeyCode] = true
+					if input.KeyCode == Enum.KeyCode.F then requestFitShortcut() end
 				end
 			end)
 			-- Fold in key events the HUD frame receives while hovered (covers
@@ -750,6 +773,7 @@ function CaptureHUD.create(deps)
 			keyUpConn = root.InputBegan:Connect(function(input)
 				if input.UserInputType == Enum.UserInputType.Keyboard then
 					ctx.trackedKeys[input.KeyCode] = true
+					if input.KeyCode == Enum.KeyCode.F then requestFitShortcut() end
 				end
 			end)
 		end
@@ -773,13 +797,30 @@ function CaptureHUD.create(deps)
 		ctx.sceneRect.initialized = false
 	end
 
+	local function applyCropRect(saved)
+		if type(saved) ~= "table" then return end
+		local cx, cy, nw, nh = saved[1], saved[2], saved[3], saved[4]
+		if type(cx) ~= "number" or type(cy) ~= "number" or type(nw) ~= "number" or type(nh) ~= "number" then return end
+		local vp = viewportSize()
+		if vp.X <= 0 or vp.Y <= 0 then return end
+		local r = activeRect()
+		r.cxFrac = math.clamp(cx, 0, 1)
+		r.cyFrac = math.clamp(cy, 0, 1)
+		r.wPx = math.max(16, math.clamp(nw, 0.005, 1) * vp.X)
+		r.hPx = math.max(16, math.clamp(nh, 0.005, 1) * vp.Y)
+		r.initialized = true
+		layout()
+	end
+
 	return {
 		gui = gui,
 		setActive = setActive,
 		isActive = function() return ctx.active end,
+		isBusy = function() return ctx.busy end,
 		setBusy = ctx.setBusy,
 		refreshFromState = refreshFromState,
 		resetRects = resetRects,
+		applyCropRect = applyCropRect,
 		flashError = function(text) ctx.bar.flashError(text) end,
 		setStatus = function(text, isError) ctx.bar.setStatus(text, isError) end,
 		destroy = destroy,

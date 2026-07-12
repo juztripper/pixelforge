@@ -232,7 +232,8 @@ function BatchUI.create(deps)
 	-- exact same order so batch output matches a manual capture.
 	local function applyGrade(src, w, h, v)
 		local c3f = Presets.color3FromRGB
-		local has = v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0
+		local has = v.adjustmentsEnabled ~= false
+			and (v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0)
 		local wrk = if has then CaptureMath.applyHSV(src, w, h, v.hueShift, v.saturation, v.brightness, v.contrast) else nil
 		if not wrk then wrk = buffer.create(w * h * 4); buffer.copy(wrk, 0, src, 0, w * h * 4) end
 		local needsBleed = false
@@ -243,7 +244,14 @@ function BatchUI.create(deps)
 		local canUseSilhouette = CaptureMath.hasTransparency(src, w, h)
 		local r = math.floor((v.outlineThickness or 0) + 0.5)
 		if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
-		if canUseSilhouette and r > 0 and (v.outlineOpacity or 0) > 0 then
+		if canUseSilhouette and v.innerShadowEnabled and (v.innerShadowOpacity or 0) > 0 then
+			wrk = CaptureMath.applyInnerShadow(
+				wrk, w, h,
+				v.innerShadowOffsetX or 3, v.innerShadowOffsetY or 3,
+				v.innerShadowBlur or 6, c3f(v.innerShadowColor), v.innerShadowOpacity
+			)
+		end
+		if canUseSilhouette and v.outlineEnabled and r > 0 and (v.outlineOpacity or 0) > 0 then
 			wrk = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
 			needsBleed = true
 		end
@@ -424,6 +432,7 @@ function BatchUI.create(deps)
 		if s.helperState then showHelper(s.helperState) else checkHelper() end
 
 		local refreshNaming = nil
+		local refreshPlan = nil
 		local goButton = nil
 
 		-- Seed the queue from the live Explorer selection on a fresh setup.
@@ -510,6 +519,7 @@ function BatchUI.create(deps)
 				goButton.Text = string.format("Capture %d icon%s", #s.sources, if #s.sources == 1 then "" else "s")
 			end
 			if refreshNaming then refreshNaming() end
+			if refreshPlan then refreshPlan() end
 		end
 		useSel.MouseButton1Click:Connect(function()
 			s.sources = gatherTargets(Selection:Get())
@@ -521,8 +531,24 @@ function BatchUI.create(deps)
 		end)
 		refreshSrc()
 
-		-- Export: name, naming mode + live preview, recipe, auto-fit.
-		local expPanel = ui.makePanel(cnt, { title = "Export", order = 2 })
+		-- Plain-language plan. This deliberately avoids a misleading
+		-- ViewportFrame preview: PixelForge captures the real Studio viewport,
+		-- then pauses at Review before saving or uploading anything.
+		local planPanel = ui.makePanel(cnt, { title = "What will happen", order = 2 })
+		local planLabel = ui.makeLabel("", planPanel.content, {
+			size = 12, role = "subText", wrap = true, autoHeight = true,
+		})
+		refreshPlan = function()
+			local presetText = s.presetName or "Current setup"
+			planLabel.Text = string.format(
+				"1. Capture %d target%s using %s.\n2. Show every finished icon in Review.\n3. You choose Keep or Skip. Nothing is saved or uploaded before approval.",
+				#s.sources, if #s.sources == 1 then "" else "s", presetText
+			)
+		end
+		refreshPlan()
+
+		-- Export: name, naming mode + live preview, preset, auto-fit.
+		local expPanel = ui.makePanel(cnt, { title = "Capture setup", order = 3 })
 		local nmLbl = ui.makeLabel("Export name", expPanel.content, { size = 12, role = "subText", height = 14 })
 		nmLbl.LayoutOrder = 1
 		local nmBox = ui.makeTextBox(s.exportName, expPanel.content, {
@@ -599,7 +625,7 @@ function BatchUI.create(deps)
 				return names
 			end,
 			default = s.presetName,
-			onChange = function(v) s.presetName = v end,
+			onChange = function(v) s.presetName = v; refreshPlan() end,
 		})
 		recipeDrop.frame.LayoutOrder = 8
 		ui.addTooltip(recipeDrop.button,
@@ -616,7 +642,7 @@ function BatchUI.create(deps)
 
 		-- Output: destination mode + Library/save folder. (The id table is no
 		-- longer optional — it always shows after an upload.)
-		local outPanel = ui.makePanel(cnt, { title = "Output", order = 3 })
+		local outPanel = ui.makePanel(cnt, { title = "After review", order = 4 })
 		local outDrop = ui.makeDropdown(outPanel.content, {
 			label = "Save / upload",
 			options = OUTPUT_OPTS,
@@ -643,7 +669,7 @@ function BatchUI.create(deps)
 			"Where the icons land: a new Library folder named after the export, or an existing Library folder. The same folder name is used for the on-disk save subfolder.")
 
 		goButton = ui.makeButton("", cnt, { variant = "primary", height = 40, size = 16 })
-		goButton.LayoutOrder = 4
+		goButton.LayoutOrder = 5
 		goButton.Text = string.format("Capture %d icon%s", #s.sources, if #s.sources == 1 then "" else "s")
 		goButton.MouseButton1Click:Connect(function()
 			if s.running then return end
@@ -715,6 +741,7 @@ function BatchUI.create(deps)
 			backgroundMode = v.backgroundMode,
 			keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
 			frameValues = v,
+			cropRect = if v.cropRect then { cx = v.cropRect[1], cy = v.cropRect[2], w = v.cropRect[3], h = v.cropRect[4] } else nil,
 		}
 		local cam = Workspace.CurrentCamera
 		local camSaved = cam and {
@@ -1244,6 +1271,18 @@ function BatchUI.create(deps)
 						if it.model and it.model.Parent then table.insert(s.sources, it.model) end
 					end
 					if #s.sources == 0 then setStatus("Skipped models no longer exist.", true); return end
+					runBatch()
+				end)
+			end
+			if #capFailed > 0 then
+				local retryCaptureBtn = ui.makeButton("Retry capture failures", actPanel.content, {})
+				retryCaptureBtn.MouseButton1Click:Connect(function()
+					if s.running then return end
+					s.sources = {}
+					for _, it in capFailed do
+						if it.model and it.model.Parent then table.insert(s.sources, it.model) end
+					end
+					if #s.sources == 0 then setStatus("Failed models no longer exist.", true); return end
 					runBatch()
 				end)
 			end

@@ -454,9 +454,27 @@ function CameraRig.create(deps)
 		local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
 		state.orbitDistance, state.panX, state.panY = computeFitOrbit(m, state, vpAR)
 
-		local targetCFrame, distance, _, radius = orbitTargetCFrame(m)
-		cam.CameraType = Enum.CameraType.Scriptable
-		playCameraTween(cam, targetCFrame)
+		local targetCFrame, distance, center, radius = orbitTargetCFrame(m)
+		-- Fit is an explicit recovery/navigation command. Snap deterministically
+		-- instead of leaving the newly computed target state behind a stale tween;
+		-- the old behavior only became visible after the next mouse gesture
+		-- cancelled that tween and applied this state.
+		cancelActiveTween()
+		local function commitFit()
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = targetCFrame
+			cam.Focus = CFrame.new(center)
+			cam.FieldOfView = state.fov
+		end
+		commitFit()
+		-- Studio can defer a CameraType/selection transition until the end of the
+		-- current input frame. Reassert once on the scheduler boundary, but only
+		-- if this is still the selected target, so a rapid third selection wins.
+		task.defer(function()
+			if Workspace.CurrentCamera == cam and getSelectedModel() == m then
+				commitFit()
+			end
+		end)
 		notify()
 		setStatus(string.format("Framed '%s'  (radius=%.1f  dist=%.1f  fov=%d°)", m.Name, radius, distance, state.fov))
 	end

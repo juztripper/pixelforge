@@ -25,13 +25,16 @@ local Session = require(script.Parent.Session)
 
 local EditorUI = {}
 
-local FOOTER_H = 96
+local FOOTER_PAD_Y = 8
+local FOOTER_H = FOOTER_PAD_Y + 16 + 6 + 26 + FOOTER_PAD_Y
 local HEADER_H = 34
-local PREVIEW_H = 250
+local PREVIEW_H = 360
+local TWO_COLUMN_MIN_W = 680
+local PREVIEW_COLUMN_W = 430
 
 -- Builders are split out of create() so no single function approaches Luau's
 -- 200-register limit; declared up front, defined below create().
-local buildHeader, buildFilmstrip, buildPreview, buildIdentity, buildEffects, buildFooter
+local buildHeader, buildFilmstrip, buildPreview, buildIdentity, buildEffects, buildPresetActions, buildFooter
 
 function EditorUI.create(deps)
 	local widget = deps.widget
@@ -65,7 +68,10 @@ function EditorUI.create(deps)
 	}
 
 	-- ------------------------------------------------------------------
-	-- Frame skeleton: header / scroll / footer
+	-- Frame skeleton: header / persistent preview workspace / footer. At normal
+	-- floating widths the captured image and filmstrip stay fixed on the left
+	-- while the editor inspector scrolls independently on the right. Narrow
+	-- docks fall back to a stacked layout instead of crushing either surface.
 
 	local header = Instance.new("Frame")
 	header.Size = UDim2.new(1, 0, 0, HEADER_H)
@@ -74,18 +80,63 @@ function EditorUI.create(deps)
 	header.Parent = root
 	ctx.header = header
 
+	local workspace = Instance.new("Frame")
+	workspace.Position = UDim2.new(0, 0, 0, HEADER_H)
+	workspace.Size = UDim2.new(1, 0, 1, -HEADER_H - FOOTER_H)
+	workspace.BackgroundTransparency = 1
+	workspace.BorderSizePixel = 0
+	workspace.Parent = root
+	ctx.workspace = workspace
+
+	local previewColumn = Instance.new("Frame")
+	previewColumn.BackgroundTransparency = 1
+	previewColumn.BorderSizePixel = 0
+	previewColumn.Parent = workspace
+	ui.padding(previewColumn, 10, 8, 10, 8)
+	ui.vlist(previewColumn, 8)
+	ctx.previewColumn = previewColumn
+
+	local divider = Instance.new("Frame")
+	divider.BorderSizePixel = 0
+	Theme.mark(divider, "border")
+	divider.Parent = workspace
+	ctx.workspaceDivider = divider
+
 	local scroll = Instance.new("ScrollingFrame")
-	scroll.Position = UDim2.new(0, 0, 0, HEADER_H)
-	scroll.Size = UDim2.new(1, 0, 1, -HEADER_H - FOOTER_H)
 	scroll.BackgroundTransparency = 1
 	scroll.BorderSizePixel = 0
 	scroll.ScrollBarThickness = 6
 	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	scroll.CanvasSize = UDim2.new()
-	scroll.Parent = root
+	scroll.Parent = workspace
 	ui.padding(scroll, 10, 8, 10, 8)
 	ui.vlist(scroll, 8)
 	ctx.scroll = scroll
+
+	local function layoutWorkspace()
+		local wide = workspace.AbsoluteSize.X >= TWO_COLUMN_MIN_W
+		if wide then
+			local leftW = math.min(PREVIEW_COLUMN_W, math.floor(workspace.AbsoluteSize.X * 0.56))
+			previewColumn.Position = UDim2.fromOffset(0, 0)
+			previewColumn.Size = UDim2.new(0, leftW, 1, 0)
+			divider.Visible = true
+			divider.Position = UDim2.fromOffset(leftW, 0)
+			divider.Size = UDim2.new(0, 1, 1, 0)
+			scroll.Position = UDim2.fromOffset(leftW + 1, 0)
+			scroll.Size = UDim2.new(1, -leftW - 1, 1, 0)
+		else
+			local previewH = math.min(420, math.max(300, math.floor(workspace.AbsoluteSize.Y * 0.56)))
+			previewColumn.Position = UDim2.fromOffset(0, 0)
+			previewColumn.Size = UDim2.new(1, 0, 0, previewH)
+			divider.Visible = true
+			divider.Position = UDim2.fromOffset(0, previewH)
+			divider.Size = UDim2.new(1, 0, 0, 1)
+			scroll.Position = UDim2.fromOffset(0, previewH + 1)
+			scroll.Size = UDim2.new(1, 0, 1, -previewH - 1)
+		end
+	end
+	workspace:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutWorkspace)
+	task.defer(layoutWorkspace)
 
 	local footer = Instance.new("Frame")
 	footer.AnchorPoint = Vector2.new(0, 1)
@@ -95,6 +146,10 @@ function EditorUI.create(deps)
 	Theme.mark(footer, "titlebarBg")
 	footer.Parent = root
 	ctx.footer = footer
+	function ctx.setFooterHeight(height)
+		footer.Size = UDim2.new(1, 0, 0, height)
+		workspace.Size = UDim2.new(1, 0, 1, -HEADER_H - height)
+	end
 
 	-- ------------------------------------------------------------------
 	-- Edit pipeline (ported from the v1 editor do-block; coalescing + settle
@@ -104,7 +159,8 @@ function EditorUI.create(deps)
 	local pendingEditRender = false
 
 	local function renderEdits(src: buffer, w: number, h: number, outlineScale: number): buffer
-		local hasGrade = state.hueShift ~= 0 or state.saturation ~= 0 or state.brightness ~= 0 or state.contrast ~= 0
+		local hasGrade = state.adjustmentsEnabled ~= false
+			and (state.hueShift ~= 0 or state.saturation ~= 0 or state.brightness ~= 0 or state.contrast ~= 0)
 		local working: buffer
 		if hasGrade then
 			working =
@@ -125,7 +181,17 @@ function EditorUI.create(deps)
 			scaledRadius = 1
 		end
 		local canUseSilhouette = state.capturedHasTransparency == true
-		if canUseSilhouette and scaledRadius > 0 and state.outlineOpacity > 0 then
+		if canUseSilhouette and state.innerShadowEnabled and state.innerShadowOpacity > 0 then
+			local innerBlur = math.floor(state.innerShadowBlur * outlineScale + 0.5)
+			if state.innerShadowBlur > 0 and innerBlur < 1 then innerBlur = 1 end
+			working = CaptureMath.applyInnerShadow(
+				working, w, h,
+				state.innerShadowOffsetX * outlineScale,
+				state.innerShadowOffsetY * outlineScale,
+				innerBlur, state.innerShadowColor, state.innerShadowOpacity
+			)
+		end
+		if canUseSilhouette and state.outlineEnabled and scaledRadius > 0 and state.outlineOpacity > 0 then
 			working = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
 			needsBleed = true
 		end
@@ -277,10 +343,11 @@ function EditorUI.create(deps)
 	-- Builders (split for register discipline)
 
 	buildHeader(ctx)
-	buildFilmstrip(ctx)
 	buildPreview(ctx)
+	buildFilmstrip(ctx)
 	buildIdentity(ctx)
 	buildEffects(ctx)
+	buildPresetActions(ctx)
 	buildFooter(ctx)
 
 	-- Presets live entirely on the HUD action bar's menu now (apply / save /
@@ -355,6 +422,9 @@ function EditorUI.create(deps)
 		scheduleFullResRender()
 		editor.refreshPreviewDisplay()
 		editor.refreshActionStates()
+		-- Published state belongs to the shot, not to the dock globally. Switching
+		-- history thumbnails must therefore swap (or hide) the result controls too.
+		editor.setResult(shot.uploadedId, shot.name)
 	end
 
 	-- Called by init's onCaptureReady after Session.pushFromState succeeded.
@@ -365,6 +435,8 @@ function EditorUI.create(deps)
 		ctx.syncNameBox()
 		editor.refreshPreviewDisplay()
 		editor.refreshActionStates()
+		local shot = session.selected()
+		editor.setResult(if shot then shot.uploadedId else nil, if shot then shot.name else nil)
 	end
 
 	-- Start over: clear the visible editor surface (init drains the session
@@ -486,7 +558,7 @@ function buildFilmstrip(ctx)
 	local session = ctx.session
 	local editor = ctx.editor
 
-	local panel = ui.makePanel(ctx.scroll, { title = "This session", order = 1, gap = 4 })
+	local panel = ui.makePanel(ctx.previewColumn, { title = "This session", order = 2, gap = 4 })
 	ctx.filmstripPanel = panel
 
 	local hint = ui.makeLabel("not saved until you export", panel.titleRow, { size = 10, role = "dimText" })
@@ -512,51 +584,13 @@ function buildFilmstrip(ctx)
 		{ size = 12, role = "subText", wrap = true, autoHeight = true }
 	)
 
-	-- Undo affordance for ✕: hold the removed shot for 5s.
-	local undoRow = Instance.new("Frame")
-	undoRow.BackgroundTransparency = 1
-	undoRow.Size = UDim2.new(1, 0, 0, 22)
-	undoRow.Visible = false
-	undoRow.Parent = panel.content
-	local undoLabel = ui.makeLabel("Shot removed.", undoRow, { size = 12, role = "subText" })
-	undoLabel.Size = UDim2.new(1, -70, 1, 0)
-	local undoBtn = ui.makeButton("Undo", undoRow, { width = 60, height = 20, size = 12 })
-	undoBtn.AnchorPoint = Vector2.new(1, 0.5)
-	undoBtn.Position = UDim2.new(1, 0, 0.5, 0)
-
-	local pendingUndo = nil -- { shot, index, token }
-	local function finalizeUndo()
-		if pendingUndo then
-			session.destroyShot(pendingUndo.shot)
-			pendingUndo = nil
-		end
-		undoRow.Visible = false
-	end
-	undoBtn.MouseButton1Click:Connect(function()
-		if pendingUndo then
-			local p = pendingUndo
-			pendingUndo = nil
-			undoRow.Visible = false
-			session.restore(p.shot, p.index)
-			editor.selectShot(p.shot.id)
-		end
-	end)
-
-	function ctx.removeShotWithUndo(id)
-		local shot, index = session.remove(id)
+	-- Removing a capture is immediate; its thumbnail and buffer are finalized.
+	function ctx.removeShot(id)
+		local shot = session.remove(id)
 		if not shot then
 			return
 		end
-		finalizeUndo()
-		pendingUndo = { shot = shot, index = index, token = {} }
-		local token = pendingUndo.token
-		undoLabel.Text = string.format('Removed "%s".', shot.name)
-		undoRow.Visible = true
-		task.delay(5, function()
-			if pendingUndo and pendingUndo.token == token then
-				finalizeUndo()
-			end
-		end)
+		session.destroyShot(shot)
 		-- Select whatever the store picked as fallback.
 		local sel = session.selectedId()
 		if sel then
@@ -636,7 +670,7 @@ function buildFilmstrip(ctx)
 				end
 			end
 			closeBtn.MouseButton1Click:Connect(function()
-				ctx.removeShotWithUndo(shot.id)
+				ctx.removeShot(shot.id)
 			end)
 
 			thumbBtn.MouseButton1Click:Connect(function()
@@ -659,7 +693,7 @@ function buildPreview(ctx)
 	local state = ctx.state
 	local editor = ctx.editor
 
-	local panel = ui.makePanel(ctx.scroll, { title = "Preview", order = 2, gap = 4 })
+	local panel = ui.makePanel(ctx.previewColumn, { title = "Live result", order = 1, gap = 4 })
 
 	local meta = ui.makeLabel("", panel.titleRow, { size = 11, role = "dimText" })
 	meta.AnchorPoint = Vector2.new(1, 0)
@@ -813,18 +847,14 @@ function buildEffects(ctx)
 	local controls = {}
 	ctx.controls.effects = controls
 
-	-- Looks row: quick starting points; every value stays editable below.
-	local lookRow = Instance.new("Frame")
-	lookRow.BackgroundTransparency = 1
-	lookRow.Size = UDim2.new(1, 0, 0, 24)
-	lookRow.Parent = content
-	ui.hlist(lookRow, 4)
-	local function applyBuiltInLook(name: string)
+	local function resetEffects()
+		state.adjustmentsEnabled = false
 		state.hueShift = 0
 		state.saturation = 0
 		state.brightness = 0
 		state.contrast = 0
-		state.outlineThickness = 0
+		state.outlineEnabled = false
+		state.outlineThickness = 4
 		state.outlineColor = Color3.fromRGB(0, 0, 0)
 		state.outlineOpacity = 1
 		state.chromaticEnabled = false
@@ -839,46 +869,19 @@ function buildEffects(ctx)
 		state.shadowBlur = 8
 		state.shadowColor = Color3.fromRGB(0, 0, 0)
 		state.shadowOpacity = 0.55
-		if name == "Sticker" then
-			state.saturation = 0.08
-			state.contrast = 0.08
-			state.outlineThickness = 6
-			state.outlineColor = Color3.fromRGB(255, 255, 255)
-			state.shadowEnabled = true
-			state.shadowOffsetX = 3
-			state.shadowOffsetY = 4
-			state.shadowBlur = 4
-			state.shadowOpacity = 0.35
-		elseif name == "Neon" then
-			state.saturation = 0.2
-			state.contrast = 0.12
-			state.outlineThickness = 2
-			state.outlineColor = Color3.fromRGB(90, 160, 255)
-			state.chromaticEnabled = true
-			state.glowEnabled = true
-			state.glowRadius = 14
-			state.glowOpacity = 0.9
-		elseif name == "Dramatic" then
-			state.saturation = 0.1
-			state.contrast = 0.22
-			state.outlineThickness = 2
-			state.shadowEnabled = true
-			state.shadowOffsetX = 6
-			state.shadowOffsetY = 8
-			state.shadowBlur = 10
-			state.shadowOpacity = 0.65
-		end
+		state.innerShadowEnabled = false
+		state.innerShadowOffsetX = 3
+		state.innerShadowOffsetY = 3
+		state.innerShadowBlur = 6
+		state.innerShadowColor = Color3.fromRGB(0, 0, 0)
+		state.innerShadowOpacity = 0.35
 		editor.refreshEffectControls()
 		ctx.onEditChanged()
 	end
-	for _, name in { "Clean", "Sticker", "Neon", "Dramatic" } do
-		local lookName = name
-		local b = ui.makeButton(name, lookRow, { height = 24, size = 11 })
-		b.Size = UDim2.new(0.25, -3, 1, 0)
-		b.MouseButton1Click:Connect(function()
-			applyBuiltInLook(lookName)
-		end)
-	end
+	local help = ui.makeLabel("Enable only the effects you want. The captured result stays visible beside these controls.", content, {
+		size = 11, role = "subText", wrap = true, autoHeight = true,
+	})
+	help.LayoutOrder = 0
 
 	-- Compact color row: label + swatch (palette popover) + hex box.
 	local function colorRow(parent, label, getColor, setColor)
@@ -906,18 +909,11 @@ function buildEffects(ctx)
 		end
 		paint()
 		swatch.MouseButton1Click:Connect(function()
-			-- Cycle the 8-color palette (quick), hex box for exact values.
-			local cur = getColor()
-			local idx = 0
-			for i, c in Colors.PRESETS do
-				if c == cur then
-					idx = i
-					break
-				end
-			end
-			setColor(Colors.PRESETS[(idx % #Colors.PRESETS) + 1])
-			paint()
-			ctx.onEditChanged()
+			ui.openColorPicker(swatch, getColor(), function(c)
+				setColor(c)
+				paint()
+				ctx.onEditChanged()
+			end)
 		end)
 		hex.FocusLost:Connect(function()
 			local c = Colors.parseHex(hex.Text)
@@ -959,11 +955,20 @@ function buildEffects(ctx)
 		return c
 	end
 
-	-- Color group
-	slider(content, "Hue", "hueShift", -180, 180, 1)
-	slider(content, "Saturation", "saturation", -1, 1, 0.01)
-	slider(content, "Brightness", "brightness", -1, 1, 0.01)
-	slider(content, "Contrast", "contrast", -1, 1, 0.01)
+	-- Each effect owns an explicit switch. Its detailed controls exist only
+	-- while enabled, so the inspector reads as a short list instead of a wall.
+	toggle(content, "Color adjustments", "adjustmentsEnabled")
+	local adjustmentsGroup = Instance.new("Frame")
+	adjustmentsGroup.BackgroundTransparency = 1
+	adjustmentsGroup.AutomaticSize = Enum.AutomaticSize.Y
+	adjustmentsGroup.Size = UDim2.new(1, 0, 0, 0)
+	adjustmentsGroup.Parent = content
+	ui.vlist(adjustmentsGroup, 4)
+	ctx.adjustmentsGroup = adjustmentsGroup
+	slider(adjustmentsGroup, "Hue", "hueShift", -180, 180, 1)
+	slider(adjustmentsGroup, "Saturation", "saturation", -1, 1, 0.01)
+	slider(adjustmentsGroup, "Brightness", "brightness", -1, 1, 0.01)
+	slider(adjustmentsGroup, "Contrast", "contrast", -1, 1, 0.01)
 
 	-- Silhouette groups (hidden for opaque captures)
 	local silhouette = Instance.new("Frame")
@@ -975,13 +980,38 @@ function buildEffects(ctx)
 	ctx.silhouetteGroup = silhouette
 
 	ui.makeDivider(silhouette)
-	slider(silhouette, "Outline", "outlineThickness", 0, 16, 1)
-	controls.outlineColor = colorRow(silhouette, "Outline color", function()
+	toggle(silhouette, "Outline", "outlineEnabled")
+	local outlineGroup = Instance.new("Frame")
+	outlineGroup.BackgroundTransparency = 1
+	outlineGroup.AutomaticSize = Enum.AutomaticSize.Y
+	outlineGroup.Size = UDim2.new(1, 0, 0, 0)
+	outlineGroup.Parent = silhouette
+	ui.vlist(outlineGroup, 4)
+	ctx.outlineGroup = outlineGroup
+	slider(outlineGroup, "Thickness", "outlineThickness", 1, 16, 1)
+	controls.outlineColor = colorRow(outlineGroup, "Outline color", function()
 		return state.outlineColor
 	end, function(c)
 		state.outlineColor = c
 	end)
-	slider(silhouette, "Outline opacity", "outlineOpacity", 0, 1, 0.01)
+	slider(outlineGroup, "Outline opacity", "outlineOpacity", 0, 1, 0.01)
+
+	ui.makeDivider(silhouette)
+	toggle(silhouette, "Inner shadow", "innerShadowEnabled")
+	local innerGroup = Instance.new("Frame")
+	innerGroup.BackgroundTransparency = 1
+	innerGroup.AutomaticSize = Enum.AutomaticSize.Y
+	innerGroup.Size = UDim2.new(1, 0, 0, 0)
+	innerGroup.Parent = silhouette
+	ui.vlist(innerGroup, 4)
+	ctx.innerShadowGroup = innerGroup
+	slider(innerGroup, "Offset X", "innerShadowOffsetX", -24, 24, 1)
+	slider(innerGroup, "Offset Y", "innerShadowOffsetY", -24, 24, 1)
+	slider(innerGroup, "Softness", "innerShadowBlur", 0, 32, 1)
+	controls.innerShadowColor = colorRow(innerGroup, "Color", function() return state.innerShadowColor end, function(c)
+		state.innerShadowColor = c
+	end)
+	slider(innerGroup, "Opacity", "innerShadowOpacity", 0, 1, 0.01)
 
 	ui.makeDivider(silhouette)
 	toggle(silhouette, "Outer glow", "glowEnabled")
@@ -1033,12 +1063,15 @@ function buildEffects(ctx)
 	local resetBtn = ui.makeButton("Reset effects", content, { height = 24, size = 12 })
 	ui.addButtonIcon(resetBtn, "reset", { size = 12 })
 	resetBtn.MouseButton1Click:Connect(function()
-		applyBuiltInLook("Clean")
+		resetEffects()
 	end)
 
 	editor.refreshEffectVisibility = function()
 		local silhouetteOk = ctx.state.capturedHasTransparency == true
 		ctx.silhouetteGroup.Visible = silhouetteOk
+		ctx.adjustmentsGroup.Visible = state.adjustmentsEnabled ~= false
+		ctx.outlineGroup.Visible = state.outlineEnabled == true
+		ctx.innerShadowGroup.Visible = silhouetteOk and state.innerShadowEnabled == true
 		ctx.glowGroup.Visible = state.glowEnabled == true
 		ctx.shadowGroup.Visible = state.shadowEnabled == true
 		ctx.chromaGroup.Visible = state.chromaticEnabled == true
@@ -1057,6 +1090,53 @@ function buildEffects(ctx)
 end
 
 -- ---------------------------------------------------------------------------
+-- Preset save/update actions beside the post-capture editor
+
+function buildPresetActions(ctx)
+	local ui = ctx.ui
+	local hooks = ctx.deps.presetHooks
+	local panel = ui.makePanel(ctx.scroll, { title = "Preset", order = 5, gap = 4 })
+	local hint = ui.makeLabel(
+		"Save this shot's effects, capture area, and camera setup for reuse.",
+		panel.content,
+		{ size = 11, role = "subText", wrap = true, autoHeight = true }
+	)
+	hint.LayoutOrder = 1
+
+	local saveBtn = ui.makeMenuButton("Save current setup…", panel.content, {
+		fullWidth = true, height = 26, size = 12,
+	})
+	saveBtn.LayoutOrder = 2
+	saveBtn.MouseButton1Click:Connect(function()
+		local names = hooks.list()
+		local entries = {
+			{
+				label = "Create new preset…",
+				onClick = function()
+					local defaultName = if ctx.state.captureSource == "Whole view"
+						then string.format("View %d", #names + 1)
+						else string.format("Preset %d", #names + 1)
+					ui.openTextPrompt(saveBtn, "Name preset", defaultName, function(name)
+						hooks.saveCurrent(name)
+					end, 250, "center")
+				end,
+			},
+		}
+		if #names > 0 then
+			table.insert(entries, { label = "————", disabled = true })
+			for _, presetName in names do
+				local name = presetName
+				table.insert(entries, {
+					label = "Update “" .. name .. "”",
+					onClick = function() hooks.update(name) end,
+				})
+			end
+		end
+		ui.openMenu(saveBtn, entries, 260, "center")
+	end)
+end
+
+-- ---------------------------------------------------------------------------
 -- Footer: status · actions · result
 
 function buildFooter(ctx)
@@ -1065,7 +1145,7 @@ function buildFooter(ctx)
 	local deps = ctx.deps
 	local footer = ctx.footer
 
-	ui.padding(footer, 10, 6, 10, 6)
+	ui.padding(footer, 10, FOOTER_PAD_Y, 10, FOOTER_PAD_Y)
 
 	local status = ui.makeLabel("", footer, { size = 12, role = "subText" })
 	status.Position = UDim2.fromOffset(0, 0)
@@ -1108,9 +1188,10 @@ function buildFooter(ctx)
 		deps.callbacks.openUploadSettings()
 	end)
 
-	-- Result row: last uploaded id, selectable + copyable.
-	local idBox = ui.makeTextBox("", footer, { width = 170, height = 22 })
-	idBox.Position = UDim2.fromOffset(0, 56)
+	-- Last uploaded id sits beside Upload so a successful upload does not grow
+	-- the footer or leave a detached second action row.
+	local idBox = ui.makeTextBox("", footer, { width = 170, height = 26 })
+	idBox.Position = UDim2.fromOffset(242, 22)
 	idBox.TextEditable = false
 	idBox.Visible = false
 	idBox.Focused:Connect(function()
@@ -1119,8 +1200,8 @@ function buildFooter(ctx)
 			idBox.SelectionStart = 1
 		end)
 	end)
-	local copyBtn = ui.makeButton("Copy ID", footer, { width = 78, height = 22, size = 11 })
-	copyBtn.Position = UDim2.fromOffset(178, 56)
+	local copyBtn = ui.makeButton("Copy ID", footer, { width = 78, height = 26, size = 11 })
+	copyBtn.Position = UDim2.fromOffset(420, 22)
 	copyBtn.Visible = false
 	ui.addButtonIcon(copyBtn, "copy", { size = 11, pad = 6 })
 	copyBtn.MouseButton1Click:Connect(function()

@@ -24,6 +24,7 @@ function HudActionBar.build(ctx)
 	local state = ctx.state
 	local rig = ctx.rig
 	local deps = ctx.deps
+	local pose = deps.pose
 
 	local bar = Instance.new("Frame")
 	bar.AnchorPoint = Vector2.new(0.5, 1)
@@ -260,12 +261,49 @@ function HudActionBar.build(ctx)
 		ui.openMenu(viewBtn, entries, 120)
 	end)
 
+	-- Animation posing uses the real selected model in Workspace, so the HUD
+	-- preview and final capture include everything a ViewportFrame would omit.
+	local poseBtn = ui.makeMenuButton("Pose", bar, { width = 62, height = 24, size = 12 })
+	poseBtn.LayoutOrder = nextOrder()
+	poseBtn.MouseButton1Click:Connect(function()
+		local entries = {}
+		if pose and pose.isActive() then
+			table.insert(entries, {
+				label = "Clear pose",
+				onClick = function()
+					pose.clear()
+					api.refreshControls()
+				end,
+			})
+			table.insert(entries, { label = "————", disabled = true })
+		end
+		local options = if pose then pose.options() else {}
+		if #options == 0 then
+			table.insert(entries, { label = "No Animation objects found", disabled = true })
+		else
+			for _, option in options do
+				local item = option
+				table.insert(entries, {
+					label = item.label,
+					checked = pose.activeName() == item.label,
+					onClick = function()
+						local ok, err = pose.apply(item.animation)
+						if not ok then api.flashError(err or "Could not apply the pose.") end
+						api.refreshControls()
+					end,
+				})
+			end
+		end
+		ui.openMenu(poseBtn, entries, 210)
+	end)
+	ui.addTooltip(poseBtn, "Pose the real selected model from Animation objects stored inside it.", "above")
+
 	-- ------------------------------------------------------------------
 	-- Cluster: fine-tune flyout
 
 	local tuneBtn = ui.makeGlyphButton("⚙", bar, { size = 24, glyphSize = 15, variant = "solid" })
 	tuneBtn.LayoutOrder = nextOrder()
-	ui.addTooltip(tuneBtn, "Fine-tune camera: numeric FOV, angles, distance, pan, and the framing pivot.", "above")
+	ui.addTooltip(tuneBtn, "Fine-tune camera values, framing pivot, and the active animation pose frame.", "above")
 
 	local flyout = Instance.new("Frame")
 	flyout.BorderSizePixel = 0
@@ -354,6 +392,19 @@ function HudActionBar.build(ctx)
 		})
 		pivotRow.frame.LayoutOrder = 8
 		controls.pivot = pivotRow
+
+		local poseTime = ui.makeSlider(flyout, {
+			label = "Pose frame",
+			min = 0,
+			max = 100,
+			default = 0,
+			step = 1,
+			onChange = function(v)
+				if pose and pose.isActive() then pose.setTime(v / 100) end
+			end,
+		})
+		poseTime.frame.LayoutOrder = 9
+		controls.poseTime = poseTime
 	end
 
 	tuneBtn.MouseButton1Click:Connect(function()
@@ -379,6 +430,9 @@ function HudActionBar.build(ctx)
 				label = name,
 				onClick = function() deps.applyPresetByName(name) end,
 				actions = {
+					{ label = "Update from current setup", icon = "reset", width = 28, onClick = function()
+						deps.updatePresetByName(name)
+					end },
 					{ label = "Rename", icon = "editName", width = 28, onClick = function()
 						ui.openTextPrompt(presetsBtn, "Rename preset", name, function(newName)
 							deps.renamePresetByName(name, newName)
@@ -406,6 +460,17 @@ function HudActionBar.build(ctx)
 	end)
 
 	divider()
+
+	-- The editor is intentionally hidden while framing and appears after a
+	-- capture, but users can reopen history/effects at any time without taking
+	-- a new shot or changing the capture-session lifecycle.
+	local studioBtn = ui.makeButton("Studio", bar, { width = 64, height = 24, size = 12 })
+	studioBtn.LayoutOrder = nextOrder()
+	studioBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		deps.toggleStudio()
+	end)
+	ui.addTooltip(studioBtn, "Show or hide shot history, preview, effects, save, and upload.", "above")
 
 	-- ------------------------------------------------------------------
 	-- Capture
@@ -448,12 +513,15 @@ function HudActionBar.build(ctx)
 			elseif state.centerMode == "Custom" then "Picked part"
 			else "Model bounds"
 		)
+		controls.poseTime.frame.Visible = pose ~= nil and pose.isActive()
+		if pose and pose.isActive() then controls.poseTime.setValue(pose.time() * 100) end
 	end
 
 	-- Mode-dependent visibility + full resync.
 	function api.refreshAll()
 		local scene = ctx.isScene()
 		viewBtn.Visible = not scene
+		poseBtn.Visible = not scene and pose ~= nil and pose.available()
 		tuneBtn.Visible = not scene
 		if scene then
 			setFlyoutVisible(false)

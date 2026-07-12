@@ -34,6 +34,7 @@ local CaptureModule = require(script:WaitForChild("Capture"))
 local CaptureHUD = require(script:WaitForChild("CaptureHUD"))
 local CameraRig = require(script:WaitForChild("CameraRig"))
 local SessionModule = require(script:WaitForChild("Session"))
+local AnimationPoseModule = require(script:WaitForChild("AnimationPose"))
 local EditorUI = require(script:WaitForChild("EditorUI"))
 local Dialogs = require(script:WaitForChild("Dialogs"))
 local StudioSnapshot = require(script:WaitForChild("StudioSnapshot"))
@@ -76,10 +77,12 @@ local state = {
 	lastCaptureSourceSize = nil, -- Vector2 of the last screenshot (OS-scale probe)
 	-- Edit params (mirror of the ACTIVE shot; Session owns per-shot copies)
 	hueShift = 0,
+	adjustmentsEnabled = false,
 	saturation = 0,
 	brightness = 0,
 	contrast = 0,
 	outlineThickness = 0,
+	outlineEnabled = false,
 	outlineColor = Color3.fromRGB(0, 0, 0),
 	outlineOpacity = 1.0,
 	chromaticEnabled = false,
@@ -94,6 +97,12 @@ local state = {
 	shadowBlur = 8,
 	shadowColor = Color3.fromRGB(0, 0, 0),
 	shadowOpacity = 0.55,
+	innerShadowEnabled = false,
+	innerShadowOffsetX = 3,
+	innerShadowOffsetY = 3,
+	innerShadowBlur = 6,
+	innerShadowColor = Color3.fromRGB(0, 0, 0),
+	innerShadowOpacity = 0.35,
 	-- Active capture surface (rebuilt by Capture.run / shot select; never
 	-- aliased with Session shots)
 	capturedName = "",
@@ -158,7 +167,7 @@ local toggleButton = toolbar:CreateButton(
 -- closed regardless of the restored layout; the userReady veto below keeps the
 -- async layout restore from desyncing the toolbar button.
 local widget = plugin:CreateDockWidgetPluginGui("PixelForgeMain", DockWidgetPluginGuiInfo.new(
-	Enum.InitialDockState.Left, false, true, 380, 760, 320, 480
+	Enum.InitialDockState.Float, false, true, 820, 700, 680, 650
 ))
 widget.Title = "PixelForge Studio"
 widget.Name = "PixelForge"
@@ -224,6 +233,7 @@ local rig = CameraRig.create({
 })
 
 local session = SessionModule.create({ CaptureMath = CaptureMath })
+local animationPose = AnimationPoseModule.create({ getSelectedModel = rig.getSelectedModel })
 
 -- Late-bound hook tables (filled in the flow/preset blocks below; the UIs read
 -- them at click time, never at build time).
@@ -233,6 +243,7 @@ local hudDeps = {
 	ui = UIModule,
 	state = state,
 	rig = rig,
+	pose = animationPose,
 }
 
 editorUI = EditorUI.create({
@@ -286,9 +297,10 @@ local captureCtl = CaptureModule.create({
 			return
 		end
 		editorUI.onCaptured()
-		-- Auto-focus the dock only for the session's FIRST capture; later shots
-		-- just pop into the filmstrip so burst-capturing never steals focus.
-		if session.count() == 1 and not widget.Enabled then
+		-- Framing is viewport-only. Reveal the editor after a successful capture
+		-- so the result is immediately reviewable; its X may hide it again while
+		-- the HUD session continues.
+		if not widget.Enabled then
 			editorCallbacks.openDock()
 		end
 		-- Badge hint counter (hints hide after a few successful captures).
@@ -321,10 +333,9 @@ do
 
 	setSessionActive = function(active: boolean)
 		if active == hud.isActive() then
-			-- Repair paths for any external/programmatic widget state drift.
-			if active and not widget.Enabled then
-				setWidgetEnabled(true)
-			elseif not active and widget.Enabled then
+			-- The dock is optional while a session is active. Only repair the
+			-- inactive case so stale Studio layout state cannot leave it open.
+			if not active and widget.Enabled then
 				setWidgetEnabled(false)
 			end
 			return
@@ -333,11 +344,11 @@ do
 			studio.take()
 			hud.setActive(true)
 			task.defer(rig.resumeCamera)
-			if not widget.Enabled then
-				setWidgetEnabled(true)
-			end
+			-- Capture-first workflow: keep the editor hidden until pixels exist.
+			if widget.Enabled then setWidgetEnabled(false) end
 			editorUI.refreshUploaderReadiness()
 		else
+			animationPose.clear()
 			hud.setActive(false)
 			rig.rememberCamera()
 			studio.restore()
@@ -351,6 +362,10 @@ do
 	editorCallbacks.openDock = function()
 		userReady = true
 		setWidgetEnabled(true)
+	end
+	editorCallbacks.toggleDock = function()
+		userReady = true
+		setWidgetEnabled(not widget.Enabled)
 	end
 
 	-- Dock enable handler: camera-side-effect-free (the HUD owns the snapshot).
@@ -366,12 +381,8 @@ do
 			notifyMassBusy()
 			return
 		end
-		-- The dock is the visible owner of the capture experience. Closing it
-		-- with Studio's X exits the HUD and restores the camera just like the
-		-- toolbar toggle; programmatic closes are already inside that lifecycle.
-		if not widget.Enabled and hud.isActive() and not programmaticWidgetChange then
-			setSessionActive(false)
-		end
+		-- Closing the dock hides only the post-capture editor. The toolbar button
+		-- is the sole owner of starting/stopping the capture session.
 	end)
 
 	-- Pane prime: left-docked widgets that start closed often render nothing on
@@ -501,8 +512,12 @@ do
 				editorUI.refreshUploaderReadiness()
 				return
 			end
-			editorUI.setResult(imageIdOrErr, assetName)
 			if shotId then session.markUploaded(shotId, imageIdOrErr) end
+			-- Uploads are asynchronous; do not show this result on a different
+			-- history item if the user switched shots while the request ran.
+			if shotId and session.selectedId() == shotId then
+				editorUI.setResult(imageIdOrErr, assetName)
+			end
 			setStatus("Uploaded (moderation may take a few minutes). ID copied when possible.")
 			if setclipboard then pcall(setclipboard, tostring(imageIdOrErr)) end
 			pcall(function() library.addItem(imageIdOrErr, assetName, nil, decalId) end)
@@ -583,6 +598,47 @@ end
 local applyMode -- forward: (mode, doFit) shared by the HUD bar and preset apply
 
 do
+	-- ContextActionService/UserInputService do not receive F while Studio's
+	-- Explorer owns keyboard focus. Briefly hand a newly selected target to the
+	-- native camera so Studio's global Frame Selection command can complete,
+	-- then immediately adopt that result and return camera ownership to the HUD.
+	-- This does not move the camera merely because selection changed.
+	local nativeFrameBridgeToken = 0
+	local function bridgeNativeFrameShortcut(target: Instance)
+		local cam = Workspace.CurrentCamera
+		if not cam or cam.CameraType ~= Enum.CameraType.Scriptable then return end
+		nativeFrameBridgeToken += 1
+		local token = nativeFrameBridgeToken
+		local startingCFrame = cam.CFrame
+		cam.CameraType = Enum.CameraType.Custom
+
+		task.spawn(function()
+			local deadline = os.clock() + 2
+			repeat
+				RunService.RenderStepped:Wait()
+				if token ~= nativeFrameBridgeToken then return end
+				if not hud.isActive() or state.captureSource ~= "Selected model" then return end
+				if Workspace.CurrentCamera ~= cam or rig.getSelectedModel() ~= target then return end
+				if cam.CFrame ~= startingCFrame then
+					rig.syncStateFromCamera()
+					cam.CameraType = Enum.CameraType.Scriptable
+					return
+				end
+			until os.clock() >= deadline
+
+			-- No F/native movement occurred. Restore the HUD's exclusive camera
+			-- ownership without changing the view.
+			if token == nativeFrameBridgeToken
+				and hud.isActive()
+				and state.captureSource == "Selected model"
+				and Workspace.CurrentCamera == cam
+				and rig.getSelectedModel() == target
+			then
+				cam.CameraType = Enum.CameraType.Scriptable
+			end
+		end)
+	end
+
 	applyMode = function(v: string, doFit: boolean)
 		state.captureSource = v
 		if v == "Whole view" then
@@ -604,17 +660,33 @@ do
 		end
 	end
 
-	-- Auto-fit on selection while the session is live: adopt the user's framing
-	-- when the model is already in shot, fit it when off screen. Deduped via
-	-- lastFitTarget so capture's temporary Selection clear/restore never re-fits.
+	-- Selection is deliberately camera-neutral. A viewport click may choose a
+	-- new target, refresh contextual controls, and clear a pose that belonged to
+	-- the previous rig, but only explicit Fit/F actions may move the camera.
 	Selection.SelectionChanged:Connect(function()
 		if not hud.isActive() then return end
 		if state.captureSource ~= "Selected model" then return end
 		if RunService:IsRunning() then return end
-		local m = rig.getSelectedModel()
-		if not m or m == state.lastFitTarget then return end
-		state.lastFitTarget = m
-		rig.fitOrAdopt(m)
+		-- Capture temporarily clears Selection between screenshot passes. Never
+		-- hand camera ownership back to Studio during that internal operation.
+		if hud.isBusy() then return end
+		if not animationPose.targetStillValid() then animationPose.clear() end
+		hud.refreshFromState()
+		local selectedTarget = rig.getSelectedModel()
+		if selectedTarget then
+			bridgeNativeFrameShortcut(selectedTarget)
+		else
+			nativeFrameBridgeToken += 1
+			local cam = Workspace.CurrentCamera
+			if cam then
+				pcall(function()
+					local originalFov = studio.cameraFov()
+					if originalFov then cam.FieldOfView = originalFov end
+					cam.CameraType = Enum.CameraType.Custom
+				end)
+			end
+			setStatus("No target selected — Studio camera controls restored.")
+		end
 	end)
 end
 
@@ -624,6 +696,7 @@ end
 
 do
 	hudDeps.requestCapture = function() editorCallbacks.requestCapture() end
+	hudDeps.toggleStudio = function() editorCallbacks.toggleDock() end
 	hudDeps.applyMode = function(v) applyMode(v, true) end
 	hudDeps.setBackgroundMode = function(mode)
 		state.backgroundMode = mode
@@ -667,6 +740,9 @@ do
 	end
 	hudDeps.saveCurrentPreset = function(name)
 		presetHooks.saveCurrent(name)
+	end
+	hudDeps.updatePresetByName = function(name)
+		presetHooks.update(name)
 	end
 	hudDeps.renamePresetByName = function(name, newName)
 		presetHooks.rename(name, newName)
@@ -739,10 +815,12 @@ do
 		state.keyB = Presets.color3FromRGB(v.keyB)
 		state.solidBg = Presets.color3FromRGB(v.solidBg)
 		state.hueShift = v.hueShift
+		state.adjustmentsEnabled = v.adjustmentsEnabled
 		state.saturation = v.saturation
 		state.brightness = v.brightness
 		state.contrast = v.contrast
 		state.outlineThickness = v.outlineThickness
+		state.outlineEnabled = v.outlineEnabled
 		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 		state.outlineOpacity = v.outlineOpacity
 		state.chromaticEnabled = v.chromaticEnabled
@@ -757,6 +835,13 @@ do
 		state.shadowBlur = v.shadowBlur
 		state.shadowColor = Presets.color3FromRGB(v.shadowColor)
 		state.shadowOpacity = v.shadowOpacity
+		state.innerShadowEnabled = v.innerShadowEnabled
+		state.innerShadowOffsetX = v.innerShadowOffsetX
+		state.innerShadowOffsetY = v.innerShadowOffsetY
+		state.innerShadowBlur = v.innerShadowBlur
+		state.innerShadowColor = Presets.color3FromRGB(v.innerShadowColor)
+		state.innerShadowOpacity = v.innerShadowOpacity
+		hud.applyCropRect(v.cropRect)
 		broadcastApplied()
 		local moved = rig.applyOrbitTweened()
 		if moved then
@@ -774,10 +859,12 @@ do
 		state.aspectRatio = v.aspectRatio
 		state.fov = v.fov
 		state.hueShift = v.hueShift
+		state.adjustmentsEnabled = v.adjustmentsEnabled
 		state.saturation = v.saturation
 		state.brightness = v.brightness
 		state.contrast = v.contrast
 		state.outlineThickness = v.outlineThickness
+		state.outlineEnabled = v.outlineEnabled
 		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 		state.outlineOpacity = v.outlineOpacity
 		state.chromaticEnabled = v.chromaticEnabled
@@ -792,6 +879,13 @@ do
 		state.shadowBlur = v.shadowBlur
 		state.shadowColor = Presets.color3FromRGB(v.shadowColor)
 		state.shadowOpacity = v.shadowOpacity
+		state.innerShadowEnabled = v.innerShadowEnabled
+		state.innerShadowOffsetX = v.innerShadowOffsetX
+		state.innerShadowOffsetY = v.innerShadowOffsetY
+		state.innerShadowBlur = v.innerShadowBlur
+		state.innerShadowColor = Presets.color3FromRGB(v.innerShadowColor)
+		state.innerShadowOpacity = v.innerShadowOpacity
+		hud.applyCropRect(v.cropRect)
 		broadcastApplied()
 		rig.tweenCameraTo(Presets.cframeFromComponents(v.cam))
 		-- Hand the camera back to Studio once the tween lands: Whole view is the
@@ -1101,10 +1195,12 @@ editorCallbacks.startOver = function()
 	state.keyB = Color3.fromRGB(0, 255, 0)
 	state.solidBg = DEFAULT_SOLID_BG
 	state.hueShift = 0
+	state.adjustmentsEnabled = false
 	state.saturation = 0
 	state.brightness = 0
 	state.contrast = 0
 	state.outlineThickness = 0
+	state.outlineEnabled = false
 	state.outlineColor = Color3.fromRGB(0, 0, 0)
 	state.outlineOpacity = 1.0
 	state.chromaticEnabled = false
@@ -1119,6 +1215,12 @@ editorCallbacks.startOver = function()
 	state.shadowBlur = 8
 	state.shadowColor = Color3.fromRGB(0, 0, 0)
 	state.shadowOpacity = 0.55
+	state.innerShadowEnabled = false
+	state.innerShadowOffsetX = 3
+	state.innerShadowOffsetY = 3
+	state.innerShadowBlur = 6
+	state.innerShadowColor = Color3.fromRGB(0, 0, 0)
+	state.innerShadowOpacity = 0.35
 	state.capturedName = ""
 	state.capturedHasTransparency = false
 	state.captureSource = "Selected model"
