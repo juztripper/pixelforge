@@ -67,6 +67,7 @@ function HudActionBar.build(ctx)
 
 	local api = {}
 	local controls = {} -- named handles for silent resync
+	local uiVisible = true
 
 	-- ------------------------------------------------------------------
 	-- Status + error shake
@@ -77,7 +78,7 @@ function HudActionBar.build(ctx)
 		local token = statusToken
 		statusLabel.Text = text
 		statusLabel.TextColor3 = if isError then Theme.get().error else Color3.fromRGB(225, 225, 225)
-		statusLabel.Visible = text ~= ""
+		statusLabel.Visible = uiVisible and text ~= ""
 		task.delay(if isError then 6 else 3.5, function()
 			if token == statusToken then
 				statusLabel.Visible = false
@@ -553,6 +554,18 @@ function HudActionBar.build(ctx)
 				),
 				math.max(4, barPos.Y - flyout.AbsoluteSize.Y - 8)
 			)
+		end
+	end
+
+	-- Batch Export borrows the viewport frame/gestures but owns its actions in
+	-- the dock. Hide this bar so two Capture buttons can never compete.
+	function api.setVisible(visible: boolean)
+		uiVisible = visible
+		bar.Visible = visible
+		if not visible then
+			statusLabel.Visible = false
+			setFlyoutVisible(false)
+			ui.closeMenus()
 		end
 	end
 

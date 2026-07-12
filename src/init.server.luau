@@ -160,7 +160,7 @@ local toolbar = plugin:CreateToolbar("PixelForge")
 local toggleButton = toolbar:CreateButton(
 	"Capture",
 	"PixelForge: frame and capture icons in the viewport",
-	"rbxassetid://104092215497580"
+	"rbxassetid://81314043565784"
 )
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true: the dock always starts
@@ -177,7 +177,7 @@ do
 	local libraryButton = toolbar:CreateButton(
 		"Library",
 		"Browse and organize your uploaded icons",
-		"rbxassetid://137290183671991"
+		"rbxassetid://103287834151063"
 	)
 	local libraryWidget = plugin:CreateDockWidgetPluginGui("PixelForgeLibrary", DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 460, 640, 340, 400
@@ -1009,28 +1009,144 @@ end
 
 do
 	local BatchUI = require(script:WaitForChild("BatchUI"))
+	local WorkflowSchema = require(script:WaitForChild("WorkflowSchema"))
+	local WorkflowStore = require(script:WaitForChild("WorkflowStore"))
+	local WorkflowCompiler = require(script:WaitForChild("WorkflowCompiler"))
+	local SubjectSandbox = require(script:WaitForChild("SubjectSandbox"))
+	local WorkflowEditor = require(script:WaitForChild("WorkflowEditor"))
+	local workflowStore = WorkflowStore.create(plugin, WorkflowSchema)
+	local batchStudioSnapshot = StudioSnapshot.create()
+	local workflowWidget = plugin:CreateDockWidgetPluginGui("PixelForgeWorkflowEditor", DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float, false, true, 980, 720, 760, 540
+	))
+	workflowWidget.Title = "PixelForge - Capture Workflows"
+	workflowWidget.Name = "PixelForgeWorkflowEditor"
+	local handle = nil
+	local batchUserReady = false
+	local batchWidget = nil
+	local function compileWorkflow(workflow, sources)
+		return WorkflowCompiler.compile(WorkflowSchema, workflow, sources, {
+			currentPreset = Presets.fromState("Current setup", state),
+			getPreset = function(name)
+				for _, preset in presets do if preset.name == name then return preset end end
+				return nil
+			end,
+		})
+	end
+	local workflowEditor = WorkflowEditor.create({
+		widget = workflowWidget,
+		UIModule = UIModule,
+		Schema = WorkflowSchema,
+		store = workflowStore,
+		getPresetNames = function()
+			local names = { "Current setup" }
+			for _, preset in presets do table.insert(names, preset.name) end
+			return names
+		end,
+		getPresetSnapshot = function(name)
+			if name == "Current setup" then return Presets.fromState("Current setup", state).values end
+			for _, preset in presets do if preset.name == name then return preset.values end end
+			return nil
+		end,
+		compile = compileWorkflow,
+		onSaved = function(workflow)
+			if handle and not handle.isRunning() then handle.selectWorkflow(workflow.id) end
+		end,
+		onCaptureRequested = function(workflowId, sources)
+			if RunService:IsRunning() then
+				Dialogs.showPlaytestCapture(plugin, UIModule)
+				return
+			end
+			if not handle or not batchWidget or handle.isRunning() then return end
+			workflowWidget.Enabled = false
+			batchUserReady = true
+			batchWidget.Enabled = true
+			handle.openWorkflow(workflowId, sources)
+		end,
+	})
 
 	local batchButton = toolbar:CreateButton(
 		"Batch Export",
 		"Capture many models with one setup, then save and/or upload them all",
-		"rbxassetid://135005198461733"
+		"rbxassetid://85504794290508"
 	)
-	local batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", DockWidgetPluginGuiInfo.new(
-		Enum.InitialDockState.Float, false, true, 480, 640, 400, 460
+	batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float, false, true, 520, 760, 440, 560
 	))
 	batchWidget.Title = "PixelForge - Batch Export"
 	batchWidget.Name = "PixelForgeBatchExport"
 
-	local handle = BatchUI.create({
+	local batchViewportSnapshot = nil
+	local batchFrameKeys = {
+		"captureSource", "iconWidth", "iconHeight", "cropRect", "fov",
+		"orbitYaw", "orbitPitch", "orbitRoll", "orbitDistance", "panX", "panY",
+		"centerMode", "centerCustomPart",
+	}
+	local function readBatchFrame()
+		local out = {}
+		for _, key in batchFrameKeys do out[key] = state[key] end
+		local crop = state.cropRect
+		if crop then
+			out.cropRect = if crop.cx then { crop.cx, crop.cy, crop.w, crop.h }
+				else { crop[1], crop[2], crop[3], crop[4] }
+		end
+		return out
+	end
+	local batchViewport = {}
+	function batchViewport.begin(target, values)
+		if batchViewportSnapshot then batchViewport.finish() end
+		local rawFrame = {}
+		for _, key in batchFrameKeys do rawFrame[key] = state[key] end
+		batchViewportSnapshot = { frame = rawFrame, selection = Selection:Get() }
+		for _, key in batchFrameKeys do
+			if values[key] ~= nil then state[key] = values[key] end
+		end
+		state.captureSource = "Selected model"
+		Selection:Set({ target })
+		hud.setBatchMode(true)
+		hud.setActive(true)
+		if values.cropRect then hud.applyCropRect(values.cropRect) end
+		hud.refreshFromState()
+	end
+	function batchViewport.snapshot()
+		return readBatchFrame()
+	end
+	function batchViewport.applyCropRect(cropRect)
+		if cropRect then hud.applyCropRect(cropRect) end
+	end
+	function batchViewport.setBusy(busy)
+		hud.setBusy(busy)
+	end
+	function batchViewport.finish()
+		local result = readBatchFrame()
+		hud.setBusy(false)
+		hud.setActive(false)
+		hud.setBatchMode(false)
+		if batchViewportSnapshot then
+			for _, key in batchFrameKeys do state[key] = batchViewportSnapshot.frame[key] end
+			pcall(function() Selection:Set(batchViewportSnapshot.selection) end)
+			batchViewportSnapshot = nil
+		end
+		return result
+	end
+
+	handle = BatchUI.create({
 		plugin = plugin,
 		widget = batchWidget,
 		UIModule = UIModule,
 		state = state,
-		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, computeFitOrbit = rig.computeFitOrbit },
+		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, RANGES = rig.RANGES },
+		viewport = batchViewport,
 		captureTarget = captureCtl.captureTarget,
 		CaptureMath = CaptureMath,
 		Presets = Presets,
 		getPresets = function() return presets end,
+		WorkflowSchema = WorkflowSchema,
+		WorkflowCompiler = WorkflowCompiler,
+		SubjectSandbox = SubjectSandbox,
+		workflowStore = workflowStore,
+		workflowEditor = workflowEditor,
+		studioSnapshot = batchStudioSnapshot,
 		uploader = uploader,
 		library = library,
 		dialogs = {
@@ -1057,7 +1173,6 @@ do
 		batchWidget.Enabled = true
 	end
 
-	local batchUserReady = false
 	local batchPriming = true
 
 	batchButton.Click:Connect(function()
@@ -1116,6 +1231,10 @@ do
 
 	plugin.Unloading:Connect(function()
 		pcall(handle.onClose)
+		pcall(workflowEditor.onClose)
+	end)
+	workflowWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if not workflowWidget.Enabled then pcall(workflowEditor.onClose) end
 	end)
 end
 

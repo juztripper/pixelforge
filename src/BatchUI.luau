@@ -3,7 +3,8 @@
 -- its locals stay off the entry point's register budget. The caller owns the
 -- toolbar button + widget lifecycle (userReady/priming/playtest/mutual-
 -- exclusion guards); this module owns everything inside the dock:
--- setup -> capture loop -> review -> publish -> done report.
+-- setup -> capture-plan compile -> clone/job capture loop -> grouped review ->
+-- publish -> done report.
 --
 -- Store-scanner constraints honored here: the only HTTP host is localhost
 -- (the PixelForge Uploader), and the ID table is a read-only TextBox for the
@@ -27,9 +28,6 @@ local Workspace = game:GetService("Workspace")
 local Theme = require(script.Parent.Theme)
 
 local BatchUI = {}
-
--- Staging altitude: far above any plausible scene so nothing photobombs.
-local STAGE_Y = Vector3.new(0, 2048, 0)
 
 local OUTPUT_OPTS = { "Save locally", "Upload to Roblox", "Both" }
 local NAMING_OPTS = { "Model name", "Parent name", "Custom" }
@@ -100,19 +98,6 @@ local function gatherTargets(roots)
 	return normalized
 end
 
--- Reparent into Workspace + pivot to the stage, preserving rotation.
-local function stageModel(t)
-	local par, piv = t.Parent, t:GetPivot()
-	t.Parent = Workspace
-	local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = piv:GetComponents()
-	t:PivotTo(CFrame.new(STAGE_Y.X, STAGE_Y.Y, STAGE_Y.Z, r00, r01, r02, r10, r11, r12, r20, r21, r22))
-	return { target = t, parent = par, pivot = piv }
-end
-
-local function restoreModel(tk)
-	pcall(function() tk.target:PivotTo(tk.pivot); tk.target.Parent = tk.parent end)
-end
-
 -- Fire-and-forget progress brackets so the Uploader dashboard shows a bar.
 -- localhost only — the plugin never talks to any other host.
 local function batchSignal(endpoint, headers)
@@ -163,11 +148,20 @@ function BatchUI.create(deps)
 	local uploader = deps.uploader
 	local library = deps.library
 	local dialogs = deps.dialogs
+	local viewport = deps.viewport
+	local WorkflowSchema = deps.WorkflowSchema
+	local WorkflowCompiler = deps.WorkflowCompiler
+	local SubjectSandbox = deps.SubjectSandbox
+	local workflowStore = deps.workflowStore
+	local workflowEditor = deps.workflowEditor
+	local studioSnapshot = deps.studioSnapshot
 
 	-- Session: shared ctx across the stage builders. Survives rebuilds while
 	-- the widget stays open so reopening keeps the queue + choices.
 	local s = {
 		sources = {},
+		planMode = "Simple",
+		workflowId = nil,
 		presetName = "Current setup",
 		exportName = "",
 		outputMode = "Both",
@@ -177,14 +171,16 @@ function BatchUI.create(deps)
 		-- names an EXISTING Library folder to publish into (also used as the
 		-- /save subfolder on disk).
 		destFolderName = nil,
-		autoFit = true,
 		running = false,
 		cancel = false,
+		activeCameraRestore = nil,
+		viewportActive = false,
 		-- Uploader detection must never block construction of this dock.
 		-- Offline localhost requests can take seconds to fail, so setup renders
 		-- first and an async check updates this cached state + banner afterward.
 		helperState = nil,
 		helperUiToken = 0,
+		lastPlan = nil,
 	}
 
 	-- Chrome refs, filled by ensureChrome on the first build().
@@ -194,6 +190,8 @@ function BatchUI.create(deps)
 	local setStatus = nil
 	local clearCnt = nil
 	local flashBanner = nil
+	local fixedActions = nil
+	local setFixedActions = nil
 
 	-- Snap the camera to the preset's orbit around a model (no tween: nothing
 	-- watches this camera mid-batch).
@@ -213,6 +211,11 @@ function BatchUI.create(deps)
 		return nil
 	end
 
+	local function findWorkflow(id)
+		if not id then return nil end
+		return workflowStore.get(id)
+	end
+
 	local function resolveName(model, index)
 		if s.namingMode == "Parent name" then
 			return sanitizeName(if model.Parent then model.Parent.Name else model.Name)
@@ -225,6 +228,77 @@ function BatchUI.create(deps)
 			return sanitizeName(t)
 		end
 		return sanitizeName(model.Name)
+	end
+
+	local function preflightSources()
+		local valid = {}
+		local names = {}
+		local collisions = {}
+		for _, model in s.sources do
+			if model and model.Parent and (model:IsA("Model") or model:IsA("BasePart")) then
+				table.insert(valid, model)
+			end
+		end
+		for index, model in valid do
+			local name = resolveName(model, index)
+			local key = string.lower(name)
+			if names[key] then
+				if not collisions[key] then collisions[key] = { names[key] } end
+				table.insert(collisions[key], model)
+			else
+				names[key] = model
+			end
+		end
+		local duplicateNames = {}
+		for key in collisions do table.insert(duplicateNames, key) end
+		table.sort(duplicateNames)
+		return valid, duplicateNames
+	end
+
+	local function compileCurrentPlan()
+		if s.planMode == "Workflow" then
+			local workflow = findWorkflow(s.workflowId)
+			if not workflow then
+				return {
+					jobs = {}, skipped = {}, totalBytes = 0, blocking = true,
+					diagnostics = { { severity = "error", message = "Choose or create a Capture Workflow." } },
+				}
+			end
+			return WorkflowCompiler.compile(WorkflowSchema, workflow, s.sources, {
+				currentPreset = Presets.fromState("Current setup", state),
+				getPreset = function(name) return findPreset(name) end,
+			})
+		end
+		local preset = findPreset(s.presetName)
+		local plan = { jobs = {}, skipped = {}, diagnostics = {}, totalBytes = 0, blocking = false }
+		if not preset then
+			plan.blocking = true
+			table.insert(plan.diagnostics, { severity = "error", message = "Choose a valid preset." })
+			return plan
+		end
+		local valid, duplicateNames = preflightSources()
+		if #valid == 0 then
+			plan.blocking = true
+			table.insert(plan.diagnostics, { severity = "error", message = "Add at least one valid Model or Part." })
+			return plan
+		end
+		if #duplicateNames > 0 then
+			plan.blocking = true
+			table.insert(plan.diagnostics, { severity = "error", message = "Duplicate output names: " .. table.concat(duplicateNames, ", ") .. "." })
+			return plan
+		end
+		for index, source in valid do
+			local values = WorkflowSchema.deepCopy(preset.values)
+			local width = values.iconWidth or 256
+			local height = values.iconHeight or 256
+			plan.totalBytes += width * height * 4
+			table.insert(plan.jobs, {
+				id = "simple:" .. tostring(index), source = source, name = resolveName(source, index),
+				groupLabel = "Simple batch", variantLabel = "", presetName = s.presetName,
+				presetValues = values, width = width, height = height, changes = {},
+			})
+		end
+		return plan
 	end
 
 	-- Preset-values twin of the editor's renderEdits: HSV -> chromatic ->
@@ -275,7 +349,28 @@ function BatchUI.create(deps)
 	-- Stage builders share the session table; declared up front so each can
 	-- dispatch to the others. Split into separate functions (not one giant
 	-- body) to stay clear of Luau's per-function register limit.
-	local buildSetup, runBatch, buildReview, buildDone
+	local buildSetup, runBatch, buildReview, buildAdjust, buildDone
+
+	local function restoreActiveStage()
+		if s.viewportActive then
+			pcall(viewport.finish)
+			s.viewportActive = false
+		end
+		if s.activeCameraRestore then
+			pcall(s.activeCameraRestore)
+			s.activeCameraRestore = nil
+		end
+	end
+
+	local function makeFixedRow(height)
+		setFixedActions(height or 54)
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Position = UDim2.fromOffset(8, 8)
+		row.Size = UDim2.new(1, -16, 1, -16)
+		row.Parent = fixedActions
+		return row
+	end
 
 	-- ------------------------------------------------------------------
 	-- Dock chrome: title bar + flash banner + scroll + status bar. Built once;
@@ -343,6 +438,23 @@ function BatchUI.create(deps)
 		ui.padding(cnt, 8)
 		ui.vlist(cnt, 8)
 
+		fixedActions = Instance.new("Frame")
+		fixedActions.Name = "FixedActions"
+		fixedActions.AnchorPoint = Vector2.new(0, 1)
+		fixedActions.Position = UDim2.new(0, 0, 1, -STATUS_H)
+		fixedActions.Size = UDim2.new(1, 0, 0, 0)
+		fixedActions.BorderSizePixel = 0
+		fixedActions.Visible = false
+		Theme.mark(fixedActions, "titlebarBg")
+		fixedActions.Parent = root
+		setFixedActions = function(height)
+			for _, child in fixedActions:GetChildren() do child:Destroy() end
+			local h = height or 0
+			fixedActions.Size = UDim2.new(1, 0, 0, h)
+			fixedActions.Visible = h > 0
+			cnt.Size = UDim2.new(1, 0, 1, -TITLE_H - STATUS_H - h)
+		end
+
 		local sb = Instance.new("Frame")
 		sb.AnchorPoint = Vector2.new(0, 1)
 		sb.Position = UDim2.new(0, 0, 1, 0)
@@ -367,6 +479,7 @@ function BatchUI.create(deps)
 
 		clearCnt = function()
 			pcall(ui.closeMenus)
+			setFixedActions(0)
 			for _, c in cnt:GetChildren() do
 				if c:IsA("GuiObject") then c:Destroy() end
 			end
@@ -376,6 +489,7 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: setup. Uploader banner -> target queue -> export options -> go.
 	buildSetup = function()
+		restoreActiveStage()
 		clearCnt()
 		s.cancel = false
 
@@ -389,9 +503,11 @@ function BatchUI.create(deps)
 			wrap = true, autoHeight = true, role = "subText",
 		})
 		local helperSetup = ui.makeButton("How to start it", helperPanel.content, {})
+		ui.addButtonIcon(helperSetup, "info", { size = 12 })
 		helperSetup.Visible = false
 		helperSetup.MouseButton1Click:Connect(function() dialogs.showHelperApp() end)
 		local helperRetry = ui.makeButton("I started it, re-check", helperPanel.content, {})
+		ui.addButtonIcon(helperRetry, "reset", { size = 12 })
 		helperRetry.Visible = false
 		local function showHelper(helper)
 			s.helperState = helper
@@ -429,11 +545,15 @@ function BatchUI.create(deps)
 			end)
 		end
 		helperRetry.MouseButton1Click:Connect(checkHelper)
-		if s.helperState then showHelper(s.helperState) else checkHelper() end
+		-- Uploader readiness belongs to Export, not capture planning. Destroy the
+		-- legacy setup surface; its probe is intentionally never started here.
+		helperPanel.frame:Destroy()
 
 		local refreshNaming = nil
 		local refreshPlan = nil
 		local goButton = nil
+		local workflowUi = {}
+		local simpleControls = {}
 
 		-- Seed the queue from the live Explorer selection on a fresh setup.
 		if #s.sources == 0 then s.sources = gatherTargets(Selection:Get()) end
@@ -444,7 +564,7 @@ function BatchUI.create(deps)
 		end
 
 		-- Targets: removable queue rows (first 10 + remainder count).
-		local srcPanel = ui.makePanel(cnt, { title = "Targets", order = 1 })
+		local srcPanel = ui.makePanel(cnt, { title = "Targets", order = 4 })
 		local srcLbl = ui.makeLabel("Select a folder or models in Explorer, then click below.", srcPanel.content, {
 			wrap = true, autoHeight = true, role = "subText",
 		})
@@ -454,9 +574,16 @@ function BatchUI.create(deps)
 		btnRow.Size = UDim2.new(1, 0, 0, 26)
 		btnRow.LayoutOrder = 2
 		btnRow.Parent = srcPanel.content
-		local useSel = ui.makeButton("Use Explorer selection", btnRow, { height = 26 })
-		useSel.Size = UDim2.new(1, -88, 1, 0)
-		local clearBtn = ui.makeButton("Clear all", btnRow, { width = 80, height = 26, size = 12 })
+		local useSel = ui.makeButton("Replace", btnRow, { height = 26 })
+		ui.addButtonIcon(useSel, "reset", { size = 11, pad = 5 })
+		useSel.Size = UDim2.new(0.28, -3, 1, 0)
+		local addSel = ui.makeButton("Add selection", btnRow, { height = 26 })
+		ui.addButtonIcon(addSel, "folderPlus", { size = 11, pad = 5 })
+		addSel.Position = UDim2.new(0.28, 3, 0, 0)
+		addSel.Size = UDim2.new(0.45, -6, 1, 0)
+		local clearBtn = ui.makeButton("Clear", btnRow, { height = 26, size = 12 })
+		ui.addButtonIcon(clearBtn, "close", { size = 10, pad = 5 })
+		clearBtn.Size = UDim2.new(0.27, -3, 1, 0)
 		clearBtn.AnchorPoint = Vector2.new(1, 0)
 		clearBtn.Position = UDim2.new(1, 0, 0, 0)
 		local sourceList = Instance.new("Frame")
@@ -515,14 +642,22 @@ function BatchUI.create(deps)
 				Theme.mark(srcLbl, "text")
 			end
 			rebuildSourceList()
-			if goButton then
-				goButton.Text = string.format("Capture %d icon%s", #s.sources, if #s.sources == 1 then "" else "s")
-			end
 			if refreshNaming then refreshNaming() end
 			if refreshPlan then refreshPlan() end
 		end
 		useSel.MouseButton1Click:Connect(function()
 			s.sources = gatherTargets(Selection:Get())
+			refreshSrc()
+		end)
+		addSel.MouseButton1Click:Connect(function()
+			local seen = {}
+			for _, target in s.sources do seen[target] = true end
+			for _, target in gatherTargets(Selection:Get()) do
+				if not seen[target] then
+					seen[target] = true
+					table.insert(s.sources, target)
+				end
+			end
 			refreshSrc()
 		end)
 		clearBtn.MouseButton1Click:Connect(function()
@@ -534,27 +669,100 @@ function BatchUI.create(deps)
 		-- Plain-language plan. This deliberately avoids a misleading
 		-- ViewportFrame preview: PixelForge captures the real Studio viewport,
 		-- then pauses at Review before saving or uploading anything.
-		local planPanel = ui.makePanel(cnt, { title = "What will happen", order = 2 })
+		local planPanel = ui.makePanel(cnt, { title = "What will happen", order = 1 })
 		local planLabel = ui.makeLabel("", planPanel.content, {
 			size = 12, role = "subText", wrap = true, autoHeight = true,
 		})
 		refreshPlan = function()
-			local presetText = s.presetName or "Current setup"
-			planLabel.Text = string.format(
-				"1. Capture %d target%s using %s.\n2. Show every finished icon in Review.\n3. You choose Keep or Skip. Nothing is saved or uploaded before approval.",
-				#s.sources, if #s.sources == 1 then "" else "s", presetText
-			)
+			local plan = compileCurrentPlan()
+			s.lastPlan = plan
+			local count = #plan.jobs
+			if s.planMode == "Workflow" then
+				local workflow = findWorkflow(s.workflowId)
+				local warning = plan.diagnostics[1] and ("\nPreflight: " .. plan.diagnostics[1].message) or ""
+				planLabel.Text = string.format(
+					"1. Expand %d target%s through %s into %d capture%s.\n2. Every output starts from an untouched disposable clone.\n3. Review every result before save/upload.%s",
+					#s.sources, if #s.sources == 1 then "" else "s",
+					workflow and workflow.name or "a workflow", count, if count == 1 then "" else "s", warning
+				)
+			else
+				local presetText = s.presetName or "Current setup"
+				planLabel.Text = string.format(
+					"1. Capture %d target%s using %s.\n2. Show every finished icon in Review.\n3. You choose Keep or Skip. Nothing is saved or uploaded before approval.",
+					#s.sources, if #s.sources == 1 then "" else "s", presetText
+				)
+			end
+			if goButton then goButton.Text = string.format("Capture %d icon%s", count, if count == 1 then "" else "s") end
 		end
 		refreshPlan()
 
 		-- Export: name, naming mode + live preview, preset, auto-fit.
-		local expPanel = ui.makePanel(cnt, { title = "Capture setup", order = 3 })
+		local expPanel = ui.makePanel(cnt, { title = "Capture setup", order = 2 })
+		workflowUi.mode = ui.makeSegmented(expPanel.content, {
+			options = { "Simple", "Workflow" }, default = s.planMode,
+			onChange = function(value)
+				s.planMode = value
+				if value == "Workflow" and not findWorkflow(s.workflowId) then
+					local first = workflowStore.list()[1]
+					s.workflowId = first and first.id or nil
+				end
+				if workflowUi.group then workflowUi.group.Visible = value == "Workflow" end
+				for _, control in simpleControls do control.Visible = value == "Simple" end
+				if refreshNaming then refreshNaming() end
+				if refreshPlan then refreshPlan() end
+			end,
+		})
+		workflowUi.mode.frame.LayoutOrder = 0
+		workflowUi.group = Instance.new("Frame")
+		workflowUi.group.BackgroundTransparency = 1
+		workflowUi.group.AutomaticSize = Enum.AutomaticSize.Y
+		workflowUi.group.Size = UDim2.new(1, 0, 0, 0)
+		workflowUi.group.LayoutOrder = 1
+		workflowUi.group.Parent = expPanel.content
+		ui.vlist(workflowUi.group, 5)
+		local selectedWorkflow = findWorkflow(s.workflowId)
+		if not selectedWorkflow then
+			selectedWorkflow = workflowStore.list()[1]
+			s.workflowId = selectedWorkflow and selectedWorkflow.id or nil
+		end
+		workflowUi.dropdown = ui.makeDropdown(workflowUi.group, {
+			label = "Workflow",
+			enabled = selectedWorkflow ~= nil,
+			options = function()
+				local names = {}
+				for _, workflow in workflowStore.list() do table.insert(names, workflow.name) end
+				return names
+			end,
+			default = selectedWorkflow and selectedWorkflow.name or "Create one…",
+			onChange = function(name)
+				for _, workflow in workflowStore.list() do
+					if workflow.name == name then s.workflowId = workflow.id; break end
+				end
+				refreshPlan()
+			end,
+		})
+		local workflowActions = Instance.new("Frame")
+		workflowActions.BackgroundTransparency = 1
+		workflowActions.Size = UDim2.new(1, 0, 0, 28)
+		workflowActions.Parent = workflowUi.group
+		local editWorkflow = ui.makeButton("Edit workflow", workflowActions, { height = 28 })
+		editWorkflow.Size = UDim2.new(0.58, -3, 1, 0)
+		local newWorkflow = ui.makeButton("New", workflowActions, { height = 28 })
+		newWorkflow.Position = UDim2.new(0.58, 3, 0, 0); newWorkflow.Size = UDim2.new(0.42, -3, 1, 0)
+		editWorkflow.Active = selectedWorkflow ~= nil
+		editWorkflow.AutoButtonColor = selectedWorkflow ~= nil
+		editWorkflow.TextTransparency = if selectedWorkflow then 0 else 0.45
+		editWorkflow.MouseButton1Click:Connect(function()
+			if s.workflowId then workflowEditor.open(s.workflowId) end
+		end)
+		newWorkflow.MouseButton1Click:Connect(function() workflowEditor.openNew() end)
+		workflowUi.group.Visible = s.planMode == "Workflow"
 		local nmLbl = ui.makeLabel("Export name", expPanel.content, { size = 12, role = "subText", height = 14 })
-		nmLbl.LayoutOrder = 1
+		nmLbl.LayoutOrder = 2
 		local nmBox = ui.makeTextBox(s.exportName, expPanel.content, {
 			fullWidth = true, height = 26, mono = false, placeholder = "e.g. World 1 Pets",
 		})
-		nmBox.LayoutOrder = 2
+		nmBox.LayoutOrder = 3
 		nmBox.FocusLost:Connect(function()
 			s.exportName = nmBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
 		end)
@@ -568,7 +776,8 @@ function BatchUI.create(deps)
 				if refreshNaming then refreshNaming() end
 			end,
 		})
-		namingDrop.frame.LayoutOrder = 3
+		namingDrop.frame.LayoutOrder = 4
+		table.insert(simpleControls, namingDrop.frame)
 
 		-- Custom-format rows live in one tight sub-group (own 2px list) so
 		-- opening Custom doesn't blow the section apart with panel-gap spacing.
@@ -576,7 +785,8 @@ function BatchUI.create(deps)
 		customGroup.BackgroundTransparency = 1
 		customGroup.AutomaticSize = Enum.AutomaticSize.Y
 		customGroup.Size = UDim2.new(1, 0, 0, 0)
-		customGroup.LayoutOrder = 4
+		customGroup.LayoutOrder = 5
+		table.insert(simpleControls, customGroup)
 		customGroup.Parent = expPanel.content
 		ui.vlist(customGroup, 2)
 		local cfLabel = ui.makeLabel("Format: {name} {parent} {index} {date}", customGroup, {
@@ -600,12 +810,15 @@ function BatchUI.create(deps)
 
 		local previewLbl = ui.makeLabel("", expPanel.content, { size = 11, role = "successText", height = 16 })
 		previewLbl.LayoutOrder = 6
+		table.insert(simpleControls, previewLbl)
 
 		refreshNaming = function()
-			local isCustom = s.namingMode == "Custom"
+			local isCustom = s.planMode == "Simple" and s.namingMode == "Custom"
 			customGroup.Visible = isCustom
+			namingDrop.frame.Visible = s.planMode == "Simple"
+			previewLbl.Visible = s.planMode == "Simple"
 			local sample = if #s.sources > 0 then s.sources[1] else nil
-			if sample then
+			if sample and s.planMode == "Simple" then
 				previewLbl.Text = "Preview: " .. resolveName(sample, 1)
 				previewLbl.Visible = true
 			else
@@ -628,21 +841,14 @@ function BatchUI.create(deps)
 			onChange = function(v) s.presetName = v; refreshPlan() end,
 		})
 		recipeDrop.frame.LayoutOrder = 8
+		table.insert(simpleControls, recipeDrop.frame)
+		recipeDrop.frame.Visible = s.planMode == "Simple"
 		ui.addTooltip(recipeDrop.button,
 			"Current setup uses the framing, background, size, and effects from the main window.")
 
-		local fitChk = ui.makeCheckbox(expPanel.content, {
-			label = "Auto-fit every model",
-			default = s.autoFit,
-			onChange = function(v) s.autoFit = v end,
-		})
-		fitChk.frame.LayoutOrder = 9
-		ui.addTooltip(fitChk.frame,
-			"Keeps the preset's angle, FOV, and size, but refits distance and pan per model so every icon fills the frame.")
-
 		-- Output: destination mode + Library/save folder. (The id table is no
 		-- longer optional — it always shows after an upload.)
-		local outPanel = ui.makePanel(cnt, { title = "After review", order = 4 })
+		local outPanel = ui.makePanel(cnt, { title = "After review", order = 3 })
 		local outDrop = ui.makeDropdown(outPanel.content, {
 			label = "Save / upload",
 			options = OUTPUT_OPTS,
@@ -668,9 +874,12 @@ function BatchUI.create(deps)
 		ui.addTooltip(destDrop.button,
 			"Where the icons land: a new Library folder named after the export, or an existing Library folder. The same folder name is used for the on-disk save subfolder.")
 
-		goButton = ui.makeButton("", cnt, { variant = "primary", height = 40, size = 16 })
+		local captureRow = makeFixedRow(58)
+		goButton = ui.makeButton("", captureRow, { variant = "primary", height = 42, size = 16 })
+		goButton.Size = UDim2.fromScale(1, 1)
+		ui.addButtonIcon(goButton, "camera", { size = 15, role = "imageAccentText" })
 		goButton.LayoutOrder = 5
-		goButton.Text = string.format("Capture %d icon%s", #s.sources, if #s.sources == 1 then "" else "s")
+		refreshPlan()
 		goButton.MouseButton1Click:Connect(function()
 			if s.running then return end
 			-- Commit in-flight textbox edits (FocusLost may not have fired).
@@ -686,8 +895,8 @@ function BatchUI.create(deps)
 	end
 
 	-- ------------------------------------------------------------------
-	-- Stage: capture loop. Per model: stage -> optional auto-fit -> frame ->
-	-- captureTarget -> restore -> grade; then camera restore and review.
+	-- Stage: capture loop. Per compiled job: disposable clone -> typed changes ->
+	-- preset frame -> captureTarget -> destroy -> grade; then grouped Review.
 	runBatch = function()
 		-- Batch capture is editor-only (CaptureScreenshot temp textures cannot
 		-- be read at runtime); init owns the dock lifecycle, we just refuse.
@@ -695,10 +904,16 @@ function BatchUI.create(deps)
 			setStatus("Batch capture runs in the editor, not during a playtest.", true)
 			return
 		end
-		local preset = findPreset(s.presetName)
-		if not preset then setStatus("Choose a preset.", true); return end
-		if #s.sources == 0 then setStatus("Pick models first.", true); return end
 		if s.exportName == "" then setStatus("Name the export.", true); return end
+		local plan = compileCurrentPlan()
+		s.lastPlan = plan
+		if plan.blocking then
+			local first = plan.diagnostics[1]
+			setStatus(first and first.message or "Fix the capture-plan errors before continuing.", true)
+			return
+		end
+		if #plan.jobs == 0 then setStatus("The capture plan produces no icons.", true); return end
+		local jobs = plan.jobs
 		local doSave = s.outputMode == "Save locally" or s.outputMode == "Both"
 		local doUpload = s.outputMode == "Upload to Roblox" or s.outputMode == "Both"
 		-- Re-probe the Uploader NOW rather than trusting the setup-time
@@ -709,8 +924,10 @@ function BatchUI.create(deps)
 		-- closing the dock cannot let Main open while preparation resumes.
 		s.running = true
 		s.cancel = false
-		setStatus("Checking the PixelForge Uploader…")
-		local helper = uploader.getStatus()
+		setStatus("Preparing batch capture…")
+		-- Capturing and reviewing are fully local Studio operations. The real
+		-- Uploader probe runs only when the user commits the reviewed export.
+		local helper = { running = true, configured = true }
 		s.helperState = helper
 		if s.cancel then
 			s.running = false
@@ -732,71 +949,139 @@ function BatchUI.create(deps)
 		local big = ui.makeLabel("Starting…", panel.content, {})
 		local eta = ui.makeLabel("", panel.content, { size = 12, role = "dimText" })
 		local cancelBtn = ui.makeButton("Cancel", panel.content, { variant = "danger" })
+		ui.addButtonIcon(cancelBtn, "close", { size = 11 })
 		cancelBtn.MouseButton1Click:Connect(function() s.cancel = true end)
+		local queuePanel = ui.makePanel(cnt, { title = "Live capture plan", order = 2 })
+		local queueRows = {}
+		local visibleJobs = math.min(#jobs, 30)
+		for i = 1, visibleJobs do
+			local row = Instance.new("Frame")
+			row.BackgroundTransparency = 1
+			row.Size = UDim2.new(1, 0, 0, 22)
+			row.LayoutOrder = i
+			row.Parent = queuePanel.content
+			local name = ui.makeLabel(string.format("%d. %s", i, jobs[i].name), row, { size = 11 })
+			name.Size = UDim2.new(1, -92, 1, 0)
+			name.TextTruncate = Enum.TextTruncate.AtEnd
+			local status = ui.makeLabel("Waiting", row, { size = 11, role = "dimText" })
+			status.TextXAlignment = Enum.TextXAlignment.Right
+			status.Position = UDim2.new(1, -88, 0, 0)
+			status.Size = UDim2.new(0, 88, 1, 0)
+			queueRows[i] = status
+		end
+		if #jobs > visibleJobs then
+			local more = ui.makeLabel(string.format("+ %d more queued", #jobs - visibleJobs), queuePanel.content, {
+				size = 11, role = "dimText",
+			})
+			more.LayoutOrder = visibleJobs + 1
+		end
+		local function setQueueStatus(index, text, role)
+			local label = queueRows[index]
+			if not label then return end
+			label.Text = text
+			Theme.mark(label, role or "dimText")
+		end
 
-		local v = preset.values
-		local c3f = Presets.color3FromRGB
-		local opts = {
-			iconWidth = v.iconWidth, iconHeight = v.iconHeight,
-			backgroundMode = v.backgroundMode,
-			keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
-			frameValues = v,
-			cropRect = if v.cropRect then { cx = v.cropRect[1], cy = v.cropRect[2], w = v.cropRect[3], h = v.cropRect[4] } else nil,
-		}
 		local cam = Workspace.CurrentCamera
 		local camSaved = cam and {
 			cf = cam.CFrame, fov = cam.FieldOfView, type = cam.CameraType,
 			focus = cam.Focus, subject = cam.CameraSubject,
 		} or nil
+		studioSnapshot.take()
 
-		task.spawn(function()
+			task.spawn(function()
 			local items = {}
-			local total = #s.sources
+			for skippedIndex, skipped in plan.skipped do
+				table.insert(items, {
+					id = skipped.id or ("skip:" .. tostring(skippedIndex) .. ":" .. skipped.source:GetFullName()),
+					name = skipped.name or skipped.source.Name,
+					model = skipped.source, source = skipped.source, ok = false, keep = false,
+					skipped = true, captureStatus = "Skipped", capError = skipped.reason,
+					trace = WorkflowSchema.deepCopy(skipped.trace or { skipped.reason }),
+				})
+			end
+			local total = #jobs
 			local t0 = os.clock()
-			local curTk = nil
-			-- pcall so a mid-loop error still reaches the restore path below.
-			pcall(function()
-				for i, model in s.sources do
-					if s.cancel then break end
-					if not model.Parent then continue end
-					big.Text = string.format("Capturing %d / %d:  %s", i, total, model.Name)
-					if i > 1 then
-						local rem = (os.clock() - t0) / (i - 1) * (total - i + 1)
-						eta.Text = string.format("About %ds left", math.ceil(rem))
-					end
-					curTk = stageModel(model)
-					task.wait(0.15)
-					local vModel = v
-					if s.autoFit then
-						-- Keep the preset's angle/fov/size, but refit distance + pan
-						-- to this model's own bounds so every icon fills the frame.
-						local fcam = Workspace.CurrentCamera
-						local fvp = fcam and fcam.ViewportSize
-						local fvpAR = (fvp and fvp.X > 0 and fvp.Y > 0) and (fvp.X / fvp.Y) or nil
-						vModel = table.clone(v)
-						vModel.orbitDistance, vModel.panX, vModel.panY = rig.computeFitOrbit(model, v, fvpAR)
-					end
-					frameTarget(model, vModel)
-					task.wait(0.05)
-					local buf, capErr = captureTarget(model, opts)
-					restoreModel(curTk); curTk = nil
-					local n = resolveName(model, i)
-					if buf then
-						local graded = applyGrade(buf, v.iconWidth, v.iconHeight, v)
-						table.insert(items, {
-							name = n, model = model, buf = buffer.tostring(graded),
-							ok = true, keep = true,
-						})
-					else
-						table.insert(items, {
-							name = n, model = model, buf = nil,
-							ok = false, keep = false, capError = capErr,
-						})
-					end
-					task.wait()
+			local activeSandbox = nil
+			for i, job in jobs do
+				if s.cancel then break end
+				setQueueStatus(i, "Capturing", "linkText")
+				big.Text = string.format("Capturing %d / %d:  %s", i, total, job.name)
+				if i > 1 then
+					local rem = (os.clock() - t0) / (i - 1) * (total - i + 1)
+					eta.Text = string.format("About %ds left", math.ceil(rem))
 				end
-			end)
-			if curTk then pcall(function() restoreModel(curTk) end) end
+
+				local trace = WorkflowSchema.deepCopy(job.trace or {})
+				table.insert(trace, "Sandbox: cloning original target")
+				local targetOk, targetErr = pcall(function()
+					local sandbox, sandboxError = SubjectSandbox.open(WorkflowSchema, job.source, job.changes)
+					if not sandbox then error(sandboxError) end
+					table.insert(trace, "Sandbox: clone created and changes applied")
+					activeSandbox = sandbox
+					local ready, readyError = sandbox.awaitReady(3)
+					if not ready then error(readyError) end
+					table.insert(trace, "Assets: preload complete")
+					local target = sandbox.target
+					task.wait(0.15)
+					local v = WorkflowSchema.deepCopy(job.presetValues)
+					frameTarget(target, v)
+					viewport.begin(target, v)
+					table.insert(trace, "Viewport: framed with " .. job.presetName)
+					s.viewportActive = true
+					task.wait(0.05)
+					local vModel = viewport.snapshot()
+					local c3f = Presets.color3FromRGB
+					local targetOpts = {
+						iconWidth = job.width, iconHeight = job.height,
+						backgroundMode = v.backgroundMode,
+						keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+						frameValues = vModel,
+						cropRect = if vModel.cropRect then {
+							cx = vModel.cropRect[1], cy = vModel.cropRect[2],
+							w = vModel.cropRect[3], h = vModel.cropRect[4],
+						} else nil,
+					}
+					viewport.setBusy(true)
+					local buf, capErr = captureTarget(target, targetOpts)
+					if not buf then error(capErr or "Capture failed.") end
+					table.insert(trace, "Capture: pixels received")
+					local graded = applyGrade(buf, job.width, job.height, v)
+					table.insert(trace, "Effects: final buffer rendered")
+					local presetFrameValues = WorkflowSchema.deepCopy(vModel)
+					table.insert(items, {
+						id = job.id, name = job.name, model = job.source, source = job.source,
+						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
+						presetName = job.presetName, presetValues = v, changes = job.changes,
+						width = job.width, height = job.height, buf = buffer.tostring(graded),
+						ok = true, keep = true, captureStatus = "Ready",
+						frameValues = vModel, presetFrameValues = presetFrameValues,
+						trace = trace,
+					})
+				end)
+				if s.viewportActive then pcall(function() viewport.setBusy(false); viewport.finish() end); s.viewportActive = false end
+				if activeSandbox then activeSandbox.close(); activeSandbox = nil end
+				if not targetOk then
+					table.insert(trace, "Failure: " .. tostring(targetErr))
+					table.insert(items, {
+						id = job.id, name = job.name, model = job.source, source = job.source, buf = nil,
+						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
+						presetName = job.presetName, presetValues = job.presetValues, changes = job.changes,
+						width = job.width, height = job.height,
+						ok = false, keep = false, captureStatus = "Failed",
+						capError = tostring(targetErr),
+						trace = trace,
+					})
+					setQueueStatus(i, "Failed", "errorText")
+				else
+					setQueueStatus(i, "Ready", "successText")
+				end
+				task.wait()
+			end
+			if s.cancel then
+				for i = #items + 1, visibleJobs do setQueueStatus(i, "Not started", "dimText") end
+			end
+			if activeSandbox then activeSandbox.close() end
 			if cam and camSaved then
 				pcall(function()
 					cam.CameraType = Enum.CameraType.Scriptable
@@ -808,6 +1093,7 @@ function BatchUI.create(deps)
 				task.wait()
 				pcall(function() cam.CameraType = camSaved.type end)
 			end
+			studioSnapshot.restore()
 
 			s.running = false
 			local hasAny = false
@@ -817,13 +1103,174 @@ function BatchUI.create(deps)
 				setStatus("Nothing captured.", true)
 				return
 			end
-			buildReview(items, v, doSave, doUpload)
+			buildReview(items, doSave, doUpload)
 		end)
 	end
 
 	-- ------------------------------------------------------------------
+	-- Stage: individual framing. Recreate the exact job clone + mutation recipe;
+	-- the item keeps its own preset/size/effects while only camera values change.
+	buildAdjust = function(items, item, doSave, doUpload)
+		clearCnt()
+		restoreActiveStage()
+		local v = item.presetValues
+		if not item.model or not item.model.Parent then
+			buildReview(items, doSave, doUpload)
+			setStatus("That target no longer exists.", true)
+			return
+		end
+
+		local cam = Workspace.CurrentCamera
+		studioSnapshot.take()
+		local camSaved = cam and {
+			cf = cam.CFrame, fov = cam.FieldOfView, type = cam.CameraType,
+			focus = cam.Focus, subject = cam.CameraSubject,
+		} or nil
+		local frameValues = WorkflowSchema.deepCopy(item.frameValues or v)
+		local resetValues = item.presetFrameValues or v
+		local sandboxHandle, sandboxError = SubjectSandbox.open(WorkflowSchema, item.model, item.changes or {})
+		if not sandboxHandle then
+			studioSnapshot.restore()
+			buildReview(items, doSave, doUpload)
+			setStatus("Could not prepare " .. item.name .. ": " .. tostring(sandboxError), true)
+			return
+		end
+		local ready, readyError = sandboxHandle.awaitReady(3)
+		if not ready then
+			sandboxHandle.close(); studioSnapshot.restore()
+			buildReview(items, doSave, doUpload)
+			setStatus("Could not prepare " .. item.name .. ": " .. tostring(readyError), true)
+			return
+		end
+		local target = sandboxHandle.target
+		s.activeCameraRestore = function()
+			sandboxHandle.close()
+			if cam and camSaved then
+				cam.CameraType = Enum.CameraType.Scriptable
+				cam.CFrame = camSaved.cf
+				cam.FieldOfView = camSaved.fov
+				cam.Focus = camSaved.focus
+				if camSaved.subject then cam.CameraSubject = camSaved.subject end
+				cam.CameraType = camSaved.type
+			end
+			studioSnapshot.restore()
+		end
+		frameTarget(target, frameValues)
+		viewport.begin(target, frameValues)
+		s.viewportActive = true
+
+		local function leaveAdjust()
+			restoreActiveStage()
+		end
+
+		local previewPanel = ui.makePanel(cnt, { title = "Frame " .. item.name, order = 1 })
+		local tip = ui.makeLabel(
+			"The Studio viewport is the live preview. Adjust only this icon below; the selected preset's size, crop, background, and effects stay applied.",
+			previewPanel.content, { size = 12, role = "subText", wrap = true, autoHeight = true })
+		tip.LayoutOrder = 1
+		local live = ui.makePill(previewPanel.titleRow)
+		live.label.AnchorPoint = Vector2.new(1, 0.5)
+		live.label.Position = UDim2.new(1, 0, 0.5, 0)
+		live.setState("success", "Live viewport")
+
+		local controlsPanel = ui.makePanel(cnt, { title = "Framing", order = 2 })
+		local R = rig.RANGES
+		local defs = {
+			{ key = "fov", label = "FOV", min = R.fovMin, max = R.fovMax, suffix = " deg" },
+			{ key = "orbitYaw", label = "Yaw", min = R.yawMin, max = R.yawMax, suffix = " deg" },
+			{ key = "orbitPitch", label = "Pitch", min = R.pitchMin, max = R.pitchMax, suffix = " deg" },
+			{ key = "orbitRoll", label = "Roll", min = R.rollMin, max = R.rollMax, suffix = " deg" },
+			{ key = "orbitDistance", label = "Distance", min = R.distMin, max = R.distMax },
+			{ key = "panX", label = "Pan X", min = R.panMin, max = R.panMax },
+			{ key = "panY", label = "Pan Y", min = R.panMin, max = R.panMax },
+		}
+		local sliders = {}
+		for order, def in defs do
+			local slider = ui.makeSlider(controlsPanel.content, {
+				label = def.label, min = def.min, max = def.max,
+				default = frameValues[def.key], suffix = def.suffix,
+				onChange = function(value)
+					frameValues[def.key] = value
+					state[def.key] = value
+					frameTarget(target, frameValues)
+				end,
+			})
+			slider.frame.LayoutOrder = order
+			sliders[def.key] = slider
+		end
+
+		local resetBtn = ui.makeButton("Reset to preset", controlsPanel.content, {})
+		ui.addButtonIcon(resetBtn, "reset", { size = 12 })
+		resetBtn.LayoutOrder = #defs + 1
+		resetBtn.MouseButton1Click:Connect(function()
+			for _, def in defs do
+				frameValues[def.key] = resetValues[def.key]
+				state[def.key] = resetValues[def.key]
+				sliders[def.key].setValue(resetValues[def.key], false)
+			end
+			if resetValues.cropRect then
+				frameValues.cropRect = table.clone(resetValues.cropRect)
+				viewport.applyCropRect(resetValues.cropRect)
+			end
+			frameTarget(target, frameValues)
+		end)
+
+		local actionRow = makeFixedRow(58)
+		local recapture = ui.makeButton("Recapture icon", actionRow, { variant = "primary", height = 42, size = 14 })
+		recapture.AnchorPoint = Vector2.new(1, 0)
+		recapture.Position = UDim2.new(1, 0, 0, 0)
+		recapture.Size = UDim2.new(0.66, -3, 1, 0)
+		ui.addButtonIcon(recapture, "camera", { size = 14, role = "imageAccentText" })
+		recapture.MouseButton1Click:Connect(function()
+			if s.running then return end
+			s.running = true
+			recapture.Text = "Capturing…"
+			frameValues = viewport.snapshot()
+			local c3f = Presets.color3FromRGB
+			local opts = {
+				iconWidth = item.width, iconHeight = item.height,
+				backgroundMode = v.backgroundMode,
+				keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+				frameValues = frameValues,
+				cropRect = if frameValues.cropRect then {
+					cx = frameValues.cropRect[1], cy = frameValues.cropRect[2],
+					w = frameValues.cropRect[3], h = frameValues.cropRect[4],
+				} else nil,
+			}
+			viewport.setBusy(true)
+			local ok, buf, capErr = pcall(captureTarget, target, opts)
+			viewport.setBusy(false)
+			if ok and buf then
+				local graded = applyGrade(buf, item.width, item.height, v)
+				item.buf = buffer.tostring(graded)
+				item.frameValues = WorkflowSchema.deepCopy(frameValues)
+				item.ok = true
+				item.keep = true
+				item.captureStatus = "Ready"
+				item.trace = item.trace or {}; table.insert(item.trace, "Review recapture: succeeded")
+			else
+				item.capError = tostring(if ok then capErr else buf)
+				item.trace = item.trace or {}; table.insert(item.trace, "Review recapture failed: " .. item.capError)
+			end
+			s.running = false
+			leaveAdjust()
+			buildReview(items, doSave, doUpload)
+			setStatus(if ok and buf then item.name .. " recaptured." else "Recapture failed: " .. tostring(item.capError), not (ok and buf))
+		end)
+
+		local cancel = ui.makeButton("Back", actionRow, {})
+		cancel.Size = UDim2.new(0.34, -3, 1, 0)
+		ui.addButtonIcon(cancel, "chevronLeft", { size = 11 })
+		cancel.MouseButton1Click:Connect(function()
+			leaveAdjust()
+			buildReview(items, doSave, doUpload)
+		end)
+		setStatus("Adjust " .. item.name .. " in the Studio viewport, then recapture it.")
+	end
+
+	-- ------------------------------------------------------------------
 	-- Stage: review. Keep/skip grid of thumbnails; export or back.
-	buildReview = function(items, v, doSave, doUpload)
+	buildReview = function(items, doSave, doUpload)
 		clearCnt()
 		local THUMB = 96
 
@@ -838,7 +1285,7 @@ function BatchUI.create(deps)
 		local function refreshIntro()
 			local ok = 0
 			for _, it in items do if it.ok then ok += 1 end end
-			intro.Text = string.format("Uncheck any that didn't turn out. Keeping %d of %d.", countKept(), ok)
+			intro.Text = string.format("Keeping %d of %d. Click a card to keep/skip; use its gear to preview and reframe it.", countKept(), ok)
 		end
 		refreshIntro()
 
@@ -847,25 +1294,43 @@ function BatchUI.create(deps)
 		toggleRow.Size = UDim2.new(1, 0, 0, 26)
 		toggleRow.Parent = reviewPanel.content
 		local allBtn = ui.makeButton("Keep all", toggleRow, {})
+		ui.addButtonIcon(allBtn, "check", { size = 11 })
 		allBtn.Size = UDim2.new(0.5, -3, 1, 0)
 		local noneBtn = ui.makeButton("Keep none", toggleRow, {})
+		ui.addButtonIcon(noneBtn, "close", { size = 10 })
 		noneBtn.Size = UDim2.new(0.5, -3, 1, 0)
 		noneBtn.Position = UDim2.new(0.5, 3, 0, 0)
 
-		local grid = Instance.new("Frame")
-		grid.BackgroundTransparency = 1
-		grid.AutomaticSize = Enum.AutomaticSize.Y
-		grid.Size = UDim2.new(1, 0, 0, 0)
-		grid.Parent = reviewPanel.content
-		local gl = Instance.new("UIGridLayout")
-		gl.CellSize = UDim2.fromOffset(THUMB, THUMB + 26)
-		gl.CellPadding = UDim2.fromOffset(8, 8)
-		gl.SortOrder = Enum.SortOrder.LayoutOrder
-		gl.Parent = grid
+		local sourceGrids = {}
+		local sourceOrder = 0
+		local function gridFor(item)
+			local key = item.model or item.name
+			if sourceGrids[key] then return sourceGrids[key] end
+			sourceOrder += 1
+			local section = ui.makePanel(reviewPanel.content, {
+				title = item.model and item.model.Name or item.name, order = 10 + sourceOrder, gap = 4,
+			})
+			local grid = Instance.new("Frame")
+			grid.BackgroundTransparency = 1
+			grid.AutomaticSize = Enum.AutomaticSize.Y
+			grid.Size = UDim2.new(1, 0, 0, 0)
+			grid.Parent = section.content
+			local layout = Instance.new("UIGridLayout")
+			layout.CellSize = UDim2.fromOffset(THUMB, THUMB + 26)
+			layout.CellPadding = UDim2.fromOffset(8, 8)
+			layout.SortOrder = Enum.SortOrder.LayoutOrder
+			layout.Parent = grid
+			sourceGrids[key] = grid
+			return grid
+		end
 
 		local checkerImg = makeChecker()
 		local thumbImages = {}
 		local cardRefreshers = {}
+		local function cleanupReviewImages()
+			for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
+			if checkerImg then pcall(function() checkerImg:Destroy() end) end
+		end
 
 		for idx, it in items do
 			local card = Instance.new("TextButton")
@@ -876,7 +1341,7 @@ function BatchUI.create(deps)
 			Theme.mark(card, "surfaceBg")
 			ui.corner(card, 3)
 			local cardStroke = ui.stroke(card, Theme.get().border, 1)
-			card.Parent = grid
+			card.Parent = gridFor(it)
 
 			local thumbHolder = Instance.new("Frame")
 			thumbHolder.BorderSizePixel = 0
@@ -896,8 +1361,8 @@ function BatchUI.create(deps)
 				end)
 				if ok2 and ei then
 					local small = CaptureMath.resizeAndCrop(
-						buffer.fromstring(it.buf), v.iconWidth, v.iconHeight,
-						0, 0, v.iconWidth, v.iconHeight, THUMB, THUMB
+						buffer.fromstring(it.buf), it.width, it.height,
+						0, 0, it.width, it.height, THUMB, THUMB
 					)
 					pcall(function() ei:WritePixelsBuffer(Vector2.zero, Vector2.new(THUMB, THUMB), small) end)
 					thumbImages[idx] = ei
@@ -919,7 +1384,9 @@ function BatchUI.create(deps)
 					thumbImg.Parent = thumbHolder
 				end
 			else
-				local fail = ui.makeLabel("capture failed", thumbHolder, { size = 11, wrap = true, role = "errorText" })
+				local fail = ui.makeLabel(if it.skipped then "skipped by rule" else "capture failed", thumbHolder, {
+					size = 11, wrap = true, role = if it.skipped then "warningText" else "errorText",
+				})
 				fail.TextXAlignment = Enum.TextXAlignment.Center
 				fail.Size = UDim2.fromScale(1, 1)
 			end
@@ -927,15 +1394,47 @@ function BatchUI.create(deps)
 			local nameLbl = ui.makeLabel(it.name, card, { size = 11, role = if it.ok then "text" else "dimText" })
 			nameLbl.Position = UDim2.new(0, 6, 0, THUMB - 10)
 			nameLbl.Size = UDim2.new(1, -12, 0, 16)
+			local cardMeta = { it.groupLabel or "Target rule" }
+			if it.variantLabel and it.variantLabel ~= "" then table.insert(cardMeta, it.variantLabel) end
+			if it.presetName then table.insert(cardMeta, it.presetName) end
+			if it.capError then table.insert(cardMeta, it.capError) end
+			ui.addTooltip(card, table.concat(cardMeta, " · "))
 
 			local check = ui.makeLabel("", card, { size = 12, weight = Enum.FontWeight.Bold })
 			check.TextXAlignment = Enum.TextXAlignment.Right
 			check.Position = UDim2.new(0, 6, 1, -18)
-			check.Size = UDim2.new(1, -12, 0, 16)
+			-- Reserve the bottom-right action slot; the old full-width label drew
+			-- "keep/skip" directly underneath the framing gear.
+			check.Size = UDim2.new(1, -40, 0, 16)
+
+			if it.ok then
+				local adjust = ui.makeGlyphButton("⚙", card, { size = 20, glyphSize = 12 })
+				adjust.AnchorPoint = Vector2.new(1, 1)
+				adjust.Position = UDim2.new(1, -4, 1, -3)
+				adjust.ZIndex = 4
+				ui.addTooltip(adjust, "Preview and adjust this icon's framing")
+				adjust.MouseButton1Click:Connect(function()
+					cleanupReviewImages()
+					buildAdjust(items, it, doSave, doUpload)
+				end)
+			else
+				local inspect = ui.makeButton("Inspect", card, { width = 54, height = 20, size = 10 })
+				inspect.AnchorPoint = Vector2.new(1, 1); inspect.Position = UDim2.new(1, -4, 1, -3); inspect.ZIndex = 4
+				local traceText = table.concat(it.trace or { it.capError or "No trace available." }, "\n")
+				ui.addTooltip(inspect, traceText)
+				inspect.MouseButton1Click:Connect(function()
+					if it.source and it.source.Parent then Selection:Set({ it.source }) end
+					setStatus("Inspect " .. it.name .. ": " .. traceText:gsub("\n", " → "), not it.skipped)
+				end)
+			end
 
 			local function refresh()
 				local tk = Theme.get()
-				if not it.ok then
+				if it.skipped then
+					cardStroke.Color = tk.warning
+					check.Text = "rule"
+					check.TextColor3 = tk.warning
+				elseif not it.ok then
 					cardStroke.Color = tk.error
 					check.Text = ""
 					if thumbImg then thumbImg.ImageTransparency = 0.7 end
@@ -977,8 +1476,12 @@ function BatchUI.create(deps)
 		-- Keep the commit action above the potentially very long thumbnail grid.
 		-- Users can review by scrolling, but never have to scroll past hundreds
 		-- of cards just to find Export again.
-		local actPanel = ui.makePanel(cnt, { title = "Export", order = 1 })
-		local go = ui.makeButton("Export kept", actPanel.content, { variant = "primary", height = 38, size = 15 })
+		local actionRow = makeFixedRow(58)
+		local go = ui.makeButton("Export kept", actionRow, { variant = "primary", height = 42, size = 15 })
+		go.AnchorPoint = Vector2.new(1, 0)
+		go.Position = UDim2.new(1, 0, 0, 0)
+		go.Size = UDim2.new(0.66, -3, 1, 0)
+		ui.addButtonIcon(go, if doUpload then "upload" else "save", { size = 14, role = "imageAccentText" })
 		go.MouseButton1Click:Connect(function()
 			if s.running then return end
 			local kept = {}
@@ -986,37 +1489,86 @@ function BatchUI.create(deps)
 				if it.keep and it.ok then table.insert(kept, it) end
 			end
 			if #kept == 0 then setStatus("Nothing kept.", true); return end
-			for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
-			if checkerImg then pcall(function() checkerImg:Destroy() end) end
-			buildDone(kept, items, v, doSave, doUpload)
+			cleanupReviewImages()
+			buildDone(kept, items, doSave, doUpload)
 		end)
 
-		local backBtn = ui.makeButton("Back to setup", actPanel.content, {})
+		local backBtn = ui.makeButton("Back", actionRow, {})
+		backBtn.Size = UDim2.new(0.34, -3, 1, 0)
+		ui.addButtonIcon(backBtn, "chevronLeft", { size = 11 })
 		backBtn.MouseButton1Click:Connect(function()
-			for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
-			if checkerImg then pcall(function() checkerImg:Destroy() end) end
+			cleanupReviewImages()
 			buildSetup()
 		end)
 
-		setStatus(string.format("%d / %d kept. Click icons to skip, then Export.", countKept(), #items))
+		setStatus(string.format("%d / %d kept. Reframe any icon that needs attention, then Export.", countKept(), #items))
 	end
 
 	-- ------------------------------------------------------------------
 	-- Stage: publish + done report. /save with subdir grouping and/or /upload
 	-- + Library folder recording, bracketed by batch-start/end signals.
-	buildDone = function(kept, allItems, v, doSave, doUpload)
+	buildDone = function(kept, allItems, doSave, doUpload)
 		s.running = true
 		s.cancel = false
+		setStatus("Checking the PixelForge Uploader…")
+		local helper = uploader.getStatus()
+		s.helperState = helper
+		if not helper.running or (doUpload and not helper.configured) then
+			s.running = false
+			buildReview(allItems, doSave, doUpload)
+			setStatus(
+				if not helper.running
+					then "Start the PixelForge Uploader to export these reviewed icons."
+					else "Set up Roblox uploading in the Uploader, or choose Save locally.",
+				true
+			)
+			dialogs.showHelperApp()
+			return
+		end
 		clearCnt()
 		local panel = ui.makePanel(cnt, { title = "Publishing", order = 1 })
 		local big = ui.makeLabel("Starting…", panel.content, {})
 		local eta = ui.makeLabel("", panel.content, { size = 12, role = "dimText" })
 		local cancelBtn = ui.makeButton("Cancel", panel.content, { variant = "danger" })
+		ui.addButtonIcon(cancelBtn, "close", { size = 11 })
 		cancelBtn.MouseButton1Click:Connect(function() s.cancel = true end)
+		local queuePanel = ui.makePanel(cnt, { title = "Publish queue", order = 2 })
+		local publishRows = {}
+		local visibleJobs = math.min(#kept, 30)
+		for i = 1, visibleJobs do
+			local item = kept[i]
+			local row = Instance.new("Frame")
+			row.BackgroundTransparency = 1
+			row.Size = UDim2.new(1, 0, 0, 22)
+			row.LayoutOrder = i
+			row.Parent = queuePanel.content
+			local name = ui.makeLabel(string.format("%d. %s", i, item.name), row, { size = 11 })
+			name.Size = UDim2.new(1, -108, 1, 0)
+			name.TextTruncate = Enum.TextTruncate.AtEnd
+			local status = ui.makeLabel("Queued", row, { size = 11, role = "dimText" })
+			status.TextXAlignment = Enum.TextXAlignment.Right
+			status.Position = UDim2.new(1, -104, 0, 0)
+			status.Size = UDim2.new(0, 104, 1, 0)
+			publishRows[item.id] = status
+		end
+		if #kept > visibleJobs then
+			ui.makeLabel(string.format("+ %d more queued", #kept - visibleJobs), queuePanel.content, {
+				size = 11, role = "dimText",
+			})
+		end
+		local function setPublishStatus(item, text, role)
+			local label = publishRows[item.id]
+			if not label then return end
+			label.Text = text
+			Theme.mark(label, role or "dimText")
+		end
 
 		task.spawn(function()
-			local stepsPerItem = (if doSave then 1 else 0) + (if doUpload then 1 else 0)
-			local batchTotal = #kept * stepsPerItem
+			local batchTotal = 0
+			for _, item in kept do
+				if doSave and not item.skipSave then batchTotal += 1 end
+				if doUpload and not item.skipUpload then batchTotal += 1 end
+			end
 			batchSignal("/batch-start?total=" .. tostring(batchTotal), {
 				["x-pf-total"] = tostring(batchTotal),
 				["x-pf-name"] = s.exportName,
@@ -1045,6 +1597,16 @@ function BatchUI.create(deps)
 					end
 				end)
 			end
+			local function runOperation(item, operation, call)
+				if s.cancel then return false, "Canceled", 0 end
+				item.activeOperation = operation
+				setPublishStatus(item, operation, "linkText")
+				big.Text = string.format("%s: %s", operation, item.name)
+				local callOk, ok, value = pcall(call)
+				if callOk and ok then return true, value, 1 end
+				return false, tostring(if callOk then value else ok), 1
+			end
+
 			local pubT0 = os.clock()
 			for i, it in kept do
 				if s.cancel then break end
@@ -1053,26 +1615,46 @@ function BatchUI.create(deps)
 					local rem = (os.clock() - pubT0) / (i - 1) * (#kept - i + 1)
 					eta.Text = string.format("About %ds left", math.ceil(rem))
 				end
-				local r = { name = it.name, model = it.model, saved = false, uploaded = false, imageId = nil, error = nil }
-				if doSave then
-					local sok, sp = uploader.save(it.buf, {
-						width = v.iconWidth, height = v.iconHeight,
-						name = it.name, subdir = destName,
-					})
+				local r = {
+					id = it.id, name = it.name, model = it.model, saved = false, uploaded = false, imageId = nil,
+					saveError = nil, uploadError = nil, saveAttempts = 0, uploadAttempts = 0,
+				}
+				if doSave and not it.skipSave then
+					local sok, sp, attempts = runOperation(r, "Saving", function()
+						return uploader.save(it.buf, {
+							width = it.width, height = it.height,
+							name = it.name, subdir = destName,
+						})
+					end)
+					r.saveAttempts = attempts
 					if sok then r.saved = true; r.path = sp
-					else r.error = sp end
+					else r.saveError = sp end
 				end
-				if doUpload and not r.error then
-					local uok, uid = uploader.upload(it.buf, {
-						width = v.iconWidth, height = v.iconHeight,
-						name = it.name,
-					})
+				-- Save and Upload are independent promises. In Both mode a disk
+				-- permission failure must never suppress a valid Roblox upload.
+				if doUpload and not it.skipUpload and not s.cancel then
+					local uok, uid, attempts = runOperation(r, "Uploading", function()
+						return uploader.upload(it.buf, {
+							width = it.width, height = it.height,
+							name = it.name,
+						})
+					end)
+					r.uploadAttempts = attempts
 					if uok then
 						r.uploaded = true; r.imageId = uid
 						pcall(function() library.addItem(uid, it.name, folderId) end)
 					else
-						r.error = uid
+						r.uploadError = uid
 					end
+				end
+				r.canceled = s.cancel or r.saveError == "Canceled" or r.uploadError == "Canceled"
+				r.error = if r.canceled then nil else (r.saveError or r.uploadError)
+				if r.canceled then
+					setPublishStatus(r, "Canceled", "warningText")
+				elseif r.error then
+					setPublishStatus(r, "Failed", "errorText")
+				else
+					setPublishStatus(r, "Complete", "successText")
 				end
 				table.insert(results, r)
 				-- Gentle spacing so a big batch never hammers the Uploader.
@@ -1085,18 +1667,22 @@ function BatchUI.create(deps)
 			clearCnt()
 
 			-- Bucket the outcome: published / didn't look good / failed.
-			local savedN, uploadedN, failedN = 0, 0, 0
+			local savedN, uploadedN, failedN, canceledN = 0, 0, 0, 0
+			local notStartedN = math.max(0, #kept - #results)
 			local failedItems = {}
 			local skipped = {}
+			local ruleSkipped = {}
 			local capFailed = {}
 			for _, r in results do
 				if r.saved then savedN += 1 end
 				if r.uploaded then uploadedN += 1 end
+				if r.canceled then canceledN += 1 end
 				if r.error then failedN += 1; table.insert(failedItems, r) end
 			end
 			for _, it in allItems do
 				if it.ok and not it.keep then table.insert(skipped, it) end
-				if not it.ok then table.insert(capFailed, it) end
+				if it.skipped then table.insert(ruleSkipped, it)
+				elseif not it.ok then table.insert(capFailed, it) end
 			end
 
 			local donePanel = ui.makePanel(cnt, { title = "Done", order = 1 })
@@ -1104,9 +1690,11 @@ function BatchUI.create(deps)
 			if savedN > 0 then table.insert(parts, string.format("%d saved", savedN)) end
 			if uploadedN > 0 then table.insert(parts, string.format("%d uploaded", uploadedN)) end
 			if failedN > 0 then table.insert(parts, string.format("%d failed", failedN)) end
+			if canceledN + notStartedN > 0 then table.insert(parts, string.format("%d canceled", canceledN + notStartedN)) end
 			if #skipped > 0 then table.insert(parts, string.format("%d skipped", #skipped)) end
+			if #ruleSkipped > 0 then table.insert(parts, string.format("%d skipped by rule", #ruleSkipped)) end
 			if #capFailed > 0 then table.insert(parts, string.format("%d capture failed", #capFailed)) end
-			local clean = failedN == 0 and #capFailed == 0
+			local clean = failedN == 0 and #capFailed == 0 and canceledN == 0 and notStartedN == 0
 			local sumLbl = ui.makeLabel(table.concat(parts, ", ") .. ".", donePanel.content, {
 				wrap = true, autoHeight = true, role = if clean then "successText" else "warningText",
 			})
@@ -1204,10 +1792,19 @@ function BatchUI.create(deps)
 				for _, r in failedItems do
 					local row = Instance.new("Frame")
 					row.BackgroundTransparency = 1
-					row.Size = UDim2.new(1, 0, 0, 22)
+					row.Size = UDim2.new(1, 0, 0, 42)
 					row.Parent = fPanel.content
 					local fl = ui.makeLabel(r.name, row, { size = 12, role = "errorText" })
-					fl.Size = UDim2.new(1, -60, 1, 0)
+					fl.Size = UDim2.new(1, -60, 0, 20)
+					local details = {}
+					if r.saveError then table.insert(details, "Save: " .. tostring(r.saveError)) end
+					if r.uploadError then table.insert(details, "Upload: " .. tostring(r.uploadError)) end
+					local dl = ui.makeLabel(table.concat(details, "  |  "), row, {
+						size = 10, role = "dimText", wrap = false,
+					})
+					dl.Position = UDim2.new(0, 0, 0, 20)
+					dl.Size = UDim2.new(1, -60, 0, 18)
+					dl.TextTruncate = Enum.TextTruncate.AtEnd
 					if r.model and r.model.Parent then
 						local sbtn = ui.makeButton("Select", row, { width = 54, height = 20, size = 11 })
 						sbtn.AnchorPoint = Vector2.new(1, 0)
@@ -1222,9 +1819,26 @@ function BatchUI.create(deps)
 				})
 			end
 
+			if #ruleSkipped > 0 then
+				local rulePanel = ui.makePanel(cnt, { title = "Skipped by workflow rule", order = 4 })
+				for _, item in ruleSkipped do
+					local row = Instance.new("Frame")
+					row.BackgroundTransparency = 1; row.Size = UDim2.new(1, 0, 0, 36); row.Parent = rulePanel.content
+					local name = ui.makeLabel(item.name, row, { size = 12, role = "warningText" })
+					name.Size = UDim2.new(1, -60, 0, 18)
+					local reason = ui.makeLabel(item.capError or "Skipped by workflow rule.", row, { size = 10, role = "dimText" })
+					reason.Position = UDim2.new(0, 0, 0, 18); reason.Size = UDim2.new(1, -60, 0, 16); reason.TextTruncate = Enum.TextTruncate.AtEnd
+					if item.model and item.model.Parent then
+						local selectButton = ui.makeButton("Select", row, { width = 54, height = 20, size = 11 })
+						selectButton.AnchorPoint = Vector2.new(1, 0); selectButton.Position = UDim2.new(1, 0, 0, 1)
+						selectButton.MouseButton1Click:Connect(function() pcall(function() Selection:Set({ item.model }) end) end)
+					end
+				end
+			end
+
 			-- Capture-failed items with Select in Explorer.
 			if #capFailed > 0 then
-				local cPanel = ui.makePanel(cnt, { title = "Capture failed", order = 4 })
+				local cPanel = ui.makePanel(cnt, { title = "Capture failed", order = 5 })
 				for _, it in capFailed do
 					local row = Instance.new("Frame")
 					row.BackgroundTransparency = 1
@@ -1244,31 +1858,42 @@ function BatchUI.create(deps)
 			end
 
 			-- Actions.
-			local actPanel = ui.makePanel(cnt, { order = 5 })
+			local actPanel = ui.makePanel(cnt, { order = 6 })
 			if failedN > 0 then
 				local retryBtn = ui.makeButton("Retry failed", actPanel.content, {})
+				ui.addButtonIcon(retryBtn, "reset", { size = 12 })
 				retryBtn.MouseButton1Click:Connect(function()
 					if s.running then return end
 					local retryItems = {}
 					for _, r in failedItems do
 						for _, it in allItems do
-							if it.model == r.model and it.buf then
-								table.insert(retryItems, { name = r.name, model = it.model, buf = it.buf, ok = true, keep = true })
+							if it.id == r.id and it.buf then
+								table.insert(retryItems, {
+									id = it.id, name = r.name, model = it.model, source = it.source,
+									width = it.width, height = it.height, presetValues = it.presetValues,
+									changes = it.changes, buf = it.buf, ok = true, keep = true,
+									skipSave = r.saveError == nil,
+									skipUpload = r.uploadError == nil,
+								})
 								break
 							end
 						end
 					end
 					if #retryItems == 0 then setStatus("Nothing to retry.", true); return end
-					buildDone(retryItems, allItems, v, doSave, doUpload)
+					buildDone(retryItems, allItems, doSave, doUpload)
 				end)
 			end
 			if #skipped > 0 then
 				local recapBtn = ui.makeButton("Re-capture skipped", actPanel.content, {})
+				ui.addButtonIcon(recapBtn, "camera", { size = 12 })
 				recapBtn.MouseButton1Click:Connect(function()
 					if s.running then return end
 					s.sources = {}
+					local seen = {}
 					for _, it in skipped do
-						if it.model and it.model.Parent then table.insert(s.sources, it.model) end
+						if it.model and it.model.Parent and not seen[it.model] then
+							seen[it.model] = true; table.insert(s.sources, it.model)
+						end
 					end
 					if #s.sources == 0 then setStatus("Skipped models no longer exist.", true); return end
 					runBatch()
@@ -1276,17 +1901,22 @@ function BatchUI.create(deps)
 			end
 			if #capFailed > 0 then
 				local retryCaptureBtn = ui.makeButton("Retry capture failures", actPanel.content, {})
+				ui.addButtonIcon(retryCaptureBtn, "camera", { size = 12 })
 				retryCaptureBtn.MouseButton1Click:Connect(function()
 					if s.running then return end
 					s.sources = {}
+					local seen = {}
 					for _, it in capFailed do
-						if it.model and it.model.Parent then table.insert(s.sources, it.model) end
+						if it.model and it.model.Parent and not seen[it.model] then
+							seen[it.model] = true; table.insert(s.sources, it.model)
+						end
 					end
 					if #s.sources == 0 then setStatus("Failed models no longer exist.", true); return end
 					runBatch()
 				end)
 			end
 			local newBtn = ui.makeButton("New export", actPanel.content, { variant = "primary" })
+			ui.addButtonIcon(newBtn, "folderPlus", { size = 12, role = "imageAccentText" })
 			newBtn.MouseButton1Click:Connect(function()
 				s.sources = {}
 				s.exportName = ""
@@ -1294,10 +1924,11 @@ function BatchUI.create(deps)
 				s.namingMode = "Model name"
 				s.customFormat = "{name}"
 				s.destFolderName = nil
-				s.autoFit = true
 				buildSetup()
 			end)
-			setStatus(if failedN == 0
+			setStatus(if s.cancel
+				then string.format("Canceled. %d item%s not started.", notStartedN, if notStartedN == 1 then "" else "s")
+				elseif failedN == 0
 				then "Finished."
 				else string.format("Finished with %d error%s.", failedN, if failedN == 1 then "" else "s"), failedN > 0)
 		end)
@@ -1322,7 +1953,33 @@ function BatchUI.create(deps)
 
 	function handle.cancel()
 		s.cancel = true
+		if not s.running then restoreActiveStage() end
 	end
+
+	function handle.selectWorkflow(id)
+		s.workflowId = if workflowStore.get(id) then id else nil
+		s.planMode = "Workflow"
+		if not s.running then ensureChrome(); buildSetup() end
+	end
+
+	function handle.openWorkflow(id, sources)
+		s.workflowId = if workflowStore.get(id) then id else nil
+		s.planMode = "Workflow"
+		s.sources = gatherTargets(sources or {})
+		if not s.running then ensureChrome(); buildSetup() end
+	end
+
+	-- Keep Batch Export synchronized with edits made in the separate Workflow
+	-- Board. This also resolves deletion of the active workflow atomically:
+	-- retain it when it still exists, otherwise select the first survivor, or
+	-- clear the selection when the library became empty.
+	workflowStore.onChanged(function()
+		if not findWorkflow(s.workflowId) then
+			local first = workflowStore.list()[1]
+			s.workflowId = first and first.id or nil
+		end
+		if ui and not s.running then buildSetup() end
+	end)
 
 	function handle.flashNotice(text)
 		if flashBanner then
@@ -1334,6 +1991,7 @@ function BatchUI.create(deps)
 		-- Closing requests a cancel; a yielded capture still finishes its
 		-- restore cycle (isRunning stays true until then).
 		s.cancel = true
+		if not s.running then restoreActiveStage() end
 		if ui then pcall(ui.closeMenus) end
 	end
 

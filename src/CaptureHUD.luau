@@ -96,6 +96,7 @@ function CaptureHUD.create(deps)
 		ui = bui,
 		busy = false,
 		active = false,
+		batchMode = false,
 		-- rect truth per mode; state.cropRect mirrors the active one
 		rect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
 		sceneRect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
@@ -151,7 +152,8 @@ function CaptureHUD.create(deps)
 		if not r.initialized then
 			-- First open: centered, 60% of the working area, at the icon aspect.
 			local availW = vp.X - 2 * EDGE_MARGIN
-			local availH = vp.Y - 2 * EDGE_MARGIN - BAR_RESERVE
+			local reserve = if ctx.batchMode then 0 else BAR_RESERVE
+			local availH = vp.Y - 2 * EDGE_MARGIN - reserve
 			local ar = state.iconWidth / state.iconHeight
 			local w = availW * 0.6
 			local h = w / ar
@@ -164,7 +166,8 @@ function CaptureHUD.create(deps)
 			r.initialized = true
 		end
 		local maxW = math.max(32, vp.X - 2 * EDGE_MARGIN)
-		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - BAR_RESERVE)
+		local reserve = if ctx.batchMode then 0 else BAR_RESERVE
+		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - reserve)
 		-- Preserve the user's dimensions across Studio's transient dock-resize
 		-- frames. Only the display copy is constrained to the current viewport.
 		local drawW = math.max(r.wPx, 1)
@@ -240,6 +243,9 @@ function CaptureHUD.create(deps)
 	-- After a handle drag changes the rect aspect, pull the output W/H along:
 	-- the chosen long-side resolution is kept, the short side follows the rect.
 	function ctx.syncOutputFromRect()
+		-- Batch items share the preset output dimensions. The borrowed handles
+		-- adjust only the normalized crop, never the batch's W/H contract.
+		if ctx.batchMode then return end
 		local r = activeRect()
 		if r.wPx <= 0 or r.hPx <= 0 then return end
 		local longSide = math.max(state.iconWidth, state.iconHeight)
@@ -498,7 +504,7 @@ function CaptureHUD.create(deps)
 		local d = ctx.drag
 		ctx.drag = nil
 		if not d then return end
-		if d.kind == "interior" and not d.moved then
+		if d.kind == "interior" and not d.moved and not ctx.batchMode then
 			dispatchInteriorClick(mouse())
 		end
 	end
@@ -809,7 +815,17 @@ function CaptureHUD.create(deps)
 		r.wPx = math.max(16, math.clamp(nw, 0.005, 1) * vp.X)
 		r.hPx = math.max(16, math.clamp(nh, 0.005, 1) * vp.Y)
 		r.initialized = true
+		-- Normalized W/H were recorded against a possibly different viewport.
+		-- Reassert the output aspect in pixel space; otherwise restoring a 1:1
+		-- frame after a viewport/layout change can become visibly portrait.
+		if not isScene() then ctx.reaspectRect() end
 		layout()
+	end
+
+	local function setBatchMode(active: boolean)
+		ctx.batchMode = active
+		ctx.bar.setVisible(not active)
+		if ctx.active then layout() end
 	end
 
 	return {
@@ -821,6 +837,7 @@ function CaptureHUD.create(deps)
 		refreshFromState = refreshFromState,
 		resetRects = resetRects,
 		applyCropRect = applyCropRect,
+		setBatchMode = setBatchMode,
 		flashError = function(text) ctx.bar.flashError(text) end,
 		setStatus = function(text, isError) ctx.bar.setStatus(text, isError) end,
 		destroy = destroy,
