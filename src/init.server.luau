@@ -160,7 +160,7 @@ local toolbar = plugin:CreateToolbar("PixelForge")
 local toggleButton = toolbar:CreateButton(
 	"Capture",
 	"PixelForge: frame and capture icons in the viewport",
-	"rbxassetid://104092215497580"
+	"rbxassetid://81314043565784"
 )
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true: the dock always starts
@@ -177,7 +177,7 @@ do
 	local libraryButton = toolbar:CreateButton(
 		"Library",
 		"Browse and organize your uploaded icons",
-		"rbxassetid://137290183671991"
+		"rbxassetid://103287834151063"
 	)
 	local libraryWidget = plugin:CreateDockWidgetPluginGui("PixelForgeLibrary", DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 460, 640, 340, 400
@@ -1068,7 +1068,7 @@ do
 	local batchButton = toolbar:CreateButton(
 		"Batch Export",
 		"Capture many models with one setup, then save and/or upload them all",
-		"rbxassetid://135005198461733"
+		"rbxassetid://85504794290508"
 	)
 	batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 520, 760, 440, 560
