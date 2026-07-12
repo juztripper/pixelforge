@@ -32,6 +32,8 @@ sourcemap.json
 .DS_Store
 Thumbs.db
 desktop.ini
+# macOS AppleDouble metadata (breaks rojo builds; safe to delete anytime)
+._*
 
 # Editor state
 .vscode/

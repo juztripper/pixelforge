@@ -11,6 +11,15 @@ local Theme = require(script.Parent.Theme)
 
 local Dialogs = {}
 
+-- Studio owns DockWidgetPluginGui placement outside plugin settings. Dialogs
+-- use fresh v2 ids so any pre-redesign floating size or position cannot be
+-- restored over the redesigned layout. Do not change this during v2 releases:
+-- users' v2 arrangements should persist after this one-time migration.
+local WIDGET_ID_SUFFIX = "V2"
+local function widgetId(name: string): string
+	return name .. WIDGET_ID_SUFFIX
+end
+
 -- A DockWidgetPluginGui id must be created ONCE per session. Calling
 -- CreateDockWidgetPluginGui again for the same id is unreliable across Studio
 -- versions (it can warn, or hand back a widget that refuses to re-show), which
@@ -84,7 +93,7 @@ end
 -- "Capture now" — keeps the dialog from showing again next time.
 -- onProceed: invoked after the dialog is dismissed via "Capture now".
 local function showCaptureWarning(plugin, ui, captureWarningSetting: string, onProceed: () -> ())
-	local w, bg = dialogShell(plugin, ui, "PixelForgeCaptureWarning", "Before you capture", 480, 280)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeCaptureWarning"), "Before you capture", 480, 280)
 
 	local title = ui.makeLabel("Heads up: the viewport is the photo", bg, {
 		size = 18, weight = Enum.FontWeight.Bold,
@@ -127,7 +136,7 @@ end
 -- the limit and the workaround for runtime-only models. Re-shows on each blocked
 -- attempt.
 local function showPlaytestCapture(plugin, ui)
-	local w, bg = dialogShell(plugin, ui, "PixelForgePlaytestCapture", "Capture is unavailable during playtests", 480, 320)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgePlaytestCapture"), "Capture is unavailable during playtests", 480, 320)
 
 	local title = ui.makeLabel("Capture works in the editor, not while playtesting", bg, {
 		size = 18, weight = Enum.FontWeight.Bold,
@@ -161,7 +170,7 @@ end
 -- only once" gating still lives in init.server.luau against PixelForge_WelcomeShown.
 local function showWelcome(plugin, ui, opts: { onConfigureUpload: (() -> ())? }?)
 	opts = opts or {}
-	local w, bg = dialogShell(plugin, ui, "PixelForgeWelcome", "Welcome to PixelForge", 490, 330)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeWelcome"), "Welcome to PixelForge", 490, 330)
 
 	local title = ui.makeLabel("Create your first icon", bg, {
 		size = 20, weight = Enum.FontWeight.Bold,
@@ -229,7 +238,7 @@ end
 -- newest-first list returned by `Changelog.entriesSince(lastSeen)`; each one
 -- has a version string, an optional date, and a list of human-readable bullets.
 local function showChangelog(plugin, ui, entries, currentVersion: string)
-	local w, bg = dialogShell(plugin, ui, "PixelForgeChangelog", "What's new in PixelForge", 500, 325)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeChangelog"), "What's new in PixelForge", 500, 325)
 
 	local title = ui.makeLabel("What's new in PixelForge", bg, {
 		size = 20, weight = Enum.FontWeight.Bold,
@@ -304,7 +313,7 @@ end
 -- button — the caller wires this back to Dialogs.showChangelog so changelog
 -- state lives in one place (Changelog.luau via init.server.luau).
 local function showAbout(plugin, ui, opts: { version: string, onViewChangelog: (() -> ())?, onConfigureUpload: (() -> ())? })
-	local w, bg = dialogShell(plugin, ui, "PixelForgeAbout", "About PixelForge", 460, 390, 10)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeAbout"), "About PixelForge", 460, 390, 10)
 
 	local title = ui.makeLabel("PixelForge - Icon Tool", bg, {
 		size = 20, weight = Enum.FontWeight.Bold,
@@ -400,7 +409,7 @@ end
 -- save-only mode is represented accurately rather than looking half-broken.
 local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStatus: ((any) -> ())? }?)
 	opts = opts or {}
-	local w, bg = dialogShell(plugin, ui, "PixelForgeHelperApp", "PixelForge - Uploader", 560, 325, 10)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeHelperApp"), "PixelForge - Uploader", 560, 325, 10)
 
 	local title = ui.makeLabel("Run the PixelForge Uploader", bg, {
 		size = 16, weight = Enum.FontWeight.Bold, wrap = true, autoHeight = true,

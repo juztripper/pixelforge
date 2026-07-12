@@ -47,6 +47,15 @@ local uploader = require(script:WaitForChild("Uploader"))
 -- =====================================================================
 
 local SETTING_PREFIX = "PixelForge_"
+-- Studio persists a DockWidgetPluginGui's size, position, and docking state by
+-- its id outside plugin:GetSetting. The v2 UI is not compatible with the old
+-- layouts, so these fresh ids deliberately make Studio use each widget's v2
+-- DockWidgetPluginGuiInfo defaults on the first 2.0 launch. Keep the suffix
+-- stable for all later v2 updates so users can arrange the redesigned docks.
+local WIDGET_ID_SUFFIX = "V2"
+local function widgetId(name: string): string
+	return name .. WIDGET_ID_SUFFIX
+end
 local DEFAULT_ICON_SIZE = 256
 local DEFAULT_SOLID_BG = Color3.fromRGB(40, 44, 52)
 
@@ -166,7 +175,7 @@ local toggleButton = toolbar:CreateButton(
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true: the dock always starts
 -- closed regardless of the restored layout; the userReady veto below keeps the
 -- async layout restore from desyncing the toolbar button.
-local widget = plugin:CreateDockWidgetPluginGui("PixelForgeMain", DockWidgetPluginGuiInfo.new(
+local widget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeMain"), DockWidgetPluginGuiInfo.new(
 	Enum.InitialDockState.Float, false, true, 820, 700, 680, 650
 ))
 widget.Title = "PixelForge Studio"
@@ -179,7 +188,7 @@ do
 		"Browse and organize your uploaded icons",
 		"rbxassetid://103287834151063"
 	)
-	local libraryWidget = plugin:CreateDockWidgetPluginGui("PixelForgeLibrary", DockWidgetPluginGuiInfo.new(
+	local libraryWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeLibrary"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 460, 640, 340, 400
 	))
 	libraryWidget.Title = "PixelForge - Library"
@@ -1016,7 +1025,7 @@ do
 	local WorkflowEditor = require(script:WaitForChild("WorkflowEditor"))
 	local workflowStore = WorkflowStore.create(plugin, WorkflowSchema)
 	local batchStudioSnapshot = StudioSnapshot.create()
-	local workflowWidget = plugin:CreateDockWidgetPluginGui("PixelForgeWorkflowEditor", DockWidgetPluginGuiInfo.new(
+	local workflowWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeWorkflowEditor"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 980, 720, 760, 540
 	))
 	workflowWidget.Title = "PixelForge - Capture Workflows"
@@ -1049,19 +1058,23 @@ do
 			return nil
 		end,
 		compile = compileWorkflow,
+		gatherTargets = BatchUI.gatherTargets,
 		onSaved = function(workflow)
 			if handle and not handle.isRunning() then handle.selectWorkflow(workflow.id) end
 		end,
+		-- Returns false when the handoff is refused so the editor can tell the
+		-- user why nothing happened (a silent no-op reads as a dead button).
 		onCaptureRequested = function(workflowId, sources)
 			if RunService:IsRunning() then
 				Dialogs.showPlaytestCapture(plugin, UIModule)
-				return
+				return true
 			end
-			if not handle or not batchWidget or handle.isRunning() then return end
+			if not handle or not batchWidget or handle.isRunning() then return false end
 			workflowWidget.Enabled = false
 			batchUserReady = true
 			batchWidget.Enabled = true
 			handle.openWorkflow(workflowId, sources)
+			return true
 		end,
 	})
 
@@ -1070,7 +1083,7 @@ do
 		"Capture many models with one setup, then save and/or upload them all",
 		"rbxassetid://85504794290508"
 	)
-	batchWidget = plugin:CreateDockWidgetPluginGui("PixelForgeBatchExport", DockWidgetPluginGuiInfo.new(
+	batchWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeBatchExport"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 520, 760, 440, 560
 	))
 	batchWidget.Title = "PixelForge - Batch Export"

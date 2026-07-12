@@ -27,6 +27,15 @@ case "$(uname -s)" in
 esac
 
 echo "Building $OUT..."
+# This workspace may live on a volume where macOS stores file metadata in
+# AppleDouble sidecars (src/._*.luau). Rojo treats those sidecars as source
+# files and rejects their binary payload, so clear them immediately before
+# every build. They contain no project data and are already gitignored.
+while IFS= read -r sidecar; do
+    echo "Removing macOS metadata sidecar: $sidecar"
+    rm -f "$sidecar"
+done < <(find src -type f -name '._*' -print)
+
 # Ship src/ directly: human-readable, fully commented Luau with no tooling
 # processing. (We previously stripped comments via darklua, but a comment-free,
 # tool-processed plugin reads as obscured/untrustworthy code to the Creator

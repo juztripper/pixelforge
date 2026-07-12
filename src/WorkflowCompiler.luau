@@ -28,10 +28,19 @@ end
 local function substitute(template: string, values: any): string
 	local result = template
 	for key, value in values do
-		result = result:gsub("{" .. key .. "}", tostring(value or ""))
+		-- Function replacement: a value containing '%' must stay literal, not
+		-- act as a gsub capture reference.
+		result = result:gsub("{" .. key .. "}", function()
+			return tostring(value or "")
+		end)
 	end
 	return result
 end
+
+-- Shared with WorkflowEditor so its live "Will be named:" examples resolve
+-- through the exact same pipeline as real export names.
+WorkflowCompiler.substitute = substitute
+WorkflowCompiler.sanitizeName = sanitizeName
 
 local function unresolvedToken(value: string): string?
 	return value:match("{([%a_][%w_]*)}")
