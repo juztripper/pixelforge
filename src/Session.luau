@@ -20,12 +20,14 @@ local Session = {}
 -- The complete per-shot edit parameter set. Shared with EditorUI/init so
 -- copy-in/copy-out can never drift from the state fields.
 Session.EDIT_KEYS = {
-	"hueShift", "saturation", "brightness", "contrast",
-	"outlineThickness", "outlineColor", "outlineOpacity",
+	"adjustmentsEnabled", "hueShift", "saturation", "brightness", "contrast",
+	"outlineEnabled", "outlineThickness", "outlineColor", "outlineOpacity",
 	"chromaticEnabled", "chromaticAmount",
 	"glowEnabled", "glowRadius", "glowColor", "glowOpacity",
 	"shadowEnabled", "shadowOffsetX", "shadowOffsetY", "shadowBlur",
 	"shadowColor", "shadowOpacity",
+	"innerShadowEnabled", "innerShadowOffsetX", "innerShadowOffsetY", "innerShadowBlur",
+	"innerShadowColor", "innerShadowOpacity",
 }
 
 local MAX_SHOTS = 12

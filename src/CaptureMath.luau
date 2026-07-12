@@ -736,6 +736,52 @@ function CaptureMath.applyDropShadow(
 	return compositeTintUnder(srcBuf, shadowAlpha, width, height, color, opacity)
 end
 
+-- Shade the INSIDE edge of the alpha silhouette. This is the inset counterpart
+-- to a drop shadow: an inverted, offset silhouette is softened, masked by the
+-- original alpha, then composited over the source without changing its alpha.
+-- It remains O(width*height) because it reuses the running-sum blur above.
+function CaptureMath.applyInnerShadow(
+	srcBuf: buffer,
+	width: number,
+	height: number,
+	offsetX: number,
+	offsetY: number,
+	blurRadius: number,
+	color: Color3,
+	opacity: number
+): buffer
+	local total = width * height
+	local out = buffer.create(total * 4)
+	if total == 0 or opacity <= 0 then
+		buffer.copy(out, 0, srcBuf, 0, total * 4)
+		return out
+	end
+
+	local outside = buffer.create(total)
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			-- Move the transparent exterior inward from the requested direction.
+			local shiftedA = sampleAlpha(srcBuf, width, height, x + offsetX, y + offsetY)
+			buffer.writeu8(outside, y * width + x, math.clamp(math.floor(255 - shiftedA + 0.5), 0, 255))
+		end
+	end
+	local softened = softenAlpha(outside, width, height, blurRadius)
+	local tintR = math.clamp(color.R, 0, 1) * 255
+	local tintG = math.clamp(color.G, 0, 1) * 255
+	local tintB = math.clamp(color.B, 0, 1) * 255
+	local op = math.clamp(opacity, 0, 1)
+	for i = 0, total - 1 do
+		local off = i * 4
+		local srcA = buffer.readu8(srcBuf, off + 3) / 255
+		local shade = buffer.readu8(softened, i) / 255 * srcA * op
+		buffer.writeu8(out, off + 0, math.clamp(math.floor(buffer.readu8(srcBuf, off + 0) * (1 - shade) + tintR * shade + 0.5), 0, 255))
+		buffer.writeu8(out, off + 1, math.clamp(math.floor(buffer.readu8(srcBuf, off + 1) * (1 - shade) + tintG * shade + 0.5), 0, 255))
+		buffer.writeu8(out, off + 2, math.clamp(math.floor(buffer.readu8(srcBuf, off + 2) * (1 - shade) + tintB * shade + 0.5), 0, 255))
+		buffer.writeu8(out, off + 3, buffer.readu8(srcBuf, off + 3))
+	end
+	return out
+end
+
 -- Add a soft colour halo around the source alpha silhouette. The blurred alpha
 -- is composited underneath the unmodified source, so opaque source pixels stay
 -- byte-for-byte visually unchanged and anti-aliased edges combine correctly.

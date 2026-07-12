@@ -26,6 +26,7 @@ local GuiService = game:GetService("GuiService")
 
 local Theme = require(script.Parent.Theme)
 local Icons = require(script.Parent.Icons)
+local Colors = require(script.Parent.Colors)
 
 local UI = {}
 
@@ -707,6 +708,39 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		return host:FindFirstChildWhichIsA("Frame")
 	end
 
+	local function applyPopupChrome(frame: GuiObject)
+		local edge = stroke(frame, Theme.get().subText, 1)
+		edge.Transparency = 0.5
+		onTheme(frame, function()
+			if edge.Parent then edge.Color = Theme.get().subText end
+		end)
+		-- UIShadow is a newer Studio capability. Keep creation guarded so the
+		-- plugin still opens on Studio builds where the beta is unavailable.
+		pcall(function()
+			local shadow = Instance.new("UIShadow")
+			shadow.BlurRadius = UDim.new(0, 9)
+			shadow.Offset = UDim2.fromOffset(0, 3)
+			shadow.Spread = UDim2.fromOffset(2, 2)
+			shadow.Color = Color3.new(0, 0, 0)
+			shadow.Transparency = 0.72
+			shadow.ZIndex = -1
+			shadow.Parent = frame
+		end)
+	end
+
+	local function closeOnAncestorScroll(anchor: GuiObject, close): { RBXScriptConnection }
+		local connections = {}
+		local parent = anchor.Parent
+		while parent do
+			if parent:IsA("ScrollingFrame") then
+				table.insert(connections, parent:GetPropertyChangedSignal("CanvasPosition"):Connect(close))
+			end
+			if parent == popupRoot() then break end
+			parent = parent.Parent
+		end
+		return connections
+	end
+
 	-- Forward-declared so tooltips can see menu state: a tooltip must never
 	-- appear over (or under) an open menu — hovering the anchor of an already
 	-- open dropdown kept popping its hint.
@@ -825,7 +859,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		menu.CanvasSize = UDim2.new()
 		Theme.mark(menu, "titlebarBg")
 		corner(menu, 3)
-		themedStroke(menu, "border")
+		applyPopupChrome(menu)
 		menu.Parent = root
 		vlist(menu, 0)
 		padding(menu, 2, 2, 2, 2)
@@ -932,7 +966,10 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		end
 		menu.Position = UDim2.fromOffset(x, y)
 
+		local scrollConnections = {}
 		local function close()
+			for _, connection in scrollConnections do connection:Disconnect() end
+			table.clear(scrollConnections)
 			if catcher then
 				catcher:Destroy()
 			end
@@ -940,6 +977,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				menu:Destroy()
 			end
 		end
+		scrollConnections = closeOnAncestorScroll(anchor, bound.closeMenus)
 		activeMenuClose = close
 		catcher.MouseButton1Click:Connect(function()
 			bound.closeMenus()
@@ -950,6 +988,289 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 			close()
 		end)
+	end
+
+	-- Full Studio-native HSV picker. Roblox plugins cannot open the operating
+	-- system's native colour dialog, so this popup provides the expected 2D
+	-- saturation/value field, hue rail, hex/RGB entry, swatches, live preview,
+	-- Apply, and Cancel in a host-safe implementation.
+	function bound.openColorPicker(anchor: GuiObject, initial: Color3, onChange)
+		bound.closeMenus()
+		if activeTipHide then activeTipHide() end
+		local root = popupRoot()
+		if not root then return end
+
+		local original = initial
+		local h, s, v = initial:ToHSV()
+		local committed = false
+		local dragging = nil
+		local dragConn = nil
+		local dragInputConn = nil
+
+		local catcher = Instance.new("TextButton")
+		catcher.Text = ""
+		catcher.BackgroundTransparency = 1
+		catcher.Size = UDim2.fromScale(1, 1)
+		catcher.ZIndex = 350
+		catcher.Parent = root
+
+		local popup = Instance.new("Frame")
+		popup.Name = "PixelForgeColorPicker"
+		popup.Size = UDim2.fromOffset(300, 354)
+		popup.BorderSizePixel = 0
+		popup.ZIndex = 351
+		Theme.mark(popup, "titlebarBg")
+		corner(popup, 4)
+		applyPopupChrome(popup)
+		popup.Parent = root
+
+		local title = makeLabel("Choose color", popup, { size = 13, weight = Enum.FontWeight.SemiBold })
+		title.Position = UDim2.fromOffset(12, 8)
+		title.Size = UDim2.fromOffset(180, 20)
+		title.ZIndex = 352
+
+		local preview = Instance.new("Frame")
+		preview.Position = UDim2.fromOffset(248, 8)
+		preview.Size = UDim2.fromOffset(40, 24)
+		preview.BorderSizePixel = 0
+		preview.ZIndex = 352
+		corner(preview, 3)
+		themedStroke(preview, "inputBorder")
+		preview.Parent = popup
+
+		local sv = Instance.new("TextButton")
+		sv.Text = ""
+		sv.AutoButtonColor = false
+		sv.Position = UDim2.fromOffset(12, 42)
+		sv.Size = UDim2.fromOffset(240, 160)
+		sv.BorderSizePixel = 0
+		sv.ZIndex = 352
+		sv.Parent = popup
+		corner(sv, 3)
+
+		local white = Instance.new("Frame")
+		white.BackgroundColor3 = Color3.new(1, 1, 1)
+		white.Size = UDim2.fromScale(1, 1)
+		white.BorderSizePixel = 0
+		white.ZIndex = 353
+		white.Parent = sv
+		local whiteGrad = Instance.new("UIGradient")
+		whiteGrad.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) })
+		whiteGrad.Parent = white
+
+		local black = Instance.new("Frame")
+		black.BackgroundColor3 = Color3.new(0, 0, 0)
+		black.Size = UDim2.fromScale(1, 1)
+		black.BorderSizePixel = 0
+		black.ZIndex = 354
+		black.Parent = sv
+		local blackGrad = Instance.new("UIGradient")
+		blackGrad.Rotation = 90
+		blackGrad.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0) })
+		blackGrad.Parent = black
+
+		local svMarker = Instance.new("Frame")
+		svMarker.AnchorPoint = Vector2.new(0.5, 0.5)
+		svMarker.Size = UDim2.fromOffset(10, 10)
+		svMarker.BackgroundTransparency = 1
+		svMarker.ZIndex = 356
+		stroke(svMarker, Color3.new(1, 1, 1), 2)
+		corner(svMarker, 5)
+		svMarker.Parent = sv
+
+		local hue = Instance.new("TextButton")
+		hue.Text = ""
+		hue.AutoButtonColor = false
+		hue.Position = UDim2.fromOffset(264, 42)
+		hue.Size = UDim2.fromOffset(24, 160)
+		hue.BorderSizePixel = 0
+		hue.ZIndex = 352
+		hue.Parent = popup
+		corner(hue, 3)
+		local hueGrad = Instance.new("UIGradient")
+		hueGrad.Rotation = 90
+		hueGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
+			ColorSequenceKeypoint.new(1/6, Color3.fromHSV(1/6, 1, 1)),
+			ColorSequenceKeypoint.new(2/6, Color3.fromHSV(2/6, 1, 1)),
+			ColorSequenceKeypoint.new(3/6, Color3.fromHSV(3/6, 1, 1)),
+			ColorSequenceKeypoint.new(4/6, Color3.fromHSV(4/6, 1, 1)),
+			ColorSequenceKeypoint.new(5/6, Color3.fromHSV(5/6, 1, 1)),
+			ColorSequenceKeypoint.new(1, Color3.fromHSV(1, 1, 1)),
+		})
+		hueGrad.Parent = hue
+		local hueMarker = Instance.new("Frame")
+		hueMarker.AnchorPoint = Vector2.new(0.5, 0.5)
+		hueMarker.Size = UDim2.new(1, 6, 0, 3)
+		hueMarker.BackgroundColor3 = Color3.new(1, 1, 1)
+		hueMarker.BorderSizePixel = 0
+		hueMarker.ZIndex = 356
+		stroke(hueMarker, Color3.new(0, 0, 0), 1)
+		hueMarker.Parent = hue
+
+		local fields = Instance.new("Frame")
+		fields.BackgroundTransparency = 1
+		fields.Position = UDim2.fromOffset(12, 254)
+		fields.Size = UDim2.fromOffset(276, 44)
+		fields.ZIndex = 352
+		fields.Parent = popup
+
+		local function field(labelText, x, width)
+			local label = makeLabel(labelText, fields, { size = 10, role = "dimText" })
+			label.Position = UDim2.fromOffset(x, 0)
+			label.Size = UDim2.fromOffset(width, 14)
+			label.ZIndex = 353
+			local box = makeTextBox("", fields, { width = width, height = 24, textSize = 11 })
+			box.Position = UDim2.fromOffset(x, 16)
+			box.ZIndex = 353
+			return box
+		end
+		local hexBox = field("HEX", 0, 78)
+		local rBox = field("R", 86, 58)
+		local gBox = field("G", 152, 58)
+		local bBox = field("B", 218, 58)
+
+		local function color(): Color3 return Color3.fromHSV(h, s, v) end
+		local function refresh(fire)
+			local c = color()
+			preview.BackgroundColor3 = c
+			sv.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+			svMarker.Position = UDim2.fromScale(s, 1 - v)
+			hueMarker.Position = UDim2.fromScale(0.5, h)
+			if not hexBox:IsFocused() then hexBox.Text = Colors.toHex(c) end
+			if not rBox:IsFocused() then rBox.Text = tostring(math.floor(c.R * 255 + 0.5)) end
+			if not gBox:IsFocused() then gBox.Text = tostring(math.floor(c.G * 255 + 0.5)) end
+			if not bBox:IsFocused() then bBox.Text = tostring(math.floor(c.B * 255 + 0.5)) end
+			if fire then onChange(c) end
+		end
+
+		local function updateDrag()
+			if not dragging then return end
+			local m = getMouse()
+			if dragging == "sv" then
+				s = math.clamp((m.X - sv.AbsolutePosition.X) / math.max(1, sv.AbsoluteSize.X), 0, 1)
+				v = 1 - math.clamp((m.Y - sv.AbsolutePosition.Y) / math.max(1, sv.AbsoluteSize.Y), 0, 1)
+			else
+				h = math.clamp((m.Y - hue.AbsolutePosition.Y) / math.max(1, hue.AbsoluteSize.Y), 0, 1)
+			end
+			refresh(true)
+		end
+		local function stopDrag()
+			dragging = nil
+			if dragConn then dragConn:Disconnect(); dragConn = nil end
+			if dragInputConn then dragInputConn:Disconnect(); dragInputConn = nil end
+		end
+		local function beginDrag(kind, input)
+			stopDrag()
+			dragging = kind
+			updateDrag()
+			dragConn = RunService.Heartbeat:Connect(updateDrag)
+			dragInputConn = input:GetPropertyChangedSignal("UserInputState"):Connect(function()
+				if input.UserInputState == Enum.UserInputState.End
+					or input.UserInputState == Enum.UserInputState.Cancel
+				then
+					stopDrag()
+				end
+			end)
+		end
+		sv.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then beginDrag("sv", input) end
+		end)
+		hue.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then beginDrag("hue", input) end
+		end)
+		sv.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then stopDrag() end
+		end)
+		hue.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then stopDrag() end
+		end)
+		local inputEndedConn = UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then stopDrag() end
+		end)
+
+		local swatches = Instance.new("Frame")
+		swatches.BackgroundTransparency = 1
+		swatches.Position = UDim2.fromOffset(12, 214)
+		swatches.Size = UDim2.fromOffset(276, 28)
+		swatches.ZIndex = 352
+		swatches.Parent = popup
+		hlist(swatches, 6)
+		for _, preset in Colors.PRESETS do
+			local c = preset
+			local button = Instance.new("TextButton")
+			button.Text = ""
+			button.Size = UDim2.fromOffset(28, 24)
+			button.BackgroundColor3 = c
+			button.BorderSizePixel = 0
+			button.ZIndex = 353
+			corner(button, 3)
+			themedStroke(button, "inputBorder")
+			button.Parent = swatches
+			button.MouseButton1Click:Connect(function()
+				h, s, v = c:ToHSV()
+				refresh(true)
+			end)
+		end
+
+		local function commitHex()
+			local c = Colors.parseHex(hexBox.Text)
+			if c then h, s, v = c:ToHSV(); refresh(true) else refresh(false) end
+		end
+		hexBox.FocusLost:Connect(commitHex)
+		local function commitRgb()
+			local rr = math.clamp(tonumber(rBox.Text) or 0, 0, 255)
+			local gg = math.clamp(tonumber(gBox.Text) or 0, 0, 255)
+			local bb = math.clamp(tonumber(bBox.Text) or 0, 0, 255)
+			h, s, v = Color3.fromRGB(rr, gg, bb):ToHSV()
+			refresh(true)
+		end
+		rBox.FocusLost:Connect(commitRgb)
+		gBox.FocusLost:Connect(commitRgb)
+		bBox.FocusLost:Connect(commitRgb)
+
+		local cancelBtn = makeButton("Cancel", popup, { width = 86, height = 28 })
+		cancelBtn.Position = UDim2.fromOffset(108, 314)
+		cancelBtn.ZIndex = 352
+		local applyBtn = makeButton("Apply", popup, { width = 86, height = 28, variant = "primary" })
+		applyBtn.Position = UDim2.fromOffset(202, 314)
+		applyBtn.ZIndex = 352
+
+		local scrollConnections = {}
+		local function close()
+			for _, connection in scrollConnections do connection:Disconnect() end
+			table.clear(scrollConnections)
+			stopDrag()
+			if inputEndedConn then inputEndedConn:Disconnect(); inputEndedConn = nil end
+			if not committed then onChange(original) end
+			if catcher then catcher:Destroy() end
+			if popup then popup:Destroy() end
+		end
+		activeMenuClose = close
+		scrollConnections = closeOnAncestorScroll(anchor, bound.closeMenus)
+		catcher.MouseButton1Click:Connect(bound.closeMenus)
+		cancelBtn.MouseButton1Click:Connect(bound.closeMenus)
+		applyBtn.MouseButton1Click:Connect(function()
+			if hexBox:IsFocused() then
+				commitHex()
+			elseif rBox:IsFocused() or gBox:IsFocused() or bBox:IsFocused() then
+				commitRgb()
+			end
+			committed = true
+			bound.closeMenus()
+		end)
+		anchor.Destroying:Connect(function()
+			if activeMenuClose == close then activeMenuClose = nil end
+			close()
+		end)
+
+		local rootPos = root.AbsolutePosition
+		local aPos = anchor.AbsolutePosition - rootPos
+		local x = math.clamp(aPos.X, 4, math.max(4, root.AbsoluteSize.X - 304))
+		local y = aPos.Y + anchor.AbsoluteSize.Y + 4
+		if y + 354 > root.AbsoluteSize.Y - 4 then y = math.max(4, aPos.Y - 358) end
+		popup.Position = UDim2.fromOffset(x, y)
+		refresh(false)
 	end
 
 	-- Anchored one-field prompt for lightweight rename flows.
