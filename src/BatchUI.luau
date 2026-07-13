@@ -1328,11 +1328,15 @@ function BatchUI.create(deps)
 		local sourceGrids = {}
 		local sourceOrder = 0
 		local function gridFor(item)
-			local key = item.model or item.name
+			-- Simple capture is one icon per target, so show one scan-friendly
+			-- grid. Workflow outputs remain grouped because a target may expand
+			-- into several related variants.
+			local key = if s.planMode == "Simple" then "__simple" else (item.model or item.name)
 			if sourceGrids[key] then return sourceGrids[key] end
 			sourceOrder += 1
 			local section = ui.makePanel(reviewPanel.content, {
-				title = item.model and item.model.Name or item.name, order = 10 + sourceOrder, gap = 4,
+				title = if s.planMode == "Simple" then "Icons" else (item.model and item.model.Name or item.name),
+				order = 10 + sourceOrder, gap = 4,
 			})
 			local grid = Instance.new("Frame")
 			grid.BackgroundTransparency = 1

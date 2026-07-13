@@ -97,9 +97,9 @@ function CaptureHUD.create(deps)
 		busy = false,
 		active = false,
 		batchMode = false,
-		-- rect truth per mode; state.cropRect mirrors the active one
+		-- One rect truth shared across capture modes. Switching modes must not
+		-- replace or resize the frame the user just composed.
 		rect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
-		sceneRect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
 		drag = nil,
 		lastRectPx = nil, -- {x, y, w, h} as last drawn
 		trackedKeys = {},
@@ -112,7 +112,7 @@ function CaptureHUD.create(deps)
 	ctx.isScene = isScene
 
 	local function activeRect()
-		return if isScene() then ctx.sceneRect else ctx.rect
+		return ctx.rect
 	end
 	ctx.activeRect = activeRect
 
@@ -168,8 +168,8 @@ function CaptureHUD.create(deps)
 		local maxW = math.max(32, vp.X - 2 * EDGE_MARGIN)
 		local reserve = if ctx.batchMode then 0 else BAR_RESERVE
 		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - reserve)
-		-- Preserve the user's dimensions across Studio's transient dock-resize
-		-- frames. Only the display copy is constrained to the current viewport.
+		-- Keep the stored truth inside the current working area. An oversized
+		-- hidden truth makes a handle seem stuck while its edge is offscreen.
 		local drawW = math.max(r.wPx, 1)
 		local drawH = math.max(r.hPx, 1)
 		if not isScene() then
@@ -193,6 +193,7 @@ function CaptureHUD.create(deps)
 			drawW = math.clamp(drawW, 16, maxW)
 			drawH = math.clamp(drawH, 16, maxH)
 		end
+		r.wPx, r.hPx = drawW, drawH
 		local drawCxFrac = r.cxFrac
 		local drawCyFrac = r.cyFrac
 		if not isScene() then
@@ -205,6 +206,7 @@ function CaptureHUD.create(deps)
 			local cx = math.clamp(r.cxFrac * vp.X, EDGE_MARGIN + drawW / 2, EDGE_MARGIN + maxW - drawW / 2)
 			local cy = math.clamp(r.cyFrac * vp.Y, EDGE_MARGIN + drawH / 2, EDGE_MARGIN + maxH - drawH / 2)
 			drawCxFrac, drawCyFrac = cx / vp.X, cy / vp.Y
+			r.cxFrac, r.cyFrac = drawCxFrac, drawCyFrac
 		end
 		-- Snap the drawn rect to whole pixels. The truth stays fractional (so
 		-- aspect math never drifts), but everything positioned off these values
@@ -797,10 +799,9 @@ function CaptureHUD.create(deps)
 		ctx.bar.refreshAll()
 	end
 
-	-- Start over: both per-mode rects re-derive from defaults on the next layout.
+	-- Start over: the shared rect re-derives from defaults on the next layout.
 	local function resetRects()
 		ctx.rect.initialized = false
-		ctx.sceneRect.initialized = false
 	end
 
 	local function applyCropRect(saved)

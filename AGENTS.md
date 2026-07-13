@@ -249,7 +249,7 @@ Plugin treats Studio state as borrowed. Session activation (HUD on) captures `Ca
 ## Branding
 
 - Display name: **PixelForge - Icon Tool**. Internal id: `PixelForge`.
-- Toolbar buttons: **Capture** `rbxassetid://104092215497580`, **Library** `rbxassetid://137290183671991`, **Batch Export** `rbxassetid://135005198461733` (pixel-art stacked-layers + down arrow glyph; source art `.promo/assets/mass_export_icon.png`).
+- Toolbar buttons: **Capture** `rbxassetid://109100465125508`, **Library** `rbxassetid://75468448689858`, **Batch Export** `rbxassetid://123598944879585`.
 
 ## Conventions
 

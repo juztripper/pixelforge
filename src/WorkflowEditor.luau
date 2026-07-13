@@ -333,6 +333,17 @@ local function buildDryRunSurface(c, callbacks)
 			local empty = ui.makeLabel("Nothing matches these filters.", scroll, { size = 12, role = "dimText", height = 40 })
 			empty.LayoutOrder = 1; empty.TextXAlignment = Enum.TextXAlignment.Center
 		end
+		-- The dry-run surface is an overlay at ZIndex 50. Roblox GuiObjects do
+		-- not inherit their parent's ZIndex, so newly built rows otherwise remain
+		-- at the default layer and render behind the overlay's background. The
+		-- scrollbar was visible (it belongs to the raised ScrollingFrame), while
+		-- every result and even the empty-state label appeared blank.
+		for _, child in scroll:GetChildren() do
+			if child:IsA("GuiObject") then child.ZIndex = 52 end
+			for _, descendant in child:GetDescendants() do
+				if descendant:IsA("GuiObject") then descendant.ZIndex = 52 end
+			end
+		end
 	end
 
 	local controls = Instance.new("Frame")

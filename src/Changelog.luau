@@ -18,7 +18,7 @@ export type Entry = {
 Changelog.ENTRIES = {
 	{
 		version = "2.0.0",
-		date = "2026-07-12",
+		date = "2026-07-13",
 		changes = {
 			"Batch Export now supports saved Capture Workflows: build multi-column variant matrices, filter targets and outputs with typed All/Any/Not conditions, mix presets and output names, dry-run the expanded plan, and review every generated or skipped icon before export.",
 			"Workflow Dry Run is now a complete preflight workspace with search, status filters, target/group views, resolved property changes, explained skips and errors, Explorer navigation, direct group editing, memory estimates, and a safe handoff into Batch Export.",
@@ -32,12 +32,13 @@ Changelog.ENTRIES = {
 			"Presets can be created or updated from capture and post-editing, and preserve the exact crop rectangle plus the complete effects setup.",
 			"Selecting another model no longer moves the camera, F reliably fits it after plugin camera adjustments, and deselecting restores Studio navigation and the original FOV.",
 			"Published session captures remember their own Roblox asset IDs. Selecting one shows its ID and Copy ID beside Upload; unpublished captures hide those controls.",
-			"Complete frontend remake. Capturing now happens entirely in the viewport: a resizable capture frame with corner and edge handles, live output size and ratio readouts, and a floating action bar with everything you need — mode, size, background, view angles, fine-tune camera, presets, and Capture.",
+			"Complete frontend remake. Capturing now happens entirely in the viewport: a resizable capture frame with corner and edge handles, live output size and ratio readouts, and a floating action bar with mode, size, view angles, fine-tune camera, presets, and Capture.",
 			"Direct-manipulation camera: drag inside the frame to orbit, hold Shift to pan, scroll to zoom, Ctrl/Cmd+scroll for FOV, or drag the rails along the frame edges. Clicking a model still selects it, and Studio's own camera moves keep flowing into your framing.",
 			"New PixelForge Studio dock: every capture lands in a session filmstrip, so you can shoot several angles and pick the best. Each shot keeps its own name, effects, and published asset ID.",
 			"The editor is a full workspace: a persistent preview with checker/dark/light backdrops and 128/64 px confidence views sits beside opt-in color grading, outline, inner shadow, glow, drop shadow, and chromatic aberration — with Save PNG and Upload always in reach.",
 			"Whole-view mode gets a movable, resizable crop frame: position it anywhere over your scene and capture exactly that region.",
-			"Presets are one system everywhere: apply or save them from the viewport bar or manage them in the dock; they still carry camera, size, background, and the full effects stack.",
+			"Presets are one system everywhere: apply or save capture presets from the viewport bar, then create or update presets from the Studio editor; they carry camera, crop, size, and the full effects stack.",
+			"Final release polish keeps one capture frame across Model and Whole view, constrains every resize handle to the visible viewport, shows Simple Batch results in one icon grid, and restores visible Workflow Preview rows and diagnostics.",
 			"Live Studio theme: the entire plugin now follows light/dark theme changes instantly, and every dialog was rebuilt to match Studio's native look.",
 			"Batch Export and Library keep their proven flows in the new visual language.",
 		},
