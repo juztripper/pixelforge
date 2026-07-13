@@ -169,7 +169,7 @@ local toolbar = plugin:CreateToolbar("PixelForge")
 local toggleButton = toolbar:CreateButton(
 	"Capture",
 	"PixelForge: frame and capture icons in the viewport",
-	"rbxassetid://81314043565784"
+	"rbxassetid://109100465125508"
 )
 
 -- 3rd arg (InitialEnabledShouldOverrideRestore) = true: the dock always starts
@@ -186,7 +186,7 @@ do
 	local libraryButton = toolbar:CreateButton(
 		"Library",
 		"Browse and organize your uploaded icons",
-		"rbxassetid://103287834151063"
+		"rbxassetid://75468448689858"
 	)
 	local libraryWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeLibrary"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 460, 640, 340, 400
@@ -1081,7 +1081,7 @@ do
 	local batchButton = toolbar:CreateButton(
 		"Batch Export",
 		"Capture many models with one setup, then save and/or upload them all",
-		"rbxassetid://85504794290508"
+		"rbxassetid://123598944879585"
 	)
 	batchWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeBatchExport"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 520, 760, 440, 560
@@ -1260,7 +1260,7 @@ do
 		"PixelForgeCaptureCurrent",
 		"PixelForge: Capture current view",
 		"Capture the selected model or whole view using the current PixelForge setup",
-		"rbxassetid://104092215497580",
+		"rbxassetid://109100465125508",
 		true
 	)
 	captureAction.Triggered:Connect(function() editorCallbacks.requestCapture() end)
@@ -1268,7 +1268,7 @@ do
 		"PixelForgeFrameSelection",
 		"PixelForge: Frame selection",
 		"Center and fit the selected Model or Part using the current camera angle",
-		"rbxassetid://104092215497580",
+		"rbxassetid://109100465125508",
 		true
 	)
 	frameAction.Triggered:Connect(function() rig.frameCameraOnSelection(false) end)
@@ -1276,7 +1276,7 @@ do
 		"PixelForgeSaveLastPng",
 		"PixelForge: Save last PNG",
 		"Save the most recent PixelForge capture through the local Uploader",
-		"rbxassetid://104092215497580",
+		"rbxassetid://109100465125508",
 		true
 	)
 	saveAction.Triggered:Connect(function() editorCallbacks.requestSave() end)
