@@ -83,11 +83,12 @@ function CaptureMath.resizeAndCrop(
 	return out
 end
 
--- Two-background alpha extraction ("reverse blend"), the standard white/black
--- matting technique (as used by PhotoBooth). The subject is photographed twice
--- against the SAME unlit fog background set to pure black then pure white; the
--- amount the background shows through is the pixel's transparency, independent
--- of the subject's own color. This is strictly better than the old colored
+-- Two-background alpha extraction ("reverse blend"): triangulation matting,
+-- after Smith & Blinn, "Blue Screen Matting" (SIGGRAPH 1996) -- solve per-pixel
+-- coverage from two shots of the subject against known distinct backgrounds.
+-- Here both backgrounds come from the SAME unlit fog backdrop set to pure
+-- black then pure white; the amount the background shows through is the
+-- pixel's transparency, independent of the subject's own color. This is strictly better than the old colored
 -- (magenta/green) two-pass for two reasons:
 --   * Hue-agnostic. A model whose color resembles a chroma key is no longer
 --     confused with the background (the old failure mode).

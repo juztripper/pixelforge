@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.0.0"
+Changelog.VERSION = "2.0.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,13 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.0.1",
+		date = "2026-07-15",
+		changes = {
+			"Capture internals rework: the fog backstop used during transparent captures is now sized and placed from the live view frustum — depth scales with the subject, coverage adapts to FOV and aspect — improving robustness for very large models and straight-on (Front/Top) camera angles.",
+		},
+	},
 	{
 		version = "2.0.0",
 		date = "2026-07-13",
