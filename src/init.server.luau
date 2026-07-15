@@ -497,7 +497,7 @@ do
 			if not readiness.running or not readiness.configured then
 				finish()
 				setStatus(if not readiness.running
-					then "Uploader offline. Open Upload settings, run the command, then try again."
+					then readiness.error or "Uploader offline. Open Upload settings, run the command, then try again."
 					else "Uploader is in Save-only mode. Open its settings to add Roblox uploading.", true)
 				if openConfigureUpload then openConfigureUpload() end
 				return
@@ -547,7 +547,7 @@ do
 			local readiness = uploader.getStatus()
 			editorUI.applyUploaderState(readiness)
 			if not readiness.running then
-				setStatus("Uploader offline. Start it to save PNG files, then try again.", true)
+				setStatus(readiness.error or "Uploader offline. Start it to save PNG files, then try again.", true)
 				if openConfigureUpload then openConfigureUpload() end
 				return
 			end

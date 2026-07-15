@@ -26,12 +26,14 @@
 //
 // Transport from the plugin (the plugin depends on this exactly):
 //   POST http://127.0.0.1:<PORT>/upload
-//     headers: x-pf-width, x-pf-height, x-pf-name (plain text)
+//     headers: x-pf-width, x-pf-height, x-pf-name (ASCII fallback),
+//              x-pf-name-b64 (optional UTF-8 name encoded as base64)
 //     body:    raw RGBA bytes (width*height*4)
 //   -> 200 { imageId } | { error }
 //   POST http://127.0.0.1:<PORT>/save  (same headers + body)
 //   -> 200 { path }    | { error }    -- writes the PNG to disk instead
-//   GET /ping -> { ok, app, version, configured, saveDir }
+//   GET /ping -> { ok, app, version, protocolVersion, packageVersion,
+//                  configured, saveDir }
 
 const http = require("http");
 const https = require("https");
@@ -40,9 +42,16 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const readline = require("readline");
+const PACKAGE_VERSION = require("./package.json").version;
 
 const PORT = Number(process.env.PIXELFORGE_PORT || process.argv[3] || 34890);
 const HOST = "127.0.0.1";
+const PROTOCOL_VERSION = "6";
+const MIN_IMAGE_DIMENSION = 1;
+const MAX_IMAGE_DIMENSION = 4096;
+const MAX_BATCH_ITEMS = 256;
+const MAX_REQUEST_BYTES = 256 * 1024 * 1024;
+const ROBLOX_REQUEST_TIMEOUT_MS = 45000;
 const CONFIG_DIR = path.join(os.homedir(), ".pixelforge-uploader");
 const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
 // Where "Save PNG" writes files. Overridable from the dashboard (saved on cfg).
@@ -215,6 +224,7 @@ function renderDashboard() {
 		out.push("");
 		out.push(row("Status", col("green", "● running") + (canUpload() ? "" : col("gray", "  (save-only)"))));
 		out.push(row("Address", col("cyan", "http://localhost:" + PORT)));
+		out.push(row("Version", col("gray", "v" + PACKAGE_VERSION + "  (protocol " + PROTOCOL_VERSION + ")")));
 		if (canUpload()) {
 			out.push(row("Upload to", creatorPhrase(cfg)));
 			out.push(row("API key", col("gray", maskKey(cfg && cfg.apiKey))));
@@ -460,6 +470,29 @@ function changeSaveFolderTyped() {
 	});
 }
 
+// Open the configured destination only when the user explicitly asks. Saving
+// itself stays silent so repeated exports never steal focus or create windows.
+function openSaveFolder() {
+	const dir = saveDir();
+	try {
+		fs.mkdirSync(dir, { recursive: true });
+		const cp = require("child_process");
+		let child;
+		if (process.platform === "darwin") {
+			child = cp.spawn("open", [dir], { detached: true, stdio: "ignore" });
+		} else if (process.platform === "win32") {
+			child = cp.spawn("explorer", [dir], { detached: true, stdio: "ignore" });
+		} else {
+			child = cp.spawn("xdg-open", [dir], { detached: true, stdio: "ignore" });
+		}
+		child.once("spawn", () => log(col("green", "Opened save folder: " + dir)));
+		child.on("error", (err) => log(col("red", "Could not open the save folder: " + err.message)));
+		child.unref();
+	} catch (err) {
+		log(col("red", "Could not open the save folder: " + (err && err.message ? err.message : err)));
+	}
+}
+
 // Non-destructive key check: Open Cloud authenticates before it validates the
 // request body, so a junk request reveals whether the key is accepted without
 // ever creating an asset. 401/403 => bad key; anything else => key recognised.
@@ -513,6 +546,7 @@ function menuItems() {
 		items.push({ k: "1", label: "Set up uploading to Roblox", run: setupUploading });
 		items.push({ k: "2", label: "Change save folder", run: changeSaveFolder });
 	}
+	items.push({ k: "o", label: "Open save folder", run: openSaveFolder });
 	items.push({ k: "q", label: "Quit", run: quit });
 	return items;
 }
@@ -589,7 +623,7 @@ function encodePng(rgba, width, height) {
 
 // ---------- Open Cloud upload ----------
 
-function robloxRequest(method, url, headers, bodyBuffer) {
+function robloxRequest(method, url, headers, bodyBuffer, timeoutMs) {
 	return new Promise((resolve, reject) => {
 		const u = new URL(url);
 		const req = https.request({ method, hostname: u.hostname, path: u.pathname + u.search, headers }, (resp) => {
@@ -603,6 +637,9 @@ function robloxRequest(method, url, headers, bodyBuffer) {
 			});
 		});
 		req.on("error", reject);
+		req.setTimeout(timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS, () => {
+			req.destroy(new Error("Roblox request timed out after " + Math.round((timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS) / 1000) + " seconds."));
+		});
 		if (bodyBuffer) req.write(bodyBuffer);
 		req.end();
 	});
@@ -618,8 +655,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
 	opts = opts || {};
 	const maxAttempts = opts.maxAttempts || 5;
+	const request = opts.request || robloxRequest;
+	const wait = opts.sleep || sleep;
+	const random = opts.random || Math.random;
+	const report = opts.log || log;
 	for (let attempt = 1; ; attempt++) {
-		const resp = await robloxRequest(method, url, headers, bodyBuffer);
+		const resp = await request(method, url, headers, bodyBuffer, opts.timeoutMs);
 		const retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
 		if (!retryable || attempt >= maxAttempts) return resp;
 		const retryAfter = Number(resp.headers && resp.headers["retry-after"]);
@@ -627,11 +668,11 @@ async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
 		if (Number.isFinite(retryAfter) && retryAfter > 0) {
 			waitMs = Math.min(retryAfter * 1000, 60000);
 		} else {
-			waitMs = Math.min(1000 * 2 ** (attempt - 1), 30000) + Math.floor(Math.random() * 400);
+			waitMs = Math.min(1000 * 2 ** (attempt - 1), 30000) + Math.floor(random() * 400);
 		}
 		const why = resp.status === 429 ? "Rate limited by Roblox" : "Roblox returned " + resp.status;
-		log(col("yellow", "⏳ " + why + "; waiting " + Math.round(waitMs / 1000) + "s (" + attempt + "/" + (maxAttempts - 1) + ")…"));
-		await sleep(waitMs);
+		report(col("yellow", "⏳ " + why + "; waiting " + Math.round(waitMs / 1000) + "s (" + attempt + "/" + (maxAttempts - 1) + ")…"));
+		await wait(waitMs);
 	}
 }
 
@@ -681,19 +722,69 @@ async function uploadImage(c, name, pngBuffer) {
 
 // ---------- server ----------
 
-function readBody(req) {
+function requestError(statusCode, message) {
+	const err = new Error(message);
+	err.statusCode = statusCode;
+	return err;
+}
+
+function readBody(req, maxBytes) {
+	const limit = maxBytes || MAX_REQUEST_BYTES;
 	return new Promise((resolve, reject) => {
+		const declared = Number(req.headers && req.headers["content-length"]);
+		if (Number.isFinite(declared) && declared > limit) {
+			req.resume();
+			return reject(requestError(413, "Request is too large. PixelForge accepts at most " + Math.floor(limit / 1024 / 1024) + " MiB per request."));
+		}
 		const chunks = [];
-		req.on("data", (c) => chunks.push(c));
-		req.on("end", () => resolve(Buffer.concat(chunks)));
+		let total = 0;
+		let settled = false;
+		req.on("data", (c) => {
+			if (settled) return;
+			total += c.length;
+			if (total > limit) {
+				settled = true;
+				chunks.length = 0;
+				reject(requestError(413, "Request is too large. PixelForge accepts at most " + Math.floor(limit / 1024 / 1024) + " MiB per request."));
+				return;
+			}
+			chunks.push(c);
+		});
+		req.on("end", () => {
+			if (!settled) resolve(Buffer.concat(chunks, total));
+		});
 		req.on("error", reject);
 	});
 }
 
 function json(res, status, obj) {
 	const b = JSON.stringify(obj);
-	res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(b), "Access-Control-Allow-Origin": "*" });
+	res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(b), "Cache-Control": "no-store" });
 	res.end(b);
+}
+
+function validateDimensions(width, height) {
+	if (!Number.isInteger(width) || !Number.isInteger(height)
+		|| width < MIN_IMAGE_DIMENSION || height < MIN_IMAGE_DIMENSION
+		|| width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+		return "Image dimensions must be whole numbers from " + MIN_IMAGE_DIMENSION + " to " + MAX_IMAGE_DIMENSION + ".";
+	}
+	return null;
+}
+
+// Names travel in ASCII HTTP headers. New clients send UTF-8 as base64 while
+// retaining the old plain header as a fallback for older helper versions.
+function decodeTextHeader(headers, name, fallback) {
+	const encoded = headers && headers[name + "-b64"];
+	if (typeof encoded === "string" && encoded.length <= 8192
+		&& encoded.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+		try {
+			const decoded = Buffer.from(encoded, "base64").toString("utf8");
+			if (decoded && !decoded.includes("\uFFFD")) return decoded;
+		} catch (_) {}
+	}
+	const plain = headers && headers[name];
+	return typeof plain === "string" && plain !== "" ? plain : fallback;
 }
 
 // Turn an icon name into a safe single-segment filename. Strips path separators,
@@ -721,42 +812,24 @@ function uniquePngPath(dir, base) {
 	return p;
 }
 
-// Open the OS file browser with the saved PNG highlighted (best effort).
-function revealFile(filePath) {
-	try {
-		const cp = require("child_process");
-		if (process.platform === "darwin") {
-			cp.spawn("open", ["-R", filePath], { detached: true, stdio: "ignore" }).unref();
-		} else if (process.platform === "win32") {
-			cp.spawn("explorer", ["/select,", filePath], { detached: true, stdio: "ignore" }).unref();
-		} else {
-			cp.spawn("xdg-open", [path.dirname(filePath)], { detached: true, stdio: "ignore" }).unref();
-		}
-	} catch (_) {}
-}
-
-// Reveal a folder at most once per session: saving many icons to the same
-// folder used to pop a new Explorer/Finder window on every Save, even when it
-// was already open. We only pop it the first time a given directory is written
-// to this session; after that the user already has it open.
-const revealedDirs = new Set();
-function revealFileOnce(filePath) {
-	const dir = path.dirname(filePath);
-	if (revealedDirs.has(dir)) return;
-	revealedDirs.add(dir);
-	revealFile(filePath);
-}
-
 function startServer() {
 	server = http.createServer(async (req, res) => {
 		if (req.method === "GET" && req.url === "/ping") {
-			return json(res, 200, { ok: true, app: "PixelForge Uploader", version: "5", configured: canUpload(), saveDir: saveDir() });
+			return json(res, 200, {
+				ok: true,
+				app: "PixelForge Uploader",
+				version: PROTOCOL_VERSION, // backward-compatible protocol field
+				protocolVersion: PROTOCOL_VERSION,
+				packageVersion: PACKAGE_VERSION,
+				configured: canUpload(),
+				saveDir: saveDir(),
+			});
 		}
 		if (req.method === "POST" && req.url.startsWith("/batch-start")) {
-			await readBody(req);
+			req.resume(); // progress signal body is intentionally ignored
 			const urlParams = new URL(req.url, "http://localhost").searchParams;
 			const total = Number(req.headers["x-pf-total"] || urlParams.get("total") || 0);
-			const name = req.headers["x-pf-name"] || urlParams.get("name") || "Export";
+			const name = decodeTextHeader(req.headers, "x-pf-name", urlParams.get("name") || "Export");
 			if (batch && batch.timer) clearTimeout(batch.timer);
 			batch = { name, total, done: 0, saved: 0, uploaded: 0, failed: 0, t0: Date.now() };
 			batch.timer = setTimeout(batchEnd, 10 * 60 * 1000);
@@ -776,19 +849,20 @@ function startServer() {
 			return json(res, 200, { ok: true });
 		}
 		if (req.method === "POST" && req.url === "/batch-end") {
-			await readBody(req);
+			req.resume(); // progress signal body is intentionally ignored
 			batchEnd();
 			return json(res, 200, { ok: true });
 		}
 		if (req.method === "POST" && req.url.startsWith("/save")) {
-			const rawName = req.headers["x-pf-name"] || "Icon";
+			const rawName = decodeTextHeader(req.headers, "x-pf-name", "Icon");
 			try {
 				const width = Number(req.headers["x-pf-width"]);
 				const height = Number(req.headers["x-pf-height"]);
+				const dimensionError = validateDimensions(width, height);
+				if (dimensionError) return json(res, 400, { error: dimensionError });
 				const rgba = await readBody(req);
-				if (!width || !height) return json(res, 400, { error: "Missing image dimensions." });
 				const chunkSize = width * height * 4;
-				const sub = safeSubdir(req.headers["x-pf-subdir"]);
+				const sub = safeSubdir(decodeTextHeader(req.headers, "x-pf-subdir", ""));
 				// Batch mode: body contains multiple images (each w*h*4 bytes).
 				// Name header format: "mode:Name1|Name2|Name3"
 				// mode = save | upload | both
@@ -804,7 +878,9 @@ function startServer() {
 						}
 					}
 					const names = nameStr.split(",");
-					const count = Math.floor(rgba.length / chunkSize);
+					if (rgba.length % chunkSize !== 0) return json(res, 400, { error: "Batch pixel data is truncated or has trailing bytes." });
+					const count = rgba.length / chunkSize;
+					if (count > MAX_BATCH_ITEMS) return json(res, 400, { error: "A batch can contain at most " + MAX_BATCH_ITEMS + " images." });
 					const dir = sub ? path.join(saveDir(), sub) : saveDir();
 					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
 					const results = [];
@@ -833,7 +909,6 @@ function startServer() {
 						}
 						results.push({ name: n, savedPath, imageId });
 					}
-					if ((mode === "save" || mode === "both") && sub) revealFile(dir);
 					return json(res, 200, { path: dir, results, count });
 				}
 				if (rgba.length !== chunkSize) {
@@ -846,24 +921,24 @@ function startServer() {
 				fs.writeFileSync(outPath, png);
 				saveCount++;
 				batchTick("save");
-				if (!sub) revealFileOnce(outPath);
 				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
 				return json(res, 200, { path: outPath });
 			} catch (err) {
 				batchTick("fail");
 				const msg = err && err.message ? err.message : String(err);
 				log(col("red", "✗ " + rawName + ": " + msg));
-				return json(res, 502, { error: msg });
+				return json(res, err && err.statusCode ? err.statusCode : 502, { error: msg });
 			}
 		}
 		if (req.method === "POST" && req.url.startsWith("/upload")) {
-			const name = req.headers["x-pf-name"] || "Icon";
+			const name = decodeTextHeader(req.headers, "x-pf-name", "Icon");
 			try {
 				if (!canUpload()) return json(res, 400, { error: "Uploading isn't set up. In the Uploader window, choose \"Set up uploading to Roblox\" (press 1)." });
 				const width = Number(req.headers["x-pf-width"]);
 				const height = Number(req.headers["x-pf-height"]);
+				const dimensionError = validateDimensions(width, height);
+				if (dimensionError) return json(res, 400, { error: dimensionError });
 				const rgba = await readBody(req);
-				if (!width || !height) return json(res, 400, { error: "Missing image dimensions." });
 				if (rgba.length !== width * height * 4) {
 					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${width * height * 4}.` });
 				}
@@ -878,64 +953,81 @@ function startServer() {
 				batchTick("fail");
 				const msg = err && err.message ? err.message : String(err);
 				log(col("red", "✗ " + name + ": " + msg));
-				return json(res, 502, { error: msg });
+				return json(res, err && err.statusCode ? err.statusCode : 502, { error: msg });
 			}
 		}
 		if (req.method === "POST" && req.url.startsWith("/batch")) {
-				try {
-					const manifest = JSON.parse(req.headers["x-pf-manifest"] || "[]");
-					const mode = req.headers["x-pf-mode"] || "save";
-					const sub = safeSubdir(req.headers["x-pf-subdir"]);
-					const body = await readBody(req);
-					if (!Array.isArray(manifest) || manifest.length === 0) {
-						return json(res, 400, { error: "Empty manifest." });
+			try {
+				const manifest = JSON.parse(decodeTextHeader(req.headers, "x-pf-manifest", "[]"));
+				const mode = req.headers["x-pf-mode"] || "save";
+				const sub = safeSubdir(decodeTextHeader(req.headers, "x-pf-subdir", ""));
+				if (mode !== "save" && mode !== "upload" && mode !== "both") {
+					return json(res, 400, { error: "Invalid batch mode." });
+				}
+				if (!Array.isArray(manifest) || manifest.length === 0) {
+					return json(res, 400, { error: "Empty manifest." });
+				}
+				if (manifest.length > MAX_BATCH_ITEMS) {
+					return json(res, 400, { error: "A batch can contain at most " + MAX_BATCH_ITEMS + " images." });
+				}
+				if ((mode === "upload" || mode === "both") && !canUpload()) {
+					return json(res, 400, { error: "Uploading isn't set up." });
+				}
+				let expectedBytes = 0;
+				const items = [];
+				for (const item of manifest) {
+					const w = Number(item.w);
+					const h = Number(item.h);
+					const name = safeFileName(item.name);
+					const dimensionError = validateDimensions(w, h);
+					if (dimensionError) return json(res, 400, { error: name + ": " + dimensionError });
+					expectedBytes += w * h * 4;
+					items.push({ w, h, name });
+				}
+				if (expectedBytes > MAX_REQUEST_BYTES) {
+					return json(res, 413, { error: "Batch pixel data exceeds the " + Math.floor(MAX_REQUEST_BYTES / 1024 / 1024) + " MiB request limit." });
+				}
+				const body = await readBody(req);
+				if (body.length !== expectedBytes) {
+					return json(res, 400, { error: "Batch pixel data does not match its manifest." });
+				}
+				const results = [];
+				let offset = 0;
+				const dir = sub ? path.join(saveDir(), sub) : saveDir();
+				if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+				for (const item of items) {
+					const { w, h, name } = item;
+					const size = w * h * 4;
+					const rgba = body.slice(offset, offset + size);
+					offset += size;
+					const png = encodePng(rgba, w, h);
+					let savedPath = null;
+					let imageId = null;
+					if (mode === "save" || mode === "both") {
+						const outPath = uniquePngPath(dir, name);
+						fs.writeFileSync(outPath, png);
+						savedPath = outPath;
+						saveCount++;
+						log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
 					}
-					const results = [];
-					let offset = 0;
-					const dir = sub ? path.join(saveDir(), sub) : saveDir();
-					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
-					let folderId = null;
-					for (const item of manifest) {
-						const w = Number(item.w);
-						const h = Number(item.h);
-						const name = safeFileName(item.name);
-						const size = w * h * 4;
-						if (!w || !h || offset + size > body.length) {
-							results.push({ name, error: "Invalid dimensions or truncated data." });
-							offset += size;
+					if (mode === "upload" || mode === "both") {
+						try {
+							imageId = await uploadImage(cfg, name, png);
+							uploadCount++;
+							log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", imageId));
+						} catch (upErr) {
+							results.push({ name, savedPath, error: upErr.message || String(upErr) });
 							continue;
 						}
-						const rgba = body.slice(offset, offset + size);
-						offset += size;
-						const png = encodePng(rgba, w, h);
-						let savedPath = null;
-						let imageId = null;
-						if (mode === "save" || mode === "both") {
-							const outPath = uniquePngPath(dir, name);
-							fs.writeFileSync(outPath, png);
-							savedPath = outPath;
-							saveCount++;
-							log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
-						}
-						if ((mode === "upload" || mode === "both") && canUpload()) {
-							try {
-								imageId = await uploadImage(cfg, name, png);
-								uploadCount++;
-								log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", imageId));
-							} catch (upErr) {
-								results.push({ name, savedPath, error: upErr.message || String(upErr) });
-								continue;
-							}
-						}
-						results.push({ name, savedPath, imageId });
 					}
-					if (sub) revealFile(dir);
-					return json(res, 200, { results });
-				} catch (err) {
-					return json(res, 502, { error: err.message || String(err) });
+					results.push({ name, savedPath, imageId });
 				}
+				return json(res, 200, { results });
+			} catch (err) {
+				return json(res, err && err.statusCode ? err.statusCode : 400, { error: err.message || String(err) });
 			}
-			json(res, 404, { error: "Not found" });
+		}
+		json(res, 404, { error: "Not found" });
 	});
 
 	server.listen(PORT, HOST, () => {
@@ -966,10 +1058,7 @@ function startServer() {
 
 // ---------- entry ----------
 
-process.on("SIGINT", quit);
-process.on("SIGTERM", quit);
-
-(async function main() {
+async function main() {
 	interactive = !!(process.stdin.isTTY && process.stdout.isTTY);
 	cfg = loadConfig();
 
@@ -990,4 +1079,31 @@ process.on("SIGTERM", quit);
 
 	startServer();
 	attachMenu();
-})();
+}
+
+if (require.main === module) {
+	process.on("SIGINT", quit);
+	process.on("SIGTERM", quit);
+	main().catch((err) => {
+		console.error("PixelForge Uploader failed to start:", err);
+		process.exit(1);
+	});
+}
+
+module.exports = {
+	MAX_BATCH_ITEMS,
+	MAX_IMAGE_DIMENSION,
+	MAX_REQUEST_BYTES,
+	MIN_IMAGE_DIMENSION,
+	PACKAGE_VERSION,
+	PROTOCOL_VERSION,
+	ROBLOX_REQUEST_TIMEOUT_MS,
+	decodeTextHeader,
+	encodePng,
+	readBody,
+	robloxRequestRetry,
+	safeFileName,
+	safeSubdir,
+	uniquePngPath,
+	validateDimensions,
+};

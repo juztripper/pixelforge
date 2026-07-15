@@ -546,6 +546,8 @@ function buildHeader(ctx)
 			pill.setState("success", "Uploader ready")
 		elseif helper and helper.running then
 			pill.setState("info", "Save-only mode")
+		elseif helper and helper.compatible == false then
+			pill.setState("warning", "Update uploader")
 		else
 			pill.setState("warning", "Uploader offline")
 		end

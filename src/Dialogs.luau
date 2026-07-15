@@ -468,6 +468,8 @@ local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStat
 			setStatus("success", "Uploader ready: saving and Roblox uploading are available.")
 		elseif status.running then
 			setStatus("info", "Uploader running in Save-only mode. PNGs can be saved" .. (if status.saveDir then " to " .. status.saveDir else "") .. ". Set up uploading from its terminal menu whenever you want.")
+		elseif status.compatible == false and status.error then
+			setStatus("warning", status.error)
 		else
 			setStatus("warning", "Not running yet. Run the command above, then click Check connection.")
 		end
