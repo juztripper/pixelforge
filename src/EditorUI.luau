@@ -31,6 +31,10 @@ local HEADER_H = 34
 local PREVIEW_H = 360
 local TWO_COLUMN_MIN_W = 680
 local PREVIEW_COLUMN_W = 430
+-- Studio cannot create a blank EditableImage at 4K, and the dock never needs
+-- that many pixels to show a roughly 430 px preview. Keep an independent
+-- high-quality display surface while originalBuffer retains exact export pixels.
+local DISPLAY_PREVIEW_MAX = 1024
 
 -- Builders are split out of create() so no single function approaches Luau's
 -- 200-register limit; declared up front, defined below create().
@@ -242,13 +246,14 @@ function EditorUI.create(deps)
 	editor.applyEdits = applyEdits
 
 	local function renderFullResAndSwap()
-		local src = state.originalBuffer
+		local src = state.displayBuffer
 		local img = state.fullEditableImage
 		if not src or not img then
 			return
 		end
-		local w, h = state.originalWidth, state.originalHeight
-		local final = renderEdits(src, w, h, 1)
+		local w, h = state.displayWidth, state.displayHeight
+		local scale = if state.originalWidth > 0 then w / state.originalWidth else 1
+		local final = renderEdits(src, w, h, scale)
 		pcall(function()
 			img:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), final)
 		end)
@@ -265,7 +270,7 @@ function EditorUI.create(deps)
 	editor.renderFullResAndSwap = renderFullResAndSwap
 
 	local function scheduleFullResRender()
-		if not state.originalBuffer or not state.fullEditableImage then
+		if not state.originalBuffer or not state.displayBuffer or not state.fullEditableImage then
 			return
 		end
 		local token = {}
@@ -402,11 +407,22 @@ function EditorUI.create(deps)
 		state.previewBuffer =
 			CaptureMath.resizeAndCrop(shot.buffer, shot.width, shot.height, 0, 0, shot.width, shot.height, pw, ph)
 
+		local dw, dh = shot.width, shot.height
+		local displayMaxDim = math.max(dw, dh)
+		if displayMaxDim > DISPLAY_PREVIEW_MAX then
+			local s = DISPLAY_PREVIEW_MAX / displayMaxDim
+			dw = math.max(1, math.floor(dw * s + 0.5))
+			dh = math.max(1, math.floor(dh * s + 0.5))
+		end
+		state.displayWidth, state.displayHeight = dw, dh
+		state.displayBuffer =
+			CaptureMath.resizeAndCrop(shot.buffer, shot.width, shot.height, 0, 0, shot.width, shot.height, dw, dh)
+
 		local imgOk = pcall(function()
 			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(pw, ph) })
 			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(pw, ph), state.previewBuffer)
-			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(shot.width, shot.height) })
-			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(shot.width, shot.height), shot.buffer)
+			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(dw, dh) })
+			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(dw, dh), state.displayBuffer)
 		end)
 		if not imgOk then
 			ctx.setDockStatus("Could not rebuild the preview image.", true)

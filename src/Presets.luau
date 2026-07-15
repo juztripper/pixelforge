@@ -8,6 +8,24 @@
 
 local Presets = {}
 
+-- One output-size contract for every entry point (HUD typing, saved presets,
+-- workflow snapshots, and preset apply). Keep this centralized so imported or
+-- legacy data cannot bypass the UI's bounds.
+Presets.MIN_OUTPUT_SIZE = 16
+Presets.MAX_OUTPUT_SIZE = 4096
+
+function Presets.clampOutputDimension(value: any, default: number?): number
+	local n = tonumber(value)
+	if not n or n ~= n then
+		n = tonumber(default) or 256
+	end
+	return math.clamp(
+		math.floor(n + 0.5),
+		Presets.MIN_OUTPUT_SIZE,
+		Presets.MAX_OUTPUT_SIZE
+	)
+end
+
 export type PresetValues = {
 	iconWidth: number,
 	iconHeight: number,
@@ -91,8 +109,8 @@ function Presets.fromState(name: string, state: any): Preset
 	return {
 		name = name,
 		values = {
-			iconWidth = state.iconWidth,
-			iconHeight = state.iconHeight,
+			iconWidth = Presets.clampOutputDimension(state.iconWidth, 256),
+			iconHeight = Presets.clampOutputDimension(state.iconHeight, 256),
 			aspectRatio = state.aspectRatio,
 			fov = state.fov,
 			orbitYaw = state.orbitYaw,
@@ -163,8 +181,8 @@ function Presets.sanitize(raw: any): Preset?
 	return {
 		name = raw.name,
 		values = {
-			iconWidth = num(v.iconWidth, 256),
-			iconHeight = num(v.iconHeight, 256),
+			iconWidth = Presets.clampOutputDimension(v.iconWidth, 256),
+			iconHeight = Presets.clampOutputDimension(v.iconHeight, 256),
 			aspectRatio = str(v.aspectRatio, "1:1"),
 			fov = num(v.fov, 50),
 			orbitYaw = num(v.orbitYaw, 0),
@@ -274,8 +292,8 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 		name = name,
 		scene = true,
 		values = {
-			iconWidth = state.iconWidth,
-			iconHeight = state.iconHeight,
+			iconWidth = Presets.clampOutputDimension(state.iconWidth, 256),
+			iconHeight = Presets.clampOutputDimension(state.iconHeight, 256),
 			aspectRatio = state.aspectRatio,
 			fov = camFov,
 			cam = { camCFrame:GetComponents() },
@@ -342,8 +360,8 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 		name = raw.name,
 		scene = true,
 		values = {
-			iconWidth = num(v.iconWidth, 256),
-			iconHeight = num(v.iconHeight, 256),
+			iconWidth = Presets.clampOutputDimension(v.iconWidth, 256),
+			iconHeight = Presets.clampOutputDimension(v.iconHeight, 256),
 			aspectRatio = str(v.aspectRatio, "1:1"),
 			fov = num(v.fov, 70),
 			cam = cam,

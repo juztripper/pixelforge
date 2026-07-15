@@ -13,11 +13,27 @@
 -- can't feedback-loop.
 
 local Theme = require(script.Parent.Theme)
+local Presets = require(script.Parent.Presets)
 
 local HudActionBar = {}
 
 local BAR_H = 38
-local SIZE_OPTIONS = { 128, 256, 512, 1024 }
+local BAR_BOTTOM = 10
+local BAR_STATUS_GAP = 8
+local BAR_SIDE_MARGIN = 16
+local BAR_REFERENCE_HEIGHT = 900
+local BAR_MIN_SCALE = 0.82
+local BAR_MAX_SCALE = 1.45
+local BAR_MIN_FIT_SCALE = 0.6
+local BAR_RESERVE = 60
+local SIZE_PRESETS = {
+	{ width = 128, height = 128, label = "128 × 128" },
+	{ width = 256, height = 256, label = "256 × 256" },
+	{ width = 512, height = 512, label = "512 × 512" },
+	{ width = 1024, height = 1024, label = "1024 × 1024" },
+	{ width = 1920, height = 1080, label = "1920 × 1080 (HD)" },
+	{ width = 3840, height = 2160, label = "3840 × 2160 (4K)" },
+}
 
 function HudActionBar.build(ctx)
 	local ui = ctx.ui
@@ -56,6 +72,8 @@ function HudActionBar.build(ctx)
 	ui.applyFont(statusLabel, Enum.FontWeight.SemiBold)
 	ui.corner(statusLabel, 3)
 	statusLabel.Parent = ctx.root
+	local statusScale = Instance.new("UIScale")
+	statusScale.Parent = statusLabel
 	do
 		local pad = Instance.new("UIPadding")
 		pad.PaddingLeft = UDim.new(0, 8)
@@ -143,7 +161,7 @@ function HudActionBar.build(ctx)
 	local aspectLocked = true
 
 	local function clampSize(n: number): number
-		return math.clamp(math.floor(n + 0.5), 16, 2048)
+		return Presets.clampOutputDimension(n, 256)
 	end
 
 	local wBox, hBox
@@ -166,7 +184,7 @@ function HudActionBar.build(ctx)
 	end
 
 	wBox = ui.makeNumberBox(state.iconWidth, bar, {
-		width = 46, min = 16, max = 2048,
+		width = 46, min = Presets.MIN_OUTPUT_SIZE, max = Presets.MAX_OUTPUT_SIZE,
 		onCommit = function(n) commitSize("w", n) end,
 	})
 	wBox.box.LayoutOrder = nextOrder()
@@ -175,7 +193,7 @@ function HudActionBar.build(ctx)
 	xLabel.TextXAlignment = Enum.TextXAlignment.Center
 	xLabel.LayoutOrder = nextOrder()
 	hBox = ui.makeNumberBox(state.iconHeight, bar, {
-		width = 46, min = 16, max = 2048,
+		width = 46, min = Presets.MIN_OUTPUT_SIZE, max = Presets.MAX_OUTPUT_SIZE,
 		onCommit = function(n) commitSize("h", n) end,
 	})
 	hBox.box.LayoutOrder = nextOrder()
@@ -216,27 +234,21 @@ function HudActionBar.build(ctx)
 	sizeBtn.LayoutOrder = nextOrder()
 	sizeBtn.MouseButton1Click:Connect(function()
 		local entries = {}
-		for _, s in SIZE_OPTIONS do
+		for _, preset in SIZE_PRESETS do
 			table.insert(entries, {
-				label = tostring(s) .. " px",
-				checked = math.max(state.iconWidth, state.iconHeight) == s,
+				label = preset.label,
+				checked = state.iconWidth == preset.width and state.iconHeight == preset.height,
 				onClick = function()
-					local ar = state.iconWidth / state.iconHeight
-					if ar >= 1 then
-						state.iconWidth = s
-						state.iconHeight = clampSize(s / ar)
-					else
-						state.iconHeight = s
-						state.iconWidth = clampSize(s * ar)
-					end
+					state.iconWidth = preset.width
+					state.iconHeight = preset.height
 					ctx.reaspectRect()
 					api.syncSizeBoxes()
 				end,
 			})
 		end
-		ui.openMenu(sizeBtn, entries, 110)
+		ui.openMenu(sizeBtn, entries, 170)
 	end)
-	ui.addTooltip(sizeBtn, "Output resolution (long side). The short side follows the frame's ratio.", "above")
+	ui.addTooltip(sizeBtn, "Choose an output resolution preset, or type a custom size up to 4096 px per side.", "above")
 
 	divider()
 
@@ -316,6 +328,8 @@ function HudActionBar.build(ctx)
 	ui.corner(flyout, 4)
 	ui.themedStroke(flyout, "border")
 	flyout.Parent = ctx.root
+	local flyoutScale = Instance.new("UIScale")
+	flyoutScale.Parent = flyout
 	ui.padding(flyout, 10, 8, 10, 8)
 	ui.vlist(flyout, 2)
 
@@ -532,29 +546,56 @@ function HudActionBar.build(ctx)
 
 	-- Called every frame from the HUD layout pass.
 	function api.layout(vp: Vector2)
-		bar.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, vp.Y - 10)
-		local w = bar.AbsoluteSize.X / math.max(barScale.Scale, 0.01)
-		local scale = 1
-		if w > 0 and vp.X - 16 < w then
-			scale = math.max(0.6, (vp.X - 16) / w)
-		end
+		-- Viewport height is the best proxy for perceived control size: width
+		-- alone makes ultrawide displays enormous, while a fixed pixel size is
+		-- illegible on dense 1440p/4K viewports. The square-root response keeps
+		-- both ends gentle; width caps it on narrow views down to a readability
+		-- floor, preserving the existing emergency behavior for tiny docks.
+		local currentScale = math.max(barScale.Scale, 0.01)
+		local unscaledW = bar.AbsoluteSize.X / currentScale
+		local desiredScale = math.clamp(
+			math.sqrt(math.max(vp.Y, 1) / BAR_REFERENCE_HEIGHT),
+			BAR_MIN_SCALE,
+			BAR_MAX_SCALE
+		)
+		local fitScale = if unscaledW > 0
+			then math.max(BAR_MIN_FIT_SCALE, (vp.X - BAR_SIDE_MARGIN) / unscaledW)
+			else desiredScale
+		local scale = math.min(desiredScale, fitScale)
 		if math.abs(barScale.Scale - scale) > 0.01 then
 			barScale.Scale = scale
 		end
-		statusLabel.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, vp.Y - 10 - BAR_H - 8)
+		statusScale.Scale = scale
+		flyoutScale.Scale = scale
+
+		local bottom = BAR_BOTTOM * scale
+		bar.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, math.floor(vp.Y - bottom + 0.5))
+		statusLabel.Position = UDim2.new(
+			0,
+			math.floor(vp.X / 2 + 0.5),
+			0,
+			math.floor(vp.Y - bottom - (BAR_H + BAR_STATUS_GAP) * scale + 0.5)
+		)
 		if flyout.Visible then
 			local barPos = bar.AbsolutePosition - ctx.root.AbsolutePosition
 			local tunePos = tuneBtn.AbsolutePosition - ctx.root.AbsolutePosition
 			local flyoutW = flyout.AbsoluteSize.X
+			local edge = 4 * scale
 			flyout.Position = UDim2.fromOffset(
 				math.clamp(
 					tunePos.X + (tuneBtn.AbsoluteSize.X - flyoutW) / 2,
-					4,
-					math.max(4, vp.X - flyoutW - 4)
+					edge,
+					math.max(edge, vp.X - flyoutW - edge)
 				),
-				math.max(4, barPos.Y - flyout.AbsoluteSize.Y - 8)
+				math.max(edge, barPos.Y - flyout.AbsoluteSize.Y - BAR_STATUS_GAP * scale)
 			)
 		end
+	end
+
+	-- CaptureHUD uses this to keep the frame's working area above the scaled
+	-- controls. At scale 1 this preserves the historical 60 px reserve.
+	function api.reserveHeight(): number
+		return math.ceil(BAR_RESERVE * barScale.Scale)
 	end
 
 	-- Batch Export borrows the viewport frame/gestures but owns its actions in

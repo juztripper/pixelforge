@@ -111,28 +111,47 @@ end
 --
 -- Recovering F by a plain `colorBuf / alpha` only works if colorBuf's background
 -- is mathematically pure black. It is NOT: the graded pass runs under the user's
--- tonemapper + exposure, which lift "black" to a dark-grey pedestal (~15-25).
--- Dividing that pedestal by a small edge alpha explodes it to white -- the white
--- halo bug. So we measure the pedestal (`bg`, averaged from the frame corners,
--- which the centred framing guarantees are pure background) and do the proper
--- background-subtracting unmix:
+-- tonemapper + exposure, which can lift and tint "black". Dividing that pedestal
+-- by a small edge alpha explodes it into a bright coloured fringe.
+--
+-- `backgroundBuf`, when supplied, is a graded clean plate captured with the
+-- subject hidden but the user's Atmosphere, colour grading, tonemapper, lights,
+-- and exposure unchanged. It gives the exact background colour at EVERY pixel,
+-- including view-dependent Atmosphere gradients that a four-corner average can
+-- never represent. We can therefore do the proper background-subtracting unmix:
 --   F = (colorBuf - (1 - alpha) * bg) / alpha
--- The pedestal cancels, so edge pixels resolve to the model's real colour and
--- the halo disappears. (Also corrects edges when an Atmosphere makes the colour
--- pass background non-black.)
+-- The local background cancels, so edge pixels resolve to the subject's graded
+-- colour without inheriting a blue/coloured stroke from the scene. If no clean
+-- plate is supplied (legacy/pure callers), the old four-corner average remains
+-- as a conservative fallback.
+--
+-- The clean plate also lets us retain graded post effects which extend beyond
+-- the linear subject silhouette (Bloom, blur, sun rays). For live capture only,
+-- we union the Retro matte with the smallest graded-difference alpha available
+-- from 8-bit RGB: max(abs(colour - localBackground)) / 255. Differences of two
+-- bytes or less are treated as capture noise. A wholly outside glow pixel then
+-- survives with enough alpha to encode its graded difference; legacy callers
+-- without a clean plate keep the original Retro-only alpha behaviour.
+--
+-- `outBuf` is optional and may alias `colorBuf`; each source pixel is read before
+-- its output pixel is written. Capture uses that alias to pay for the clean plate
+-- without increasing the peak number of full-resolution buffers.
 function CaptureMath.reverseBlend(
 	whiteBuf: buffer,
 	blackBuf: buffer,
 	colorBuf: buffer,
 	width: number,
-	height: number
+	height: number,
+	backgroundBuf: buffer?,
+	outBuf: buffer?
 ): buffer
 	local n = width * height
-	local out = buffer.create(n * 4)
+	local out = outBuf or buffer.create(n * 4)
 
-	-- Sample the colour pass's background pedestal from the four corner patches.
+	-- Legacy fallback: sample one global pedestal from the four corner patches.
+	-- The live capture path always supplies a per-pixel graded clean plate.
 	local bgR, bgG, bgB, bgN = 0, 0, 0, 0
-	do
+	if not backgroundBuf then
 		local PATCH, MARGIN = 8, 2
 		local function patch(x0: number, y0: number)
 			for y = math.max(0, y0), math.min(height - 1, y0 + PATCH - 1) do
@@ -172,13 +191,37 @@ function CaptureMath.reverseBlend(
 		local aR = 1 - (wR - bR) / 255
 		local aG = 1 - (wG - bG) / 255
 		local aB = 1 - (wB - bB) / 255
-		local alpha = math.max(aR, aG, aB)
-		if alpha < 0 then alpha = 0 elseif alpha > 1 then alpha = 1 end
-		if alpha <= SNAP_LO then
-			alpha = 0
-		elseif alpha >= SNAP_HI then
-			alpha = 1
+		local matteAlpha = math.max(aR, aG, aB)
+		if matteAlpha < 0 then matteAlpha = 0 elseif matteAlpha > 1 then matteAlpha = 1 end
+		if matteAlpha <= SNAP_LO then
+			matteAlpha = 0
+		elseif matteAlpha >= SNAP_HI then
+			matteAlpha = 1
 		end
+
+		-- With a clean plate, read BOTH sources before any aliased output write.
+		local localBgR, localBgG, localBgB = pedR, pedG, pedB
+		local colorR: number? = nil
+		local colorG: number? = nil
+		local colorB: number? = nil
+		local effectAlpha = 0
+		if backgroundBuf then
+			localBgR = buffer.readu8(backgroundBuf, o + 0)
+			localBgG = buffer.readu8(backgroundBuf, o + 1)
+			localBgB = buffer.readu8(backgroundBuf, o + 2)
+			colorR = buffer.readu8(colorBuf, o + 0)
+			colorG = buffer.readu8(colorBuf, o + 1)
+			colorB = buffer.readu8(colorBuf, o + 2)
+			local maxDifference = math.max(
+				math.abs((colorR :: number) - localBgR),
+				math.abs((colorG :: number) - localBgG),
+				math.abs((colorB :: number) - localBgB)
+			)
+			if maxDifference > 2 then
+				effectAlpha = maxDifference / 255
+			end
+		end
+		local alpha = math.max(matteAlpha, effectAlpha)
 
 		if alpha <= 0 then
 			buffer.writeu8(out, o + 0, 0)
@@ -186,11 +229,15 @@ function CaptureMath.reverseBlend(
 			buffer.writeu8(out, o + 2, 0)
 			buffer.writeu8(out, o + 3, 0)
 		else
-			-- Background-subtracting unmix: F = (colour - (1-a)*pedestal) / a.
+			-- Background-subtracting unmix. The scalar pedestal exists only for
+			-- legacy callers; clean-plate values were read before any aliased write.
 			local oneMinusA = 1 - alpha
-			local cr = (buffer.readu8(colorBuf, o + 0) - oneMinusA * pedR) / alpha
-			local cg = (buffer.readu8(colorBuf, o + 1) - oneMinusA * pedG) / alpha
-			local cb = (buffer.readu8(colorBuf, o + 2) - oneMinusA * pedB) / alpha
+			if not colorR then colorR = buffer.readu8(colorBuf, o + 0) end
+			if not colorG then colorG = buffer.readu8(colorBuf, o + 1) end
+			if not colorB then colorB = buffer.readu8(colorBuf, o + 2) end
+			local cr = ((colorR :: number) - oneMinusA * localBgR) / alpha
+			local cg = ((colorG :: number) - oneMinusA * localBgG) / alpha
+			local cb = ((colorB :: number) - oneMinusA * localBgB) / alpha
 			buffer.writeu8(out, o + 0, math.clamp(math.floor(cr + 0.5), 0, 255))
 			buffer.writeu8(out, o + 1, math.clamp(math.floor(cg + 0.5), 0, 255))
 			buffer.writeu8(out, o + 2, math.clamp(math.floor(cb + 0.5), 0, 255))
@@ -201,7 +248,7 @@ function CaptureMath.reverseBlend(
 end
 
 -- Alpha bleed (a.k.a. edge padding / dilation): fill the RGB of EVERY
--- transparent pixel with the color of the nearest opaque pixel, leaving the
+-- transparent pixel with the color of a nearby reliable visible pixel, leaving the
 -- alpha channel untouched. reverseBlend zeroes transparent pixels to black;
 -- when Roblox renders the uploaded icon at any smaller size it builds mipmaps
 -- by averaging neighboring texels WITHOUT weighting by alpha, so that black
@@ -216,10 +263,17 @@ end
 -- any fixed-width edge, so a shallow bleed leaves the halo intact.
 --
 -- Implementation: a two-sweep approximate-Euclidean flood (dead reckoning).
--- Every pixel tracks the coordinate of the nearest opaque "seed" found so far.
+-- Every pixel tracks the coordinate of the best nearby visible "seed" found so
+-- far. Seed distance includes a small reliability penalty for low-alpha pixels:
+-- reverse-unmixing necessarily magnifies one-byte screenshot quantisation as
+-- alpha approaches zero, so letting an alpha=1 fringe seed an entire transparent
+-- region can turn that harmless subpixel noise into a coloured mipmap stroke.
+-- A more-opaque seed up to roughly four pixels farther away wins instead; an
+-- isolated translucent particle still seeds its own neighbourhood once no
+-- reliable surface is nearby. Visible pixels and every alpha value stay intact.
 -- A forward raster sweep propagates seeds from already-visited neighbors
 -- (W, NW, N, NE); a backward sweep propagates from the other four (E, SE, S, SW).
--- After both sweeps each transparent pixel knows a near-nearest opaque pixel and
+-- After both sweeps each transparent pixel knows a near-best visible seed and
 -- copies its RGB. O(width*height) total, so it stays cheap even at 1024². Mutates
 -- `buf` in place and returns it. Fully opaque buffers (Solid / scene mode) have
 -- every pixel as a seed, so nothing is filled and the output equals the input.
@@ -228,39 +282,51 @@ function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number): buf
 	if n == 0 then return buf end
 
 	local INF = 1e30
-	local sx = buffer.create(n * 4) -- nearest seed x (f32, holds exact integers)
-	local sy = buffer.create(n * 4) -- nearest seed y
-	local dist = buffer.create(n * 4) -- squared distance to that seed
+	local NO_SEED = 0xFFFFFFFF
+	local RELIABILITY_RADIUS_SQ = 16 -- low-alpha seed yields to a solid seed within ~4px
+	-- A packed u32 seed index replaces separate x/y coordinate planes. Deriving
+	-- x/y in relax saves four bytes per pixel (64 MiB at 4096 squared).
+	local seedIndex = buffer.create(n * 4) -- nearest seed's y*width+x (u32)
+	local dist = buffer.create(n * 4) -- squared distance + seed reliability cost
+	-- Lookup avoids repeating the divide/multiply cost in every neighbour relax.
+	local seedCosts = table.create(256, 0)
+	for alphaByte = 0, 255 do
+		local weakness = 1 - alphaByte / 255
+		seedCosts[alphaByte] = weakness * weakness * RELIABILITY_RADIUS_SQ
+	end
 
 	local anySeed = false
 	for y = 0, height - 1 do
 		local row = y * width
 		for x = 0, width - 1 do
 			local i = row + x
-			if buffer.readu8(buf, i * 4 + 3) > 0 then
-				buffer.writef32(sx, i * 4, x)
-				buffer.writef32(sy, i * 4, y)
-				buffer.writef32(dist, i * 4, 0)
+			local alphaByte = buffer.readu8(buf, i * 4 + 3)
+			if alphaByte > 0 then
+				buffer.writeu32(seedIndex, i * 4, i)
+				buffer.writef32(dist, i * 4, seedCosts[alphaByte])
 				anySeed = true
 			else
+				buffer.writeu32(seedIndex, i * 4, NO_SEED)
 				buffer.writef32(dist, i * 4, INF)
 			end
 		end
 	end
-	if not anySeed then return buf end -- nothing opaque to bleed from
+	if not anySeed then return buf end -- nothing visible to bleed from
 
 	-- Adopt neighbor `ni`'s seed for pixel `i` if it is nearer than i's current.
 	local function relax(i: number, x: number, y: number, ni: number)
 		if buffer.readf32(dist, ni * 4) >= INF then return end
-		local nsx = buffer.readf32(sx, ni * 4)
-		local nsy = buffer.readf32(sy, ni * 4)
+		local candidateSeed = buffer.readu32(seedIndex, ni * 4)
+		if candidateSeed == NO_SEED then return end
+		local nsx = candidateSeed % width
+		local nsy = math.floor(candidateSeed / width)
 		local ddx = x - nsx
 		local ddy = y - nsy
-		local cand = ddx * ddx + ddy * ddy
+		local seedAlpha = buffer.readu8(buf, candidateSeed * 4 + 3)
+		local cand = ddx * ddx + ddy * ddy + seedCosts[seedAlpha]
 		if cand < buffer.readf32(dist, i * 4) then
 			buffer.writef32(dist, i * 4, cand)
-			buffer.writef32(sx, i * 4, nsx)
-			buffer.writef32(sy, i * 4, nsy)
+			buffer.writeu32(seedIndex, i * 4, candidateSeed)
 		end
 	end
 
@@ -304,9 +370,8 @@ function CaptureMath.bleedAlpha(buf: buffer, width: number, height: number): buf
 	for i = 0, n - 1 do
 		local off = i * 4
 		if buffer.readu8(buf, off + 3) == 0 and buffer.readf32(dist, off) < INF then
-			local seedX = math.floor(buffer.readf32(sx, off))
-			local seedY = math.floor(buffer.readf32(sy, off))
-			local soff = (seedY * width + seedX) * 4
+			local sourceIndex = buffer.readu32(seedIndex, off)
+			local soff = sourceIndex * 4
 			buffer.writeu8(buf, off + 0, buffer.readu8(buf, soff + 0))
 			buffer.writeu8(buf, off + 1, buffer.readu8(buf, soff + 1))
 			buffer.writeu8(buf, off + 2, buffer.readu8(buf, soff + 2))

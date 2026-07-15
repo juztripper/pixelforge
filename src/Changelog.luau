@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.0.1"
+Changelog.VERSION = "2.1.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,15 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.1.0",
+		date = "2026-07-15",
+		changes = {
+			"True-resolution capture now scales beyond the physical monitor: HD and 4K presets are built in, custom outputs support up to 4096 px per side, and PixelForge temporarily uses Studio's exact-resolution desktop emulation only when the requested crop needs more source pixels — then restores the user's previous emulator setup.",
+			"The viewport action bar now scales gently with screen height while still fitting narrow Studio windows, so controls stay comfortable on small displays and readable on large or high-density monitors.",
+			"Transparent edges now subtract a graded clean plate at every pixel and prefer reliable silhouette colors during alpha bleed, removing blue or tinted border artifacts while preserving the Atmosphere, Bloom, depth of field, blur, SunRays, color grading, exposure, and lighting seen in Studio.",
+		},
+	},
 	{
 		version = "2.0.1",
 		date = "2026-07-15",

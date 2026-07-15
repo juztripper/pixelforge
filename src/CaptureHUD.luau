@@ -152,7 +152,9 @@ function CaptureHUD.create(deps)
 		if not r.initialized then
 			-- First open: centered, 60% of the working area, at the icon aspect.
 			local availW = vp.X - 2 * EDGE_MARGIN
-			local reserve = if ctx.batchMode then 0 else BAR_RESERVE
+			local reserve = if ctx.batchMode then 0
+				elseif ctx.bar then ctx.bar.reserveHeight()
+				else BAR_RESERVE
 			local availH = vp.Y - 2 * EDGE_MARGIN - reserve
 			local ar = state.iconWidth / state.iconHeight
 			local w = availW * 0.6
@@ -166,7 +168,9 @@ function CaptureHUD.create(deps)
 			r.initialized = true
 		end
 		local maxW = math.max(32, vp.X - 2 * EDGE_MARGIN)
-		local reserve = if ctx.batchMode then 0 else BAR_RESERVE
+		local reserve = if ctx.batchMode then 0
+			elseif ctx.bar then ctx.bar.reserveHeight()
+			else BAR_RESERVE
 		local maxH = math.max(32, vp.Y - 2 * EDGE_MARGIN - reserve)
 		-- Keep the stored truth inside the current working area. An oversized
 		-- hidden truth makes a handle seem stuck while its edge is offscreen.
@@ -599,9 +603,13 @@ function CaptureHUD.create(deps)
 	-- Per-frame layout
 
 	local function layout()
-		local x, y, w, h = ctx.resolveRect()
 		local vp = viewportSize()
-		if w <= 0 or vp.X <= 0 then return end
+		if vp.X <= 0 then return end
+		-- Scale the bar before resolving the frame so its dynamic reserved strip
+		-- takes effect in this same render step rather than one frame later.
+		if ctx.bar then ctx.bar.layout(vp) end
+		local x, y, w, h = ctx.resolveRect()
+		if w <= 0 then return end
 		ctx.lastRectPx = { x = x, y = y, w = w, h = h }
 
 		local framed = (not isScene()) and rig.getFrameInfo() ~= nil
@@ -676,7 +684,6 @@ function CaptureHUD.create(deps)
 		local forceIntro = os.clock() < ctx.hintForcedUntil
 		hintLabel.Visible = not ctx.busy and (forceIntro or not overlapsHint)
 
-		if ctx.bar then ctx.bar.layout(vp) end
 	end
 
 	function ctx.ratioText(w: number, h: number): string

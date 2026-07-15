@@ -2,6 +2,7 @@
 -- finite, validated list of immutable capture jobs before Studio is touched.
 
 local CollectionService = game:GetService("CollectionService")
+local Presets = require(script.Parent.Presets)
 
 local WorkflowCompiler = {}
 
@@ -305,8 +306,12 @@ function WorkflowCompiler.compile(Schema: any, workflow: any, sources: { Instanc
 					nameOwners[nameKey] = { source = source, group = group }
 				end
 				local values = Schema.deepCopy(preset.values)
-				local width = math.max(1, math.floor(tonumber(values.iconWidth) or 256))
-				local height = math.max(1, math.floor(tonumber(values.iconHeight) or 256))
+				local width = Presets.clampOutputDimension(values.iconWidth, 256)
+				local height = Presets.clampOutputDimension(values.iconHeight, 256)
+				-- Jobs own an immutable, sanitized preset snapshot; keep the values
+				-- consumed by capture identical to the dimensions used for preflight.
+				values.iconWidth = width
+				values.iconHeight = height
 				plan.totalBytes += width * height * 4
 				local trace = {
 					"Target condition: " .. targetReason,
