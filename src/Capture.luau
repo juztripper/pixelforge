@@ -323,14 +323,23 @@ end
 -- just behind the subject (see captureTarget) so in-scene props behind it are
 -- erased too -- the job the old near backdrop did by physically occluding.
 --
--- A huge SmoothPlastic plane is still parked ~90k studs down the view axis as a
--- belt-and-suspenders surface to catch the fog colour. It is far enough that its
--- GI light-bounce onto the subject is negligible (the whole reason the old near
--- backdrop failed); fog renders it as flat colour regardless of distance.
+-- A backstop plane is parked deep down the view axis as a belt-and-suspenders
+-- surface to catch the fog colour (fog paints it flat regardless of depth).
+-- Nothing about it is magic: its depth scales with the fog cutoff, clamped far
+-- enough away that inverse-square makes its GI light-bounce onto the subject
+-- negligible (the whole reason the old near backdrop failed) yet safely inside
+-- the engine's ~100k-stud far plane; its size is the view-frustum cross-section
+-- at that depth with a wide margin; and it is skewed slightly off the world
+-- axes, because an exactly axis-aligned mega-part at extreme depth can drop out
+-- to distance-culling/precision quirks (the margin swallows the skew).
 -- `setColor` swaps the background between black and white for the matte passes
 -- with zero light change on the model.
-local FOG_DIST = 90000
-local FOG_PLANE_SCALE = 1e9
+local BACKSTOP_MIN_DEPTH = 20000
+local BACKSTOP_MAX_DEPTH = 80000
+local BACKSTOP_MARGIN = 4
+-- Pitch tips the face normal off the world axes; roll de-aligns the edges. Both
+-- are invisible behind the fog and tiny next to BACKSTOP_MARGIN.
+local BACKSTOP_SKEW = CFrame.Angles(math.rad(0.5), 0, math.rad(7))
 
 type FogBackground = {
 	part: Part,
@@ -342,6 +351,20 @@ local function spawnFogBackground(cutoff: number): FogBackground
 	local prevColor = Lighting.FogColor
 	local prevStart = Lighting.FogStart
 	local prevEnd = Lighting.FogEnd
+
+	local cam = Workspace.CurrentCamera :: Camera
+	local camCF = cam.CFrame
+
+	-- Depth scales with the scene, clamped; keep at least 2x the cutoff so the
+	-- backstop itself stays fogged (past MAX the fog-tinted sky covers anyway).
+	local depth = math.max(math.clamp(cutoff * 4, BACKSTOP_MIN_DEPTH, BACKSTOP_MAX_DEPTH), cutoff * 2)
+
+	-- Frustum cross-section at that depth. FieldOfView is vertical; aspect gives
+	-- the horizontal, and the diagonal covers any camera roll.
+	local viewport = cam.ViewportSize
+	local aspect = if viewport.Y > 0 then viewport.X / viewport.Y else 16 / 9
+	local halfV = math.tan(math.rad(cam.FieldOfView) * 0.5)
+	local extent = 2 * BACKSTOP_MARGIN * depth * halfV * math.sqrt(1 + aspect * aspect)
 
 	local part = Instance.new("Part")
 	part.Name = FOG_NAME
@@ -356,18 +379,13 @@ local function spawnFogBackground(cutoff: number): FogBackground
 	part.Color = Color3.new(0, 0, 0)
 	part.Size = Vector3.one
 
+	-- Parts cap at 2048 studs; a Brick SpecialMesh scales past the cap.
 	local mesh = Instance.new("SpecialMesh")
 	mesh.MeshType = Enum.MeshType.Brick
-	mesh.Scale = Vector3.new(FOG_PLANE_SCALE, FOG_PLANE_SCALE, 0)
+	mesh.Scale = Vector3.new(extent, extent, 0)
 	mesh.Parent = part
 
-	-- Park the plane far down the current view axis, facing the camera. The tiny
-	-- angular nudge avoids a render-distance glitch when the plane is exactly
-	-- axis-aligned (same workaround PhotoBooth uses).
-	local cam = Workspace.CurrentCamera
-	local camCF = cam.CFrame
-	local nudge = CFrame.Angles(math.rad(0.01), math.rad(0.01), 0)
-	part.CFrame = CFrame.new((camCF * Vector3.new(0, 0, -FOG_DIST))) * camCF.Rotation * nudge
+	part.CFrame = camCF * CFrame.new(0, 0, -depth) * BACKSTOP_SKEW
 	part.Parent = Workspace
 
 	-- Hard cutoff (Start == End) just behind the subject: everything past it is

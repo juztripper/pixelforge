@@ -371,7 +371,7 @@ function CaptureHUD.create(deps)
 	ctx.beginDrag = beginDrag
 
 	-- Rebase a drag when a modifier flips mid-gesture so the rect/camera never
-	-- jumps (the competitor-proven pattern).
+	-- jumps.
 	local function rebaseDrag()
 		local d = ctx.drag
 		local r = activeRect()
