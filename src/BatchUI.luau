@@ -526,8 +526,8 @@ function BatchUI.create(deps)
 				helperRetry.Visible = true
 			else
 				helperPanel.frame.Visible = true
-				pill.setState("warning", "Offline")
-				helperLabel.Text = "Batch Export needs the PixelForge Uploader running. The rest of setup is ready while you start it."
+				pill.setState("warning", if helper.compatible == false then "Update needed" else "Offline")
+				helperLabel.Text = helper.error or "Batch Export needs the PixelForge Uploader running. The rest of setup is ready while you start it."
 				helperSetup.Visible = true
 				helperRetry.Visible = true
 			end
@@ -1546,7 +1546,7 @@ function BatchUI.create(deps)
 			buildReview(allItems, doSave, doUpload)
 			setStatus(
 				if not helper.running
-					then "Start the PixelForge Uploader to export these reviewed icons."
+					then helper.error or "Start the PixelForge Uploader to export these reviewed icons."
 					else "Set up Roblox uploading in the Uploader, or choose Save locally.",
 				true
 			)
@@ -1597,10 +1597,11 @@ function BatchUI.create(deps)
 				if doSave and not item.skipSave then batchTotal += 1 end
 				if doUpload and not item.skipUpload then batchTotal += 1 end
 			end
-			batchSignal("/batch-start?total=" .. tostring(batchTotal), {
+			local batchHeaders = {
 				["x-pf-total"] = tostring(batchTotal),
-				["x-pf-name"] = s.exportName,
-			})
+			}
+			uploader.addTextHeader(batchHeaders, "x-pf-name", s.exportName)
+			batchSignal("/batch-start?total=" .. tostring(batchTotal), batchHeaders)
 
 			local results = {}
 			-- Destination: an existing Library folder when the user picked one,

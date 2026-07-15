@@ -9,6 +9,8 @@
 --    shot's images must never be aliased there.
 --  * Buffers may be shared by reference with state.originalBuffer because the
 --    edit pipeline treats source buffers as read-only.
+--  * state.displayBuffer/fullEditableImage are capped display-only surfaces;
+--    exact high-resolution pixels remain in state.originalBuffer/the shot.
 --  * The store never auto-evicts: when full, capture is blocked with an
 --    actionable message. Removal is explicit (filmstrip ✕, with the caller
 --    holding the shot for its undo window; destroyShot() finalizes).
@@ -74,8 +76,10 @@ function Session.create(deps)
 		return total
 	end
 
-	function api.isFull(): boolean
-		return #shots >= MAX_SHOTS or api.totalBytes() >= MAX_BYTES
+	function api.isFull(additionalBytes: number?): boolean
+		local incoming = math.max(0, tonumber(additionalBytes) or 0)
+		local total = api.totalBytes()
+		return #shots >= MAX_SHOTS or total >= MAX_BYTES or total + incoming > MAX_BYTES
 	end
 
 	function api.get(id)
@@ -109,7 +113,8 @@ function Session.create(deps)
 	-- shared with state.originalBuffer (read-only downstream); the thumb is the
 	-- shot's own EditableImage built from the preview buffer.
 	function api.pushFromState(state)
-		if api.isFull() then
+		local incomingBytes = if state.originalBuffer then buffer.len(state.originalBuffer) else 0
+		if api.isFull(incomingBytes) then
 			return nil, "Session is full — remove shots from the filmstrip (or Start over) before capturing more."
 		end
 		if not state.originalBuffer then

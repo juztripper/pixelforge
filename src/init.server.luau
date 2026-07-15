@@ -122,6 +122,9 @@ local state = {
 	previewBuffer = nil,
 	previewWidth = 0,
 	previewHeight = 0,
+	displayBuffer = nil,
+	displayWidth = 0,
+	displayHeight = 0,
 	previewEditableImage = nil,
 	fullEditableImage = nil,
 	lastFitTarget = nil,
@@ -456,7 +459,8 @@ editorCallbacks.requestCapture = function()
 		setStatus("Click a model in the viewport (or Explorer) to frame it first.", true)
 		return
 	end
-	if session.isFull() then
+	local requestedBytes = state.iconWidth * state.iconHeight * 4
+	if session.isFull(requestedBytes) then
 		setStatus("Session is full — remove shots from the filmstrip (or Start over) before capturing more.", true)
 		return
 	end
@@ -493,7 +497,7 @@ do
 			if not readiness.running or not readiness.configured then
 				finish()
 				setStatus(if not readiness.running
-					then "Uploader offline. Open Upload settings, run the command, then try again."
+					then readiness.error or "Uploader offline. Open Upload settings, run the command, then try again."
 					else "Uploader is in Save-only mode. Open its settings to add Roblox uploading.", true)
 				if openConfigureUpload then openConfigureUpload() end
 				return
@@ -543,7 +547,7 @@ do
 			local readiness = uploader.getStatus()
 			editorUI.applyUploaderState(readiness)
 			if not readiness.running then
-				setStatus("Uploader offline. Start it to save PNG files, then try again.", true)
+				setStatus(readiness.error or "Uploader offline. Start it to save PNG files, then try again.", true)
 				if openConfigureUpload then openConfigureUpload() end
 				return
 			end
@@ -808,8 +812,8 @@ do
 	local function applyModelPreset(p)
 		local v = p.values
 		applyMode("Selected model", false)
-		state.iconWidth = v.iconWidth
-		state.iconHeight = v.iconHeight
+		state.iconWidth = Presets.clampOutputDimension(v.iconWidth, DEFAULT_ICON_SIZE)
+		state.iconHeight = Presets.clampOutputDimension(v.iconHeight, DEFAULT_ICON_SIZE)
 		state.aspectRatio = v.aspectRatio
 		state.fov = v.fov
 		state.orbitYaw = v.orbitYaw
@@ -863,8 +867,8 @@ do
 	local function applyScenePreset(p)
 		local v = p.values
 		applyMode("Whole view", false)
-		state.iconWidth = v.iconWidth
-		state.iconHeight = v.iconHeight
+		state.iconWidth = Presets.clampOutputDimension(v.iconWidth, DEFAULT_ICON_SIZE)
+		state.iconHeight = Presets.clampOutputDimension(v.iconHeight, DEFAULT_ICON_SIZE)
 		state.aspectRatio = v.aspectRatio
 		state.fov = v.fov
 		state.hueShift = v.hueShift
@@ -1305,8 +1309,10 @@ editorCallbacks.startOver = function()
 	end
 	state.originalBuffer = nil
 	state.previewBuffer = nil
+	state.displayBuffer = nil
 	state.originalWidth, state.originalHeight = 0, 0
 	state.previewWidth, state.previewHeight = 0, 0
+	state.displayWidth, state.displayHeight = 0, 0
 	session.clear()
 
 	-- 2. Defaults.

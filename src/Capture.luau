@@ -1,8 +1,7 @@
 --!nocheck
--- Capture pipeline: screenshot + chroma-key compositing + post-capture preview
--- setup. Extracted from init.server.luau so the main chunk stays under Luau's
--- 200-local register limit. Behaviour is intentionally identical to the
--- previous inline version; this is purely a structural refactor.
+-- Capture pipeline: true-resolution screenshots, transparent matting, and
+-- post-capture preview setup. Extracted from init.server.luau so the main
+-- chunk stays under Luau's 200-local register limit.
 --
 -- The module exposes a single factory `Capture.create(deps)` which returns
 -- `{ run = function }`. All cross-cutting dependencies (state, services,
@@ -15,12 +14,14 @@ local Selection = game:GetService("Selection")
 local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
+local Presets = require(script.Parent.Presets)
 
 local Capture = {}
 
 -- Effects that smear pixels into their neighbours (so the white/black matte
--- pair no longer differs only by the background) or add their own glow. Disabled
--- for the duration of every model capture and restored after.
+-- pair no longer differs only by the background) or add their own glow. The
+-- graded subject + clean-plate passes KEEP them for a WYSIWYG Studio look; they
+-- are disabled only for the Retro white/black pair which decides alpha.
 local DISABLE_EFFECT_CLASSES = {
 	BloomEffect = true,
 	DepthOfFieldEffect = true,
@@ -314,6 +315,92 @@ local function restoreGeometry(snap: GeometrySnapshot)
 	end
 end
 
+-- Hide only the SUBJECT'S rendered pixels long enough to capture a graded
+-- clean plate. Lights deliberately stay enabled: their contribution exists in
+-- the subject pass and must also exist in the background plate for the two to
+-- subtract exactly. This is separate from hideOtherGeometry (which hides the
+-- surrounding scene for the whole capture).
+--
+-- The clean plate fixes coloured edge contamination under Atmosphere/colour
+-- grading. Those effects can turn the nominally black fog into a spatially
+-- varying blue/tinted background, so one average sampled from the frame corners
+-- is not the background actually mixed into a silhouette pixel. Capturing the
+-- same graded scene with only the subject invisible gives reverseBlend the exact
+-- local background without ever removing the user's look from the colour pass.
+local function hideSubjectVisuals(target: Instance): GeometrySnapshot
+	local snap: GeometrySnapshot = { restorations = {} }
+
+	-- Fully guarded because this is cleanup-sensitive scene state. Record a
+	-- property only after the replacement was accepted, so every entry is safe
+	-- for restore even when a class/property differs across Studio versions.
+	local function set(obj: Instance, prop: string, value: any): boolean
+		local okRead, current = pcall(function() return (obj :: any)[prop] end)
+		if not okRead then return false end
+		if current == value then return true end
+		local okSet = pcall(function() (obj :: any)[prop] = value end)
+		if okSet then
+			table.insert(snap.restorations, { obj = obj, prop = prop, value = current })
+		end
+		return okSet
+	end
+
+	local function visit(obj: Instance)
+		if obj:IsA("BasePart") or obj:IsA("Decal") or obj:IsA("Texture")
+			or obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")
+			or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles") then
+			-- These renderers all expose a client-only LocalTransparencyModifier.
+			-- It hides existing particles too (unlike Enabled=false), does not edit
+			-- the user's authored transparency curves, and cannot replicate into
+			-- the place while the screenshot is being taken.
+			if not set(obj, "LocalTransparencyModifier", 1) then
+				-- Compatibility fallback for an older engine missing the local
+				-- modifier on a renderer. Every write is still snapshotted.
+				if obj:IsA("BasePart") or obj:IsA("Decal") or obj:IsA("Texture") then
+					set(obj, "Transparency", 1)
+				elseif obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail") then
+					set(obj, "Transparency", NumberSequence.new(1))
+				else
+					set(obj, "Enabled", false)
+				end
+			end
+		elseif obj:IsA("SurfaceGui") or obj:IsA("BillboardGui") then
+			set(obj, "Enabled", false)
+		elseif obj:IsA("Highlight") or obj:IsA("ProximityPrompt") then
+			set(obj, "Enabled", false)
+		elseif obj:IsA("ForceField") or obj:IsA("Explosion") or obj:IsA("PVAdornment") then
+			set(obj, "Visible", false)
+		elseif obj:IsA("Humanoid") then
+			-- Hide the engine-created name/health billboard while leaving the rig
+			-- and all of its lighting-relevant descendants in place.
+			set(obj, "DisplayDistanceType", Enum.HumanoidDisplayDistanceType.None)
+		end
+	end
+
+	visit(target)
+	for _, descendant in target:GetDescendants() do
+		visit(descendant)
+	end
+	-- Some authored subject visuals live elsewhere in Workspace and point back
+	-- with Adornee (Highlight, SelectionBox, and other PVAdornments).
+	-- They are part of the graded subject look, so hide them from the clean plate
+	-- too; otherwise they appear in both frames and are incorrectly subtracted.
+	for _, candidate in Workspace:GetDescendants() do
+		-- Prefilter before probing Adornee: large places can have hundreds of
+		-- thousands of descendants, while only these renderer families matter.
+		if (candidate:IsA("Highlight") or candidate:IsA("PVAdornment"))
+			and candidate ~= target and not candidate:IsDescendantOf(target) then
+			local okAdornee, adornee = pcall(function()
+				return (candidate :: any).Adornee
+			end)
+			if okAdornee and typeof(adornee) == "Instance"
+				and (adornee == target or adornee:IsDescendantOf(target)) then
+				visit(candidate)
+			end
+		end
+	end
+	return snap
+end
+
 -- Fog-driven background. Instead of a near coloured Part (which GI-bounces its
 -- colour onto matte faces and corrupts the matte), we paint the background with
 -- FOG -- a screen-space effect that colours distance without lighting the
@@ -447,6 +534,253 @@ local function loadEditableFromContent(contentId: string): EditableImage?
 	return result
 end
 
+local MIN_OUTPUT_DIMENSION = Presets.MIN_OUTPUT_SIZE
+local MAX_OUTPUT_DIMENSION = Presets.MAX_OUTPUT_SIZE
+local MAX_SIMULATED_WIDTH = 7680
+local MAX_SIMULATED_HEIGHT = 4320
+
+local function clampOutputDimension(value: any): number
+	if typeof(value) ~= "number" or value ~= value then
+		return MIN_OUTPUT_DIMENSION
+	end
+	return math.clamp(math.floor(value + 0.5), MIN_OUTPUT_DIMENSION, MAX_OUTPUT_DIMENSION)
+end
+
+local function validateOutputDimension(value: any): number?
+	if typeof(value) ~= "number" or value ~= value then return nil end
+	local rounded = math.floor(value + 0.5)
+	if math.abs(value - rounded) > 1e-6
+		or rounded < MIN_OUTPUT_DIMENSION
+		or rounded > MAX_OUTPUT_DIMENSION then
+		return nil
+	end
+	return rounded
+end
+
+type SimulatorSettings = {
+	orientation: any?,
+	scalingMode: any?,
+	resolution: Vector2?,
+	pixelDensity: number?,
+}
+
+type CropReadPlan = {
+	fullSize: Vector2,
+	readOrigin: Vector2,
+	readSize: Vector2,
+	cropX: number,
+	cropY: number,
+	cropW: number,
+	cropH: number,
+}
+
+-- Read each supported field before mutation. Orientation is included only for
+-- Phone/Tablet devices; Studio rejects SetOrientationAsync on Desktop presets.
+local function readSimulatorSettings(
+	simulator: any,
+	into: SimulatorSettings,
+	includeOrientation: boolean
+): SimulatorSettings
+	if includeOrientation then
+		into.orientation = simulator:GetOrientationAsync()
+	end
+	into.scalingMode = simulator:GetScalingModeAsync()
+	-- Preserve the getter verbatim. Live Studio returns the SetResolution axes
+	-- even while a phone is Portrait; swapping here corrupts restoration.
+	into.resolution = simulator:GetResolutionAsync()
+	into.pixelDensity = simulator:GetPixelDensityAsync()
+	return into
+end
+
+-- Best-effort restoration is deliberately field-by-field: if Studio rejects
+-- one setting, that must not prevent the remaining user state from returning.
+local function writeSimulatorSettings(simulator: any, saved: SimulatorSettings?)
+	if not saved then return end
+	if saved.orientation then
+		pcall(function() simulator:SetOrientationAsync(saved.orientation) end)
+	end
+	if saved.resolution then
+		pcall(function()
+			simulator:SetResolutionAsync(saved.resolution.X, saved.resolution.Y)
+		end)
+	end
+	if saved.pixelDensity then
+		pcall(function() simulator:SetPixelDensityAsync(saved.pixelDensity) end)
+	end
+	if saved.scalingMode then
+		pcall(function() simulator:SetScalingModeAsync(saved.scalingMode) end)
+	end
+end
+
+local function isBuiltInDesktop(info: any): boolean
+	return type(info) == "table"
+		and info.IsCustom == false
+		and info.DeviceForm == Enum.DeviceForm.Desktop
+end
+
+-- Borrow an existing built-in desktop. Never create/update a device: custom
+-- profiles persist to disk and would pollute the user's Device Simulator list.
+local function findDesktopDevice(simulator: any): string?
+	-- The standard 1080p desktop ID is stable and avoids enumerating every phone
+	-- on the common path. Still validate it as built-in + Desktop before use.
+	local okPreferred, preferredInfo = pcall(function()
+		return simulator:GetDeviceInfoAsync("hd_1080")
+	end)
+	if okPreferred and isBuiltInDesktop(preferredInfo) then
+		return "hd_1080"
+	end
+
+	local devices = simulator:GetDeviceListAsync()
+	local bestId: string? = nil
+	local bestPixels = -1
+	for _, deviceId in devices do
+		if type(deviceId) == "string" then
+			local okInfo, info = pcall(function()
+				return simulator:GetDeviceInfoAsync(deviceId)
+			end)
+			if okInfo and isBuiltInDesktop(info) then
+				local normalizedId = string.lower(deviceId)
+				local infoId = if type(info.DeviceId) == "string" then string.lower(info.DeviceId) else ""
+				if normalizedId == "hd_1080" or infoId == "hd_1080" then
+					return deviceId
+				end
+				local pixels = (tonumber(info.Width) or 0) * (tonumber(info.Height) or 0)
+				if pixels > bestPixels then
+					bestPixels = pixels
+					bestId = deviceId
+				end
+			end
+		end
+	end
+	return bestId
+end
+
+-- Temporarily increase the Studio viewport when the requested crop would be
+-- enlarged, or switch an already-active FitToWindow simulator to physical
+-- ActualResolution. The override keeps the live viewport aspect, so framing/
+-- crop fractions stay WYSIWYG, and is capped to the Device Simulator API's
+-- 7680x4320 limits. Any setup failure rolls back and returns nil; capture then
+-- continues at the native framebuffer resolution.
+local function beginHighResolutionSimulation(
+	iconWidth: number,
+	iconHeight: number,
+	computeCrop: (number, number) -> (number, number, number, number)
+): (() -> ())?
+	local cam = Workspace.CurrentCamera
+	if not cam then return nil end
+	local viewport = cam.ViewportSize
+	if viewport.X < 1 or viewport.Y < 1 then return nil end
+
+	local _, _, cropW, cropH = computeCrop(viewport.X, viewport.Y)
+
+	-- Camera.ViewportSize is LOGICAL while Device Simulator is in FitToWindow.
+	-- For example, live Studio reported a 1920x1079 viewport but CaptureScreenshot
+	-- returned only 811x456 physical pixels. Never use that logical size to skip
+	-- the override: an active non-ActualResolution simulator must be borrowed at
+	-- ActualResolution even when its advertised crop looks large enough.
+	local okService, simulator = pcall(function()
+		return game:GetService("StudioDeviceSimulatorService")
+	end)
+	local needsActualResolution = false
+	if okService and simulator then
+		pcall(function()
+			local activeDevice = simulator:GetDeviceAsync()
+			local scalingMode = simulator:GetScalingModeAsync()
+			needsActualResolution = activeDevice ~= "default"
+				and scalingMode ~= Enum.DeviceSimulatorScalingMode.ActualResolution
+		end)
+	end
+
+	if cropW >= iconWidth and cropH >= iconHeight and not needsActualResolution then
+		return nil -- the native/ActualResolution crop already has the requested pixels
+	end
+
+	local requiredScale = math.max(iconWidth / math.max(cropW, 1), iconHeight / math.max(cropH, 1))
+	local maxScale = math.min(MAX_SIMULATED_WIDTH / viewport.X, MAX_SIMULATED_HEIGHT / viewport.Y)
+	-- A FitToWindow session may need no geometric enlargement, but it still needs
+	-- scale 1 at ActualResolution so CaptureScreenshot is not screen-resolution
+	-- limited. Requests larger than the logical crop continue to scale normally.
+	local scale = math.min(math.max(requiredScale, if needsActualResolution then 1 else 0), maxScale)
+	if scale <= 1 and not needsActualResolution then
+		return nil
+	end
+
+	-- Ceil both axes so, whenever the API caps permit it, the fractional crop is
+	-- never one rounding pixel short of the requested output.
+	local targetWidth = math.min(MAX_SIMULATED_WIDTH, math.ceil(viewport.X * scale))
+	local targetHeight = math.min(MAX_SIMULATED_HEIGHT, math.ceil(viewport.Y * scale))
+
+	if not okService or not simulator then return nil end
+
+	local priorDevice: string? = nil
+	local priorSettings: SimulatorSettings? = nil
+	local borrowedSettings: SimulatorSettings? = nil
+	local borrowedDevice: string? = nil
+	local mutationStarted = false
+	local restored = false
+
+	local function restore()
+		if restored or not mutationStarted or not priorDevice then return end
+		restored = true
+		if priorDevice == "default" then
+			-- Put every setting supported by the borrowed Desktop back as found
+			-- before stopping, rather than letting ActualResolution leak out.
+			writeSimulatorSettings(simulator, borrowedSettings)
+			pcall(function() simulator:StopSimulationAsync() end)
+		else
+			local switchedBack = pcall(function() simulator:SetDeviceAsync(priorDevice) end)
+			if switchedBack then
+				writeSimulatorSettings(simulator, priorSettings)
+			else
+				-- The prior profile may have been removed while capture yielded. Never
+				-- leave PixelForge's borrowed Desktop simulation active in that case.
+				pcall(function() simulator:StopSimulationAsync() end)
+			end
+		end
+		-- Let Camera.ViewportSize/render targets settle before the HUD is shown or
+		-- a native fallback screenshot is attempted.
+		task.wait(0.2)
+	end
+
+	local ok, err = pcall(function()
+		borrowedDevice = findDesktopDevice(simulator)
+		if not borrowedDevice then error("no built-in Desktop preset is available") end
+
+		priorDevice = simulator:GetDeviceAsync()
+		if priorDevice ~= "default" then
+			local priorInfo = simulator:GetDeviceInfoAsync(priorDevice)
+			local canOrient = type(priorInfo) == "table"
+				and (priorInfo.DeviceForm == Enum.DeviceForm.Phone
+					or priorInfo.DeviceForm == Enum.DeviceForm.Tablet)
+			priorSettings = readSimulatorSettings(simulator, {}, canOrient)
+		end
+
+		mutationStarted = true
+		if priorDevice ~= borrowedDevice then
+			simulator:SetDeviceAsync(borrowedDevice)
+		end
+
+		if priorDevice == "default" then
+			borrowedSettings = {}
+			-- Desktop presets reject SetOrientationAsync. Snapshot/restore only
+			-- settings that the borrowed Desktop actually accepts.
+			readSimulatorSettings(simulator, borrowedSettings, false)
+		end
+
+		simulator:SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.ActualResolution)
+		simulator:SetResolutionAsync(targetWidth, targetHeight)
+		task.wait(0.35)
+	end)
+
+	if not ok then
+		restore()
+		warn("[PixelForge] High-resolution Device Simulator setup failed; using native capture: " .. tostring(err))
+		return nil
+	end
+
+	return restore
+end
+
 -- deps: state, CaptureMath, modelBoundingSphere,
 --       getSelectedModel, setStatus, captureButton, uploadButton,
 --       previewImage, overlayGui, editor,
@@ -490,7 +824,14 @@ function Capture.create(deps)
 	-- display scale makes the EditableImage larger than Camera.ViewportSize.
 	-- Without cropRect the crop falls back to the centered aspect fit.
 	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
-		local iconWidth, iconHeight = opts.iconWidth, opts.iconHeight
+		-- Final backend guard: UI/preset/workflow ingress also sanitises these,
+		-- but headless callers must never allocate or silently relabel a buffer
+		-- outside the supported contract.
+		local iconWidth = validateOutputDimension(opts.iconWidth)
+		local iconHeight = validateOutputDimension(opts.iconHeight)
+		if not iconWidth or not iconHeight then
+			return nil, "capture dimensions must be whole pixels from 16 to 4096"
+		end
 		local cropRect = opts.cropRect
 		local function computeCrop(srcW: number, srcH: number): (number, number, number, number)
 			if cropRect and typeof(cropRect.w) == "number" and typeof(cropRect.h) == "number"
@@ -506,8 +847,10 @@ function Capture.create(deps)
 				else
 					ch = cw / iconAR
 				end
-				local cx = math.clamp((cropRect.cx or 0.5) * srcW - cw / 2, 0, math.max(0, srcW - cw))
-				local cy = math.clamp((cropRect.cy or 0.5) * srcH - ch / 2, 0, math.max(0, srcH - ch))
+				local centerX = if typeof(cropRect.cx) == "number" then cropRect.cx else 0.5
+				local centerY = if typeof(cropRect.cy) == "number" then cropRect.cy else 0.5
+				local cx = math.clamp(centerX * srcW - cw / 2, 0, math.max(0, srcW - cw))
+				local cy = math.clamp(centerY * srcH - ch / 2, 0, math.max(0, srcH - ch))
 				return cx, cy, cw, ch
 			end
 			return CaptureMath.computeCrop(srcW, srcH, iconWidth, iconHeight)
@@ -537,31 +880,79 @@ function Capture.create(deps)
 		if not sceneMode then
 			recoverStashedLighting()
 		end
-		local snap = if sceneMode then nil else neutralizeLighting()
+		local snap: LightingSnapshot? = nil
 		local vfxSnap = if sceneMode then nil else freezeVFX()
 		local fog: FogBackground? = nil
 		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
+		local subjectVisualSnap: GeometrySnapshot? = nil
+		local simulatorRestore = beginHighResolutionSimulation(iconWidth, iconHeight, computeCrop)
+		local cropPlan: CropReadPlan? = nil
 
-		-- Grab the current frame at full viewport resolution as an RGBA buffer.
-		local function grabFullRes(): (buffer, Vector2)
+		-- Read only the integer bounding box around the requested crop. A one-pixel
+		-- gutter preserves both taps of CaptureMath's fractional bilinear samples.
+		-- The first frame freezes the plan; all matte/colour passes must use the
+		-- identical source pixels or reverseBlend would compare misaligned buffers.
+		local function grabCropRegion(): (buffer, CropReadPlan)
 			local contentId = captureScreenshotSync()
 			if not contentId then error("CaptureScreenshot returned nil") end
 			local srcEdit = loadEditableFromContent(contentId)
 			if not srcEdit then error("Failed to load capture into EditableImage") end
-			local sz = srcEdit.Size
-			-- Diagnostic for the HUD's "upscaled" badge: screenshots are OS-scale
-			-- larger than Camera.ViewportSize on high-DPI displays, and this is
-			-- the only place that true pixel size is observable.
-			deps.state.lastCaptureSourceSize = sz
-			local pixels = srcEdit:ReadPixelsBuffer(Vector2.zero, sz)
-			srcEdit:Destroy()
-			return pixels, sz
+			-- Keep every operation after creation inside one protected region, then
+			-- destroy unconditionally. Malformed headless crop data must not leak an
+			-- EditableImage even if crop-plan arithmetic itself throws.
+			local readOk, pixelsOrErr, planOrNil = pcall(function(): (buffer, CropReadPlan)
+				local sz = srcEdit.Size
+				-- Diagnostic for the HUD's "upscaled" badge: screenshots are OS-scale
+				-- larger than Camera.ViewportSize on high-DPI displays, and this is
+				-- the only place that true pixel size is observable.
+				deps.state.lastCaptureSourceSize = sz
+
+				if cropPlan then
+					if sz ~= (cropPlan :: CropReadPlan).fullSize then
+						error("Captured frames differ in size")
+					end
+				else
+					local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
+					local readX = math.max(0, math.floor(cropX) - 1)
+					local readY = math.max(0, math.floor(cropY) - 1)
+					local readRight = math.min(sz.X, math.ceil(cropX + cropW) + 1)
+					local readBottom = math.min(sz.Y, math.ceil(cropY + cropH) + 1)
+					local readW = math.max(1, readRight - readX)
+					local readH = math.max(1, readBottom - readY)
+					cropPlan = {
+						fullSize = sz,
+						readOrigin = Vector2.new(readX, readY),
+						readSize = Vector2.new(readW, readH),
+						cropX = cropX - readX,
+						cropY = cropY - readY,
+						cropW = cropW,
+						cropH = cropH,
+					}
+				end
+
+				local plan = cropPlan :: CropReadPlan
+				return srcEdit:ReadPixelsBuffer(plan.readOrigin, plan.readSize), plan
+			end)
+			pcall(function() srcEdit:Destroy() end)
+			if not readOk then
+				error("Failed to read capture pixels: " .. tostring(pixelsOrErr))
+			end
+			return pixelsOrErr :: buffer, planOrNil :: CropReadPlan
 		end
-		local function cropToIcon(pixels: buffer, sz: Vector2): buffer
-			local cropX, cropY, cropW, cropH = computeCrop(sz.X, sz.Y)
-			return CaptureMath.resizeAndCrop(pixels, sz.X, sz.Y, cropX, cropY, cropW, cropH, iconWidth, iconHeight)
+		local function cropToIcon(pixels: buffer, plan: CropReadPlan): buffer
+			return CaptureMath.resizeAndCrop(
+				pixels,
+				plan.readSize.X,
+				plan.readSize.Y,
+				plan.cropX,
+				plan.cropY,
+				plan.cropW,
+				plan.cropH,
+				iconWidth,
+				iconHeight
+			)
 		end
 		local function forceOpaque(buf: buffer)
 			for i = 0, iconWidth * iconHeight - 1 do
@@ -581,8 +972,8 @@ function Capture.create(deps)
 			if sceneMode then
 				-- Just grab the current view, crop to the icon aspect, opaque.
 				task.wait(0.05)
-				local pixels, sz = grabFullRes()
-				capturedBuf = cropToIcon(pixels, sz)
+				local pixels, plan = grabCropRegion()
+				capturedBuf = cropToIcon(pixels, plan)
 				forceOpaque(capturedBuf)
 			elseif opts.backgroundMode == "Solid" then
 				-- One shot against a fog background of the chosen colour, opaque.
@@ -591,8 +982,8 @@ function Capture.create(deps)
 				;(fog :: FogBackground).setColor(opts.solidBg)
 				geomSnap = hideOtherGeometry(target, (fog :: FogBackground).part, modelBoundingSphere, cutoff)
 				task.wait(0.1)
-				local pixels, sz = grabFullRes()
-				capturedBuf = cropToIcon(pixels, sz)
+				local pixels, plan = grabCropRegion()
+				capturedBuf = cropToIcon(pixels, plan)
 				forceOpaque(capturedBuf)
 			else
 				-- Transparent: matte from a linear white/black fog pair, colour
@@ -605,33 +996,69 @@ function Capture.create(deps)
 				-- 1) Graded colour pass: user's real look, on black.
 				f.setColor(Color3.new(0, 0, 0))
 				task.wait(0.1)
-				local gradedBuf, szG = grabFullRes()
+				local gradedBuf, region = grabCropRegion()
 
-				-- 2+3) Linear matte pair: force Retro tonemapper, shoot black & white.
+				-- 2) Graded clean plate: same Atmosphere, colour effects,
+				-- tonemapper, exposure, and lights, but with only the subject's
+				-- rendered pixels hidden. This is the exact local background mixed
+				-- into anti-aliased edge pixels in the colour pass.
+				subjectVisualSnap = hideSubjectVisuals(target)
+				task.wait(0.05)
+				local gradedBackgroundBuf = grabCropRegion()
+				restoreGeometry(subjectVisualSnap :: GeometrySnapshot)
+				subjectVisualSnap = nil
+				task.wait(0.05)
+
+				-- 3+4) Linear matte pair: only now disable smear/glow effects and
+				-- force Retro. The two graded passes above therefore retain the exact
+				-- Bloom/DOF/Blur/SunRays look visible in Studio.
+				snap = neutralizeLighting()
 				retroRestore = applyRetroLighting()
 				task.wait(0.1)
-				local blackBuf, szB = grabFullRes()
+				local blackBuf = grabCropRegion()
 				f.setColor(Color3.new(1, 1, 1))
 				task.wait(0.05)
-				local whiteBuf, szW = grabFullRes()
+				local whiteBuf = grabCropRegion()
 
-				if szG ~= szB or szB ~= szW then
-					error("Captured frames differ in size")
-				end
-
-				local combined = CaptureMath.reverseBlend(whiteBuf, blackBuf, gradedBuf, szB.X, szB.Y)
-				capturedBuf = cropToIcon(combined, szB)
+				-- Write back into gradedBuf: the extra clean plate replaces the old
+				-- output allocation, so peak full-frame buffer count does not grow.
+				local combined = CaptureMath.reverseBlend(
+					whiteBuf,
+					blackBuf,
+					gradedBuf,
+					region.readSize.X,
+					region.readSize.Y,
+					gradedBackgroundBuf,
+					gradedBuf
+				)
+				-- The white/black pair and clean plate are no longer needed after
+				-- compositing. Drop their references before allocating the requested
+				-- output, giving Luau a yield in which to reclaim large UHD ROIs.
+				whiteBuf = nil
+				blackBuf = nil
+				gradedBackgroundBuf = nil
+				task.wait()
+				capturedBuf = cropToIcon(combined, region)
+				-- `combined` aliases gradedBuf. Release both ROI references before the
+				-- distance transform allocates its seed/score work buffers.
+				combined = nil
+				gradedBuf = nil
+				task.wait()
 				-- Flood edge colour into the transparent region so the engine's
 				-- render-time downscale does not ring the icon with a halo.
 				CaptureMath.bleedAlpha(capturedBuf, iconWidth, iconHeight)
 			end
 		end)
 
+		-- If grabbing the clean plate failed, the subject may still be hidden.
+		-- Restore it before any other scene snapshot is unwound.
+		if subjectVisualSnap then restoreGeometry(subjectVisualSnap) end
 		if retroRestore then retroRestore() end
 		if fog then (fog :: FogBackground).destroy() end
 		if geomSnap then restoreGeometry(geomSnap) end
 		if vfxSnap then restoreVFX(vfxSnap) end
 		if snap then restoreLighting(snap) end
+		if simulatorRestore then simulatorRestore() end
 		overlayGui.Enabled = hadOverlay
 		Selection:Set(prevSelection)
 		if prevDevGui ~= nil then
@@ -685,6 +1112,8 @@ function Capture.create(deps)
 		state.keyA = readKeyA()
 		state.keyB = readKeyB()
 		state.solidBg = readSolid()
+		state.iconWidth = clampOutputDimension(state.iconWidth)
+		state.iconHeight = clampOutputDimension(state.iconHeight)
 
 		local capturedBuf, err = captureTarget((model :: any), {
 			sceneMode = sceneMode,
@@ -713,11 +1142,30 @@ function Capture.create(deps)
 			capturedBuf, state.iconWidth, state.iconHeight
 		)
 
+		-- EditableImage display surfaces are capped independently of the exact
+		-- export buffer. A 4K capture stays immutable in originalBuffer/session;
+		-- Studio only allocates a <=1024px settle surface and <=128px live surface.
+		local DISPLAY_MAX = 1024
+		local displayW, displayH = state.iconWidth, state.iconHeight
+		local displayMaxDim = math.max(displayW, displayH)
+		if displayMaxDim > DISPLAY_MAX then
+			local s = DISPLAY_MAX / displayMaxDim
+			displayW = math.max(1, math.floor(displayW * s + 0.5))
+			displayH = math.max(1, math.floor(displayH * s + 0.5))
+		end
+		state.displayWidth = displayW
+		state.displayHeight = displayH
+		state.displayBuffer = CaptureMath.resizeAndCrop(
+			capturedBuf, state.iconWidth, state.iconHeight,
+			0, 0, state.iconWidth, state.iconHeight,
+			displayW, displayH
+		)
+
 		local PREVIEW_MAX = 128
-		local prevW, prevH = state.iconWidth, state.iconHeight
-		local maxDim = math.max(prevW, prevH)
-		if maxDim > PREVIEW_MAX then
-			local s = PREVIEW_MAX / maxDim
+		local prevW, prevH = displayW, displayH
+		local previewMaxDim = math.max(prevW, prevH)
+		if previewMaxDim > PREVIEW_MAX then
+			local s = PREVIEW_MAX / previewMaxDim
 			prevW = math.max(1, math.floor(prevW * s + 0.5))
 			prevH = math.max(1, math.floor(prevH * s + 0.5))
 		end
@@ -741,8 +1189,8 @@ function Capture.create(deps)
 		local imgOk = pcall(function()
 			state.previewEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(prevW, prevH) })
 			state.previewEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(prevW, prevH), state.previewBuffer)
-			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(state.iconWidth, state.iconHeight) })
-			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(state.iconWidth, state.iconHeight), capturedBuf)
+			state.fullEditableImage = AssetService:CreateEditableImage({ Size = Vector2.new(displayW, displayH) })
+			state.fullEditableImage:WritePixelsBuffer(Vector2.zero, Vector2.new(displayW, displayH), state.displayBuffer)
 		end)
 		if not imgOk then
 			setStatus("Could not build the preview image.", true)

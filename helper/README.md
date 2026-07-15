@@ -28,8 +28,8 @@ Short answer: yes. Here is exactly why, so you don't have to take my word for it
   reachable from the internet.
 - **Zero dependencies.** It's plain Node.js (`http` / `https` / `zlib`). There
   is no `node_modules` tree to vet, nothing else gets downloaded.
-- **It's one readable file.** The whole program is a single `src.js` (~700
-  lines) shipped right inside this package. Open it and read it, it's all there.
+- **It's one readable runtime file.** The whole program is a single commented
+  `src.js` shipped right inside this package. Open it and read it, it's all there.
 - **Your API key stays yours.** It's saved locally at
   `~/.pixelforge-uploader/config.json` (file permissions `600`) and is only ever
   sent straight to Roblox's official Open Cloud endpoint (`apis.roblox.com`) to
@@ -101,10 +101,11 @@ When uploading is set up:
 | `2` | Switch between your account and a group |
 | `3` | Change the folder where PNGs are saved (opens a folder picker) |
 | `4` | Test your API key (a safe check, uploads nothing) |
+| `o` | Open the current PNG save folder |
 | `q` | Quit |
 
 In save-only mode the menu is just `1` set up uploading, `2` change the save
-folder, and `q` quit.
+folder, `o` open the save folder, and `q` quit.
 
 ---
 
@@ -113,7 +114,19 @@ folder, and `q` quit.
 "Save PNG" in the plugin writes a transparent PNG straight to a folder, with no
 API key and no upload. Files go to `~/Pictures/PixelForge` by default; change
 the folder from menu option `3`. Batch Export drops each batch in its own
-subfolder.
+subfolder. Saving does not open a new Explorer or Finder window, so it will not
+interrupt your workflow when the destination folder is already open.
+
+The Uploader accepts PixelForge's supported 1–4096 px image sizes and rejects
+malformed or unexpectedly large requests instead of consuming unbounded memory.
+
+---
+
+## Keeping it current
+
+PixelForge checks the Uploader protocol when it connects. If the installed
+helper is incompatible, close it and run `npx pixelforge-uploader@latest` once.
+The dashboard shows both the package version and protocol version.
 
 ---
 
@@ -124,6 +137,9 @@ subfolder.
   `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE` (`user` / `group`),
   `PIXELFORGE_CREATOR_ID`, `PIXELFORGE_SAVE_DIR`, `PIXELFORGE_PORT`
   (default `34890`).
+
+Contributors can run the dependency-free test suite with `npm test` from the
+`helper` directory.
 
 ---
 
