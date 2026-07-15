@@ -54,6 +54,41 @@ do
 	expect(channel(result, 0, 3), 0, "noise alpha")
 end
 
+-- Hiding a large bright subject can shift adaptive exposure between the graded
+-- subject frame and its clean plate. A coherent whole-frame shift is background,
+-- not glow: exposure matching must clear it while preserving a localized effect.
+do
+	local width, height = 32, 32
+	local white = buffer.create(width * height * 4)
+	local black = buffer.create(width * height * 4)
+	local graded = buffer.create(width * height * 4)
+	local cleanPlate = buffer.create(width * height * 4)
+	local glowPixel = 17 * width + 17
+	for i = 0, width * height - 1 do
+		local o = i * 4
+		local shade = 20 + (i % 16)
+		buffer.writeu8(white, o + 0, 255)
+		buffer.writeu8(white, o + 1, 255)
+		buffer.writeu8(white, o + 2, 255)
+		buffer.writeu8(white, o + 3, 255)
+		buffer.writeu8(black, o + 3, 255)
+		buffer.writeu8(cleanPlate, o + 0, shade)
+		buffer.writeu8(cleanPlate, o + 1, shade + 4)
+		buffer.writeu8(cleanPlate, o + 2, shade + 8)
+		buffer.writeu8(cleanPlate, o + 3, 255)
+		buffer.writeu8(graded, o + 0, shade + 25)
+		buffer.writeu8(graded, o + 1, shade + 22)
+		buffer.writeu8(graded, o + 2, shade + 20 + (if i == glowPixel then 60 else 0))
+		buffer.writeu8(graded, o + 3, 255)
+	end
+
+	local result = CaptureMath.reverseBlend(white, black, graded, width, height, cleanPlate, graded)
+	expect(channel(result, 0, 3), 0, "exposure-shift background alpha")
+	expect(channel(result, width * height - 1, 3), 0, "exposure-shift far background alpha")
+	expect(channel(result, glowPixel, 2), 255, "exposure-matched glow blue")
+	expect(channel(result, glowPixel, 3), 59, "exposure-matched glow alpha", 2)
+end
+
 -- Reliability-weighted bleed must not let a one-alpha blue quantisation fringe
 -- seed the transparent mip padding when a stable red surface is nearby.
 do

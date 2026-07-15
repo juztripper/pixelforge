@@ -126,16 +126,62 @@ end
 -- as a conservative fallback.
 --
 -- The clean plate also lets us retain graded post effects which extend beyond
--- the linear subject silhouette (Bloom, blur, sun rays). For live capture only,
--- we union the Retro matte with the smallest graded-difference alpha available
--- from 8-bit RGB: max(abs(colour - localBackground)) / 255. Differences of two
--- bytes or less are treated as capture noise. A wholly outside glow pixel then
+-- the linear subject silhouette (Bloom, blur, sun rays). Hiding a large bright
+-- subject can, however, move the renderer's adaptive exposure between the
+-- subject and clean-plate frames. Before comparing them, we learn a per-channel
+-- clean-plate -> subject-frame mapping from pixels the linear matte proves are
+-- background. This removes coherent whole-frame exposure drift without erasing
+-- localized effects. We then union the Retro matte with the smallest residual
+-- graded-difference alpha available from 8-bit RGB:
+-- max(abs(colour - exposureMatchedBackground)) / 255. Differences of two bytes
+-- or less are treated as capture noise. A wholly outside glow pixel then
 -- survives with enough alpha to encode its graded difference; legacy callers
 -- without a clean plate keep the original Retro-only alpha behaviour.
 --
--- `outBuf` is optional and may alias `colorBuf`; each source pixel is read before
--- its output pixel is written. Capture uses that alias to pay for the clean plate
--- without increasing the peak number of full-resolution buffers.
+-- `outBuf` is optional and may alias `colorBuf`; exposure matching finishes its
+-- read-only calibration pass before output begins, and each compositing source
+-- pixel is read before its aliased output pixel is written. Capture uses that
+-- alias to pay for the clean plate without increasing the peak number of
+-- full-resolution buffers.
+local function buildExposureMap(sums: { number }, counts: { number }, minSamples: number): { number }?
+	local mapped = table.create(256, 0)
+	local validValues = {}
+	for value = 0, 255 do
+		local count = counts[value + 1]
+		if count >= minSamples then
+			mapped[value + 1] = sums[value + 1] / count
+			table.insert(validValues, value)
+		end
+	end
+	if #validValues == 0 then return nil end
+
+	-- The fog/Atmosphere background can use only a narrow byte range. Fill gaps
+	-- by interpolating between observed values; outside that range, carry the
+	-- nearest observed exposure delta rather than flattening to a constant.
+	local nextIndex = 1
+	for value = 0, 255 do
+		while nextIndex <= #validValues and validValues[nextIndex] < value do
+			nextIndex += 1
+		end
+		if counts[value + 1] < minSamples then
+			local upper = validValues[nextIndex]
+			local lower = validValues[nextIndex - 1]
+			local estimate: number
+			if lower and upper then
+				local t = (value - lower) / (upper - lower)
+				estimate = mapped[lower + 1] + (mapped[upper + 1] - mapped[lower + 1]) * t
+			elseif lower then
+				estimate = value + (mapped[lower + 1] - lower)
+			else
+				estimate = value + (mapped[(upper :: number) + 1] - (upper :: number))
+			end
+			mapped[value + 1] = estimate
+		end
+		mapped[value + 1] = math.clamp(math.floor(mapped[value + 1] + 0.5), 0, 255)
+	end
+	return mapped
+end
+
 function CaptureMath.reverseBlend(
 	whiteBuf: buffer,
 	blackBuf: buffer,
@@ -147,6 +193,70 @@ function CaptureMath.reverseBlend(
 ): buffer
 	local n = width * height
 	local out = outBuf or buffer.create(n * 4)
+	local SNAP_LO, SNAP_HI = 0.02, 0.98
+	local plateMaps: { { number } }? = nil
+
+	if backgroundBuf then
+		-- Calibrate only when the clean-plate mismatch is coherent across most
+		-- definite-background pixels. Localized Bloom/Blur/SunRays differences are
+		-- deliberately sparse and must remain available to effectAlpha below.
+		local sumsR = table.create(256, 0)
+		local sumsG = table.create(256, 0)
+		local sumsB = table.create(256, 0)
+		local countsR = table.create(256, 0)
+		local countsG = table.create(256, 0)
+		local countsB = table.create(256, 0)
+		local backgroundSamples = 0
+		local shiftedSamples = 0
+		-- The mapping is a 256-entry colour transform, so examining every pixel of
+		-- an 8M+ ROI adds no useful precision. Keep a uniform, bounded sample across
+		-- the full image; small captures still use every pixel.
+		local sampleStride = math.max(1, math.floor(n / 131072))
+		for i = 0, n - 1, sampleStride do
+			local o = i * 4
+			local matteAlpha = math.max(
+				1 - (buffer.readu8(whiteBuf, o + 0) - buffer.readu8(blackBuf, o + 0)) / 255,
+				1 - (buffer.readu8(whiteBuf, o + 1) - buffer.readu8(blackBuf, o + 1)) / 255,
+				1 - (buffer.readu8(whiteBuf, o + 2) - buffer.readu8(blackBuf, o + 2)) / 255
+			)
+			if matteAlpha <= SNAP_LO then
+				local bgR = buffer.readu8(backgroundBuf, o + 0)
+				local bgG = buffer.readu8(backgroundBuf, o + 1)
+				local bgB = buffer.readu8(backgroundBuf, o + 2)
+				local colorR = buffer.readu8(colorBuf, o + 0)
+				local colorG = buffer.readu8(colorBuf, o + 1)
+				local colorB = buffer.readu8(colorBuf, o + 2)
+				backgroundSamples += 1
+				if math.max(
+					math.abs(colorR - bgR),
+					math.abs(colorG - bgG),
+					math.abs(colorB - bgB)
+				) > 2 then
+					shiftedSamples += 1
+				end
+				local ri, gi, bi = bgR + 1, bgG + 1, bgB + 1
+				sumsR[ri] += colorR
+				sumsG[gi] += colorG
+				sumsB[bi] += colorB
+				countsR[ri] += 1
+				countsG[gi] += 1
+				countsB[bi] += 1
+			end
+		end
+
+		-- At least 75% of the known background must move before we call it an
+		-- exposure transition. The sample floor keeps tiny synthetic/local effects
+		-- from teaching a bogus global transform.
+		if backgroundSamples >= 256 and shiftedSamples * 4 >= backgroundSamples * 3 then
+			local minSamples = math.max(8, math.floor(backgroundSamples / (256 * 128)))
+			local mapR = buildExposureMap(sumsR, countsR, minSamples)
+			local mapG = buildExposureMap(sumsG, countsG, minSamples)
+			local mapB = buildExposureMap(sumsB, countsB, minSamples)
+			if mapR and mapG and mapB then
+				plateMaps = { mapR, mapG, mapB }
+			end
+		end
+	end
 
 	-- Legacy fallback: sample one global pedestal from the four corner patches.
 	-- The live capture path always supplies a per-pixel graded clean plate.
@@ -177,7 +287,6 @@ function CaptureMath.reverseBlend(
 	-- snap only (the linear/fog setup yields clean mattes) so genuine
 	-- anti-aliased edges survive; it just kills sensor-noise speckle that would
 	-- otherwise leave near-0 alpha in the background or near-1 holes in the body.
-	local SNAP_LO, SNAP_HI = 0.02, 0.98
 	for i = 0, n - 1 do
 		local o = i * 4
 		local wR = buffer.readu8(whiteBuf, o + 0)
@@ -209,6 +318,11 @@ function CaptureMath.reverseBlend(
 			localBgR = buffer.readu8(backgroundBuf, o + 0)
 			localBgG = buffer.readu8(backgroundBuf, o + 1)
 			localBgB = buffer.readu8(backgroundBuf, o + 2)
+			if plateMaps then
+				localBgR = plateMaps[1][localBgR + 1]
+				localBgG = plateMaps[2][localBgG + 1]
+				localBgB = plateMaps[3][localBgB + 1]
+			end
 			colorR = buffer.readu8(colorBuf, o + 0)
 			colorG = buffer.readu8(colorBuf, o + 1)
 			colorB = buffer.readu8(colorBuf, o + 2)
