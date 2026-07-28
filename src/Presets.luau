@@ -37,7 +37,17 @@ export type PresetValues = {
 	orbitDistance: number,
 	panX: number,
 	panY: number,
+	framingMode: string,    -- "Auto" / "Manual"
+	framingModeExplicit: boolean, -- distinguishes new opt-in Auto from legacy implicit defaults
+	fitPadding: number,     -- percent inset per edge, 0..20
 	centerMode: string,     -- "Model" / "PrimaryPart" / "Custom"
+	particleMode: string,   -- "As authored" / "Hidden" / "Upright sprites"
+	studioLightEnabled: boolean,
+	studioLightAzimuth: number,
+	studioLightElevation: number,
+	studioLightStrength: number,
+	studioFillStrength: number,
+	studioLightShadows: boolean,
 	backgroundMode: string, -- "Transparent" / "Solid"
 	keyA: { number },       -- {R, G, B} floats 0..1
 	keyB: { number },
@@ -119,7 +129,17 @@ function Presets.fromState(name: string, state: any): Preset
 			orbitDistance = state.orbitDistance,
 			panX = state.panX,
 			panY = state.panY,
+			framingMode = state.framingMode,
+			framingModeExplicit = true,
+			fitPadding = state.fitPadding,
 			centerMode = state.centerMode,
+			particleMode = state.particleMode,
+			studioLightEnabled = state.studioLightEnabled,
+			studioLightAzimuth = state.studioLightAzimuth,
+			studioLightElevation = state.studioLightElevation,
+			studioLightStrength = state.studioLightStrength,
+			studioFillStrength = state.studioFillStrength,
+			studioLightShadows = state.studioLightShadows,
 			backgroundMode = state.backgroundMode,
 			keyA = rgbFromColor3(state.keyA),
 			keyB = rgbFromColor3(state.keyB),
@@ -177,6 +197,16 @@ function Presets.sanitize(raw: any): Preset?
 		if isRGB(x) then return { x[1], x[2], x[3] } end
 		return default
 	end
+	local function framingMode(x: any, explicit: any): string
+		-- Auto Fit is opt-in. Builds from the first 2.2 preview wrote Auto into
+		-- sanitized/new presets without recording whether the user chose it, so
+		-- only the new marker may carry Auto forward. Manual is always safe.
+		return if x == "Auto" and explicit == true then "Auto" else "Manual"
+	end
+	local function particleMode(x: any): string
+		if x == "Hidden" or x == "Upright sprites" then return x end
+		return "As authored"
+	end
 
 	return {
 		name = raw.name,
@@ -191,7 +221,19 @@ function Presets.sanitize(raw: any): Preset?
 			orbitDistance = num(v.orbitDistance, 1.0),
 			panX = num(v.panX, 0),
 			panY = num(v.panY, 0),
+			-- Legacy/unmarked presets preserve the camera composition and never
+			-- turn on a persistent behavior the user did not explicitly choose.
+			framingMode = framingMode(v.framingMode, v.framingModeExplicit),
+			framingModeExplicit = true,
+			fitPadding = math.clamp(num(v.fitPadding, 0), 0, 20),
 			centerMode = str(v.centerMode, "Model"),
+			particleMode = particleMode(v.particleMode),
+			studioLightEnabled = bool(v.studioLightEnabled, false),
+			studioLightAzimuth = math.clamp(num(v.studioLightAzimuth, -35), -180, 180),
+			studioLightElevation = math.clamp(num(v.studioLightElevation, 35), -80, 80),
+			studioLightStrength = math.clamp(num(v.studioLightStrength, 2), 0, 8),
+			studioFillStrength = math.clamp(num(v.studioFillStrength, 0.35), 0, 4),
+			studioLightShadows = bool(v.studioLightShadows, true),
 			-- Solid capture was removed from the UI; coerce older saved presets
 			-- so applying one can never strand the state in a mode with no
 			-- controls to leave it.
@@ -229,6 +271,18 @@ function Presets.sanitize(raw: any): Preset?
 			innerShadowOpacity = num(v.innerShadowOpacity, 0.35),
 		},
 	}
+end
+
+-- Workflow fallback snapshots and other primitive-only callers may carry only
+-- a values table, bypassing the normal saved-preset load path. Route them
+-- through the same migration/default contract so every consumer agrees that a
+-- missing/unmarked framingMode means Manual; persistent Auto is explicit only.
+function Presets.sanitizeValues(raw: any): PresetValues?
+	local clean = Presets.sanitize({
+		name = "__values__",
+		values = raw,
+	})
+	return if clean then clean.values else nil
 end
 
 function Presets.color3FromRGB(rgb: { number }): Color3

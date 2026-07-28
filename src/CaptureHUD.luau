@@ -46,7 +46,10 @@ local DRAG_THRESHOLD = 5 -- px before an interior press becomes an orbit drag
 local HANDLE = 12        -- corner handle size
 local EDGE_BAR_L = 26    -- edge resize bar length
 local EDGE_BAR_T = 5     -- edge resize bar thickness
-local INTERIOR_INSET = HANDLE / 2 + 2 -- keep orbit input clear of inward-facing handle halves
+local HANDLE_HIT = 30    -- forgiving invisible hit target around a corner
+local EDGE_HIT_L = 46
+local EDGE_HIT_T = 28
+local INTERIOR_INSET = EDGE_HIT_T / 2 + 2 -- keep orbit input clear of resize hit targets
 local EDGE_MARGIN = 14   -- min gap between rect and viewport edges
 local BAR_RESERVE = 60   -- bottom strip reserved for the action bar
 local MIN_RECT = 140     -- min interactive rect (typed sizes may go below)
@@ -102,6 +105,8 @@ function CaptureHUD.create(deps)
 		rect = { cxFrac = 0.5, cyFrac = 0.5, wPx = 0, hPx = 0, initialized = false },
 		drag = nil,
 		lastRectPx = nil, -- {x, y, w, h} as last drawn
+		lastAutoFitSignature = nil,
+		autoFitToken = 0,
 		trackedKeys = {},
 		hintForcedUntil = 0,
 	}
@@ -526,28 +531,40 @@ function CaptureHUD.create(deps)
 			local h = Instance.new("Frame")
 			local isCorner = ax ~= 0 and ay ~= 0
 			h.Size = if isCorner
-				then UDim2.fromOffset(HANDLE, HANDLE)
-				else (if ax == 0 then UDim2.fromOffset(EDGE_BAR_L, EDGE_BAR_T) else UDim2.fromOffset(EDGE_BAR_T, EDGE_BAR_L))
+				then UDim2.fromOffset(HANDLE_HIT, HANDLE_HIT)
+				else (if ax == 0 then UDim2.fromOffset(EDGE_HIT_L, EDGE_HIT_T) else UDim2.fromOffset(EDGE_HIT_T, EDGE_HIT_L))
 			h.AnchorPoint = Vector2.new(0.5, 0.5)
-			h.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			h.BackgroundTransparency = 1
 			h.BorderSizePixel = 0
 			h.Active = true
 			h.ZIndex = 11
 			h.Parent = root
-			ui.corner(h, 2)
-			ui.stroke(h, Color3.fromRGB(30, 30, 30), 1)
+
+			local visual = Instance.new("Frame")
+			visual.AnchorPoint = Vector2.new(0.5, 0.5)
+			visual.Position = UDim2.fromScale(0.5, 0.5)
+			visual.Size = if isCorner
+				then UDim2.fromOffset(HANDLE, HANDLE)
+				else (if ax == 0 then UDim2.fromOffset(EDGE_BAR_L, EDGE_BAR_T) else UDim2.fromOffset(EDGE_BAR_T, EDGE_BAR_L))
+			visual.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			visual.BorderSizePixel = 0
+			visual.Active = false
+			visual.ZIndex = 11
+			visual.Parent = h
+			ui.corner(visual, 2)
+			ui.stroke(visual, Color3.fromRGB(30, 30, 30), 1)
 			h.MouseEnter:Connect(function()
-				h.BackgroundColor3 = Theme.get().accent
+				visual.BackgroundColor3 = Theme.get().accent
 			end)
 			h.MouseLeave:Connect(function()
-				h.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+				visual.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 			end)
 			h.InputBegan:Connect(function(input)
 				if input.UserInputType == Enum.UserInputType.MouseButton1 then
 					beginDrag("resize", { ax = ax, ay = ay })
 				end
 			end)
-			table.insert(handles, { frame = h, ax = ax, ay = ay })
+			table.insert(handles, { frame = h, visual = visual, ax = ax, ay = ay, isCorner = isCorner })
 		end
 		-- 4 corners + 4 edge bars
 		makeHandle(-1, -1); makeHandle(1, -1); makeHandle(-1, 1); makeHandle(1, 1)
@@ -602,6 +619,43 @@ function CaptureHUD.create(deps)
 	-- ------------------------------------------------------------------
 	-- Per-frame layout
 
+	local function scheduleAutoFit(x: number, y: number, w: number, h: number)
+		if not ctx.active or ctx.busy or isScene() or state.framingMode ~= "Auto" then
+			ctx.lastAutoFitSignature = nil
+			return
+		end
+		local target = rig.getSelectedModel()
+		if not target then
+			ctx.lastAutoFitSignature = nil
+			return
+		end
+		local signature = table.concat({
+			tostring(target), x, y, w, h,
+			string.format("%.4f", state.fov or 0),
+			string.format("%.4f", state.orbitYaw or 0),
+			string.format("%.4f", state.orbitPitch or 0),
+			string.format("%.4f", state.orbitRoll or 0),
+			tostring(state.centerMode),
+			tostring(state.centerCustomPart),
+			string.format("%.3f", state.fitPadding or 0),
+		}, "|")
+		if signature == ctx.lastAutoFitSignature then return end
+		ctx.lastAutoFitSignature = signature
+		ctx.autoFitToken += 1
+		local token = ctx.autoFitToken
+		-- Debounce resize/viewport churn. One exact solve runs when the handles
+		-- settle, instead of walking every part corner on every drag frame.
+		task.delay(0.06, function()
+			if token ~= ctx.autoFitToken or not ctx.active or ctx.busy then return end
+			if isScene() or state.framingMode ~= "Auto" or rig.getSelectedModel() ~= target then return end
+			-- Preset application already solved the exact target before starting
+			-- its camera tween; do not cancel that deliberate transition with a
+			-- redundant post-layout snap.
+			if rig.isTweening and rig.isTweening() then return end
+			if deps.refitForFrameChange then deps.refitForFrameChange() end
+		end)
+	end
+
 	local function layout()
 		local vp = viewportSize()
 		if vp.X <= 0 then return end
@@ -611,6 +665,7 @@ function CaptureHUD.create(deps)
 		local x, y, w, h = ctx.resolveRect()
 		if w <= 0 then return end
 		ctx.lastRectPx = { x = x, y = y, w = w, h = h }
+		scheduleAutoFit(x, y, w, h)
 
 		local framed = (not isScene()) and rig.getFrameInfo() ~= nil
 		local t = Theme.get()
@@ -635,9 +690,20 @@ function CaptureHUD.create(deps)
 		outlineStroke.Transparency = if framed or isScene() then 0 else 0.35
 
 		-- Handles on corners/edges (outside look comes from centering on the line).
+		local chromeScale = math.clamp(state.uiScale or 1, 1, 1.5)
 		for _, hd in handles do
 			local hx = x + (hd.ax + 1) / 2 * w
 			local hy = y + (hd.ay + 1) / 2 * h
+			hd.frame.Size = if hd.isCorner
+				then UDim2.fromOffset(HANDLE_HIT * chromeScale, HANDLE_HIT * chromeScale)
+				else (if hd.ax == 0
+					then UDim2.fromOffset(EDGE_HIT_L * chromeScale, EDGE_HIT_T * chromeScale)
+					else UDim2.fromOffset(EDGE_HIT_T * chromeScale, EDGE_HIT_L * chromeScale))
+			hd.visual.Size = if hd.isCorner
+				then UDim2.fromOffset(HANDLE * chromeScale, HANDLE * chromeScale)
+				else (if hd.ax == 0
+					then UDim2.fromOffset(EDGE_BAR_L * chromeScale, EDGE_BAR_T * chromeScale)
+					else UDim2.fromOffset(EDGE_BAR_T * chromeScale, EDGE_BAR_L * chromeScale))
 			hd.frame.Position = UDim2.fromOffset(hx, hy)
 			hd.frame.Visible = not ctx.busy
 		end
@@ -646,10 +712,11 @@ function CaptureHUD.create(deps)
 		-- gutter so the inward-facing half of every resize handle receives input
 		-- reliably instead of the orbit surface underneath it.
 		interior.Visible = framed and not ctx.busy
-		interior.Position = UDim2.fromOffset(x + INTERIOR_INSET, y + INTERIOR_INSET)
+		local interiorInset = INTERIOR_INSET * chromeScale
+		interior.Position = UDim2.fromOffset(x + interiorInset, y + interiorInset)
 		interior.Size = UDim2.fromOffset(
-			math.max(0, w - 2 * INTERIOR_INSET),
-			math.max(0, h - 2 * INTERIOR_INSET)
+			math.max(0, w - 2 * interiorInset),
+			math.max(0, h - 2 * interiorInset)
 		)
 
 		-- Badge + hint
@@ -671,7 +738,7 @@ function CaptureHUD.create(deps)
 		if isScene() then
 			hintLabel.Text = "Frame with Studio's camera · drag the size badge to move the crop · handles resize"
 		elseif framed then
-			hintLabel.Text = "Drag inside to orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
+			hintLabel.Text = "F = fit once · drag inside = orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
 		else
 			hintLabel.Text = "Click a model in the viewport to frame it"
 		end
@@ -809,6 +876,8 @@ function CaptureHUD.create(deps)
 	-- Start over: the shared rect re-derives from defaults on the next layout.
 	local function resetRects()
 		ctx.rect.initialized = false
+		ctx.lastAutoFitSignature = nil
+		ctx.autoFitToken += 1
 	end
 
 	local function applyCropRect(saved)

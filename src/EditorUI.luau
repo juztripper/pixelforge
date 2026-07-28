@@ -57,6 +57,7 @@ function EditorUI.create(deps)
 	root.BorderSizePixel = 0
 	Theme.mark(root, "mainBg")
 	root.Parent = widget
+	deps.ui.registerScaleRoot(root)
 	Theme.addRoot(root)
 
 	local ui = deps.ui.bind(widget, root)
@@ -118,9 +119,10 @@ function EditorUI.create(deps)
 	ctx.scroll = scroll
 
 	local function layoutWorkspace()
-		local wide = workspace.AbsoluteSize.X >= TWO_COLUMN_MIN_W
+		local workspaceSize = ui.getLogicalAbsoluteSize(workspace)
+		local wide = workspaceSize.X >= TWO_COLUMN_MIN_W
 		if wide then
-			local leftW = math.min(PREVIEW_COLUMN_W, math.floor(workspace.AbsoluteSize.X * 0.56))
+			local leftW = math.min(PREVIEW_COLUMN_W, math.floor(workspaceSize.X * 0.56))
 			previewColumn.Position = UDim2.fromOffset(0, 0)
 			previewColumn.Size = UDim2.new(0, leftW, 1, 0)
 			divider.Visible = true
@@ -129,7 +131,7 @@ function EditorUI.create(deps)
 			scroll.Position = UDim2.fromOffset(leftW + 1, 0)
 			scroll.Size = UDim2.new(1, -leftW - 1, 1, 0)
 		else
-			local previewH = math.min(420, math.max(300, math.floor(workspace.AbsoluteSize.Y * 0.56)))
+			local previewH = math.min(420, math.max(300, math.floor(workspaceSize.Y * 0.56)))
 			previewColumn.Position = UDim2.fromOffset(0, 0)
 			previewColumn.Size = UDim2.new(1, 0, 0, previewH)
 			divider.Visible = true
@@ -140,6 +142,10 @@ function EditorUI.create(deps)
 		end
 	end
 	workspace:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutWorkspace)
+	local disconnectScaleLayout = ui.onUserScaleChanged(function()
+		task.defer(layoutWorkspace)
+	end)
+	root.Destroying:Connect(disconnectScaleLayout)
 	task.defer(layoutWorkspace)
 
 	local footer = Instance.new("Frame")

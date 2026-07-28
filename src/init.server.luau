@@ -59,6 +59,27 @@ end
 local DEFAULT_ICON_SIZE = 256
 local DEFAULT_SOLID_BG = Color3.fromRGB(40, 44, 52)
 
+-- Accessibility preferences are global UI choices, not capture styling. They
+-- persist independently of presets and deliberately survive Start over.
+local preferences = { version = 1, uiScale = 1.0 }
+do
+	local ok, raw = pcall(function()
+		return plugin:GetSetting(SETTING_PREFIX .. "preferences_v1")
+	end)
+	if ok and type(raw) == "table" then
+		local requested = tonumber(raw.uiScale)
+		if requested == requested then
+			local best, bestDistance = 1.0, math.huge
+			for _, allowed in { 1.0, 1.25, 1.5 } do
+				local distance = math.abs(requested - allowed)
+				if distance < bestDistance then best, bestDistance = allowed, distance end
+			end
+			preferences.uiScale = best
+		end
+	end
+	UIModule.setUserScale(preferences.uiScale)
+end
+
 local state = {
 	-- Output
 	iconWidth = DEFAULT_ICON_SIZE,
@@ -72,8 +93,18 @@ local state = {
 	orbitDistance = 1.0,
 	panX = 0,
 	panY = 0,
+	framingMode = "Manual", -- Auto is opt-in; pan/zoom and legacy presets remain Manual
+	fitPadding = 0, -- percent inset per capture-frame edge
 	centerMode = "Model", -- "Model" | "PrimaryPart" | "Custom"
 	centerCustomPart = nil, -- BasePart?, memory-only
+	particleMode = "As authored", -- | "Hidden" | "Upright sprites"
+	studioLightEnabled = false,
+	studioLightAzimuth = -35,
+	studioLightElevation = 35,
+	studioLightStrength = 2,
+	studioFillStrength = 0.35,
+	studioLightShadows = true,
+	uiScale = preferences.uiScale,
 	-- Capture source + background
 	captureSource = "Selected model", -- | "Whole view"
 	backgroundMode = "Transparent", -- | "Solid"
@@ -275,6 +306,41 @@ editorUI = EditorUI.create({
 hud = CaptureHUD.create(hudDeps)
 hud.setActive(false)
 
+-- Live preview for the optional capture light. The rig is ordinary temporary
+-- Studio geometry, never authored Lighting; it closes before every screenshot
+-- and is recreated afterward if the session still needs it.
+local lightPreview = { refresh = function() end, close = function() end }
+do
+	local StudioLight = require(script:WaitForChild("StudioLight"))
+	local closeCurrent = nil
+	local refreshToken = 0
+
+	lightPreview.close = function()
+		refreshToken += 1
+		if closeCurrent then
+			pcall(closeCurrent)
+			closeCurrent = nil
+		end
+	end
+
+	lightPreview.refresh = function()
+		refreshToken += 1
+		local token = refreshToken
+		task.delay(0.05, function()
+			if token ~= refreshToken then return end
+			if closeCurrent then
+				pcall(closeCurrent)
+				closeCurrent = nil
+			end
+			if not hud.isActive() or hud.isBusy() or RunService:IsRunning() then return end
+			if state.captureSource ~= "Selected model" or not state.studioLightEnabled then return end
+			local target = rig.getSelectedModel()
+			if not target then return end
+			closeCurrent = StudioLight.begin(target, state)
+		end)
+	end
+end
+
 -- Adapter: Capture.run drives its captureButton dep's Text through the
 -- capture ("Capturing..." → "Retake"/"Capture now"); the HUD derives its busy
 -- state from that so the backend stays byte-identical.
@@ -282,7 +348,9 @@ local decoyCaptureButton = Instance.new("TextButton")
 decoyCaptureButton.Name = "PixelForgeCaptureState"
 decoyCaptureButton.Text = "Capture now"
 decoyCaptureButton:GetPropertyChangedSignal("Text"):Connect(function()
-	hud.setBusy(decoyCaptureButton.Text == "Capturing...")
+	local capturing = decoyCaptureButton.Text == "Capturing..."
+	hud.setBusy(capturing)
+	if capturing then lightPreview.close() else lightPreview.refresh() end
 end)
 
 local captureCtl = CaptureModule.create({
@@ -355,11 +423,20 @@ do
 		if active then
 			studio.take()
 			hud.setActive(true)
-			task.defer(rig.resumeCamera)
+			task.defer(function()
+				rig.resumeCamera()
+				-- Auto framing resolves once more after the HUD has produced its
+				-- real, vertically offset capture rectangle.
+				if state.captureSource == "Selected model" and state.framingMode == "Auto" then
+					task.defer(function() rig.refitCurrent(false) end)
+				end
+				lightPreview.refresh()
+			end)
 			-- Capture-first workflow: keep the editor hidden until pixels exist.
 			if widget.Enabled then setWidgetEnabled(false) end
 			editorUI.refreshUploaderReadiness()
 		else
+			lightPreview.close()
 			animationPose.clear()
 			hud.setActive(false)
 			rig.rememberCamera()
@@ -437,6 +514,7 @@ rig.startWatcher()
 -- Fold rig-driven state changes into every surface (pull-based resync).
 rig.subscribe(function()
 	hud.refreshFromState()
+	lightPreview.refresh()
 end)
 
 -- =====================================================================
@@ -664,6 +742,7 @@ do
 		end
 		hud.refreshFromState()
 		editorUI.refreshPresetLists()
+		if v == "Whole view" then lightPreview.close() else lightPreview.refresh() end
 		if doFit and v == "Selected model" and not RunService:IsRunning() then
 			local m = rig.getSelectedModel()
 			if m then
@@ -673,9 +752,8 @@ do
 		end
 	end
 
-	-- Selection is deliberately camera-neutral. A viewport click may choose a
-	-- new target, refresh contextual controls, and clear a pose that belonged to
-	-- the previous rig, but only explicit Fit/F actions may move the camera.
+	-- Auto framing makes target changes immediately useful; Manual preserves the
+	-- camera-neutral workflow for deliberate compositions.
 	Selection.SelectionChanged:Connect(function()
 		if not hud.isActive() then return end
 		if state.captureSource ~= "Selected model" then return end
@@ -685,9 +763,19 @@ do
 		if hud.isBusy() then return end
 		if not animationPose.targetStillValid() then animationPose.clear() end
 		hud.refreshFromState()
+		lightPreview.refresh()
 		local selectedTarget = rig.getSelectedModel()
 		if selectedTarget then
-			bridgeNativeFrameShortcut(selectedTarget)
+			if state.framingMode == "Auto" then
+				state.lastFitTarget = selectedTarget
+				task.defer(function()
+					if rig.getSelectedModel() == selectedTarget and not hud.isBusy() then
+						rig.fitOrAdopt(selectedTarget)
+					end
+				end)
+			else
+				bridgeNativeFrameShortcut(selectedTarget)
+			end
 		else
 			nativeFrameBridgeToken += 1
 			local cam = Workspace.CurrentCamera
@@ -715,13 +803,37 @@ do
 		state.backgroundMode = mode
 	end
 	hudDeps.fitToFrame = function()
+		-- Fit/F is a one-shot command. The persistent mode changes only through
+		-- the visible Auto Fit toggle or a newly saved explicit preset.
 		rig.frameCameraOnSelection(false)
+		hud.refreshFromState()
+	end
+	hudDeps.setFramingMode = function(mode)
+		state.framingMode = if mode == "Manual" then "Manual" else "Auto"
+		if state.framingMode == "Auto" then
+			rig.refitCurrent(false)
+			setStatus("Auto Fit: ON — model will stay inside the frame.")
+		else
+			setStatus("Auto Fit: OFF — pan and zoom stay exactly as set.")
+		end
+		hud.refreshFromState()
+	end
+	hudDeps.setFitPadding = function(value)
+		state.fitPadding = math.clamp(tonumber(value) or 0, 0, 20)
+		if state.framingMode == "Auto" then rig.refitCurrent(false) end
+		hud.refreshFromState()
+	end
+	hudDeps.refitForFrameChange = function()
+		if state.framingMode == "Auto" then rig.refitCurrent(false) end
 	end
 	hudDeps.applyRecipe = function(name, yaw, pitch, roll)
 		state.orbitYaw, state.orbitPitch, state.orbitRoll = yaw, pitch, roll
-		if not rig.applyOrbitTweened() then
+		if not rig.getSelectedModel() then
 			setStatus("Select a Model or Part to see the " .. name .. " view.", true)
 		else
+			-- Recipes frame once at the requested angle but never change the
+			-- persistent Auto/Manual choice.
+			rig.frameCameraOnSelection(false)
 			setStatus("View: " .. name)
 		end
 		hud.refreshFromState()
@@ -740,8 +852,58 @@ do
 				setStatus("Pivot: select a Part in Explorer first — using Model bounds until then.", true)
 			end
 		end
-		if rig.getFrameInfo() then rig.applyOrbit() end
+		if rig.getFrameInfo() then
+			if state.framingMode == "Auto" then rig.refitCurrent(false) else rig.applyOrbit() end
+		end
 	end
+	hudDeps.setParticleMode = function(mode)
+		if mode ~= "Hidden" and mode ~= "Upright sprites" then mode = "As authored" end
+		state.particleMode = mode
+		setStatus("Particles: " .. mode)
+		hud.refreshFromState()
+	end
+	hudDeps.setStudioLightEnabled = function(enabled)
+		state.studioLightEnabled = enabled == true
+		setStatus(if state.studioLightEnabled
+			then "Capture light enabled — previewing in the viewport."
+			else "Using the scene's authored lighting only.")
+		hud.refreshFromState()
+		lightPreview.refresh()
+	end
+	hudDeps.setStudioLightValue = function(key, value)
+		local ranges = {
+			studioLightAzimuth = { -180, 180 },
+			studioLightElevation = { -80, 80 },
+			studioLightStrength = { 0, 8 },
+			studioFillStrength = { 0, 4 },
+		}
+		if key == "studioLightShadows" then
+			state.studioLightShadows = value == true
+		elseif ranges[key] then
+			local range = ranges[key]
+			state[key] = math.clamp(tonumber(value) or state[key], range[1], range[2])
+		end
+		hud.refreshFromState()
+		lightPreview.refresh()
+	end
+	hudDeps.setUiScale = function(value)
+		local requested = tonumber(value) or 1
+		local best, bestDistance = 1, math.huge
+		for _, allowed in { 1, 1.25, 1.5 } do
+			local distance = math.abs(requested - allowed)
+			if distance < bestDistance then best, bestDistance = allowed, distance end
+		end
+		state.uiScale = best
+		preferences.uiScale = best
+		UIModule.setUserScale(best)
+		pcall(function()
+			plugin:SetSetting(SETTING_PREFIX .. "preferences_v1", preferences)
+		end)
+		hud.refreshFromState()
+		setStatus(string.format("Interface size: %d%%", math.floor(best * 100 + 0.5)))
+	end
+	editorCallbacks.setUiScale = hudDeps.setUiScale
+	editorCallbacks.getUiScale = function() return state.uiScale end
 	hudDeps.getPresetNames = function()
 		local list = if state.captureSource == "Whole view" then scenePresets else presets
 		local names = {}
@@ -807,10 +969,11 @@ do
 		if state.originalBuffer then
 			editorUI.requestEditRender()
 		end
+		lightPreview.refresh()
 	end
 
 	local function applyModelPreset(p)
-		local v = p.values
+		local v = Presets.sanitizeValues(p.values) or p.values
 		applyMode("Selected model", false)
 		state.iconWidth = Presets.clampOutputDimension(v.iconWidth, DEFAULT_ICON_SIZE)
 		state.iconHeight = Presets.clampOutputDimension(v.iconHeight, DEFAULT_ICON_SIZE)
@@ -823,7 +986,16 @@ do
 		state.panX = v.panX
 		state.panY = v.panY
 		state.centerMode = v.centerMode
+		state.framingMode = v.framingMode
+		state.fitPadding = v.fitPadding
 		state.backgroundMode = v.backgroundMode
+		state.particleMode = v.particleMode
+		state.studioLightEnabled = v.studioLightEnabled
+		state.studioLightAzimuth = v.studioLightAzimuth
+		state.studioLightElevation = v.studioLightElevation
+		state.studioLightStrength = v.studioLightStrength
+		state.studioFillStrength = v.studioFillStrength
+		state.studioLightShadows = v.studioLightShadows
 		state.keyA = Presets.color3FromRGB(v.keyA)
 		state.keyB = Presets.color3FromRGB(v.keyB)
 		state.solidBg = Presets.color3FromRGB(v.solidBg)
@@ -1097,7 +1269,7 @@ do
 	local batchFrameKeys = {
 		"captureSource", "iconWidth", "iconHeight", "cropRect", "fov",
 		"orbitYaw", "orbitPitch", "orbitRoll", "orbitDistance", "panX", "panY",
-		"centerMode", "centerCustomPart",
+		"centerMode", "centerCustomPart", "framingMode", "fitPadding",
 	}
 	local function readBatchFrame()
 		local out = {}
@@ -1152,7 +1324,11 @@ do
 		widget = batchWidget,
 		UIModule = UIModule,
 		state = state,
-		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, RANGES = rig.RANGES },
+		rig = {
+			orbitTargetCFrame = rig.orbitTargetCFrame,
+			computeFitOrbit = rig.computeFitOrbit,
+			RANGES = rig.RANGES,
+		},
 		viewport = batchViewport,
 		captureTarget = captureCtl.captureTarget,
 		CaptureMath = CaptureMath,
@@ -1292,6 +1468,7 @@ end
 -- =====================================================================
 
 editorCallbacks.startOver = function()
+	lightPreview.close()
 	local RESET_SETTING_KEYS = {
 		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch", "orbitRoll",
 		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
@@ -1328,7 +1505,16 @@ editorCallbacks.startOver = function()
 	state.panY = 0
 	state.centerMode = "Model"
 	state.centerCustomPart = nil
+	state.framingMode = "Manual"
+	state.fitPadding = 0
 	state.backgroundMode = "Transparent"
+	state.particleMode = "As authored"
+	state.studioLightEnabled = false
+	state.studioLightAzimuth = -35
+	state.studioLightElevation = 35
+	state.studioLightStrength = 2
+	state.studioFillStrength = 0.35
+	state.studioLightShadows = true
 	state.keyA = Color3.fromRGB(255, 0, 255)
 	state.keyB = Color3.fromRGB(0, 255, 0)
 	state.solidBg = DEFAULT_SOLID_BG
@@ -1388,6 +1574,7 @@ end
 -- =====================================================================
 
 plugin.Unloading:Connect(function()
+	pcall(lightPreview.close)
 	pcall(studio.restore)
 	pcall(function() hud.destroy() end)
 	pcall(function() rig.destroy() end)

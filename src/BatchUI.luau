@@ -202,6 +202,11 @@ function BatchUI.create(deps)
 	local function frameTarget(model, v)
 		local cam = Workspace.CurrentCamera
 		if not cam then return end
+		if v.framingMode == "Auto" and rig.computeFitOrbit then
+			local viewportSize = cam.ViewportSize
+			local viewportAspect = if viewportSize.Y > 0 then viewportSize.X / viewportSize.Y else nil
+			v.orbitDistance, v.panX, v.panY = rig.computeFitOrbit(model, v, viewportAspect)
+		end
 		local cf = rig.orbitTargetCFrame(model, v)
 		cam.CameraType = Enum.CameraType.Scriptable
 		cam.CFrame = cf
@@ -391,6 +396,7 @@ function BatchUI.create(deps)
 		root.Size = UDim2.fromScale(1, 1)
 		Theme.mark(root, "mainBg")
 		root.Parent = widget
+		deps.UIModule.registerScaleRoot(root)
 		Theme.addRoot(root)
 
 		ui = deps.UIModule.bind(widget, root)
@@ -1048,7 +1054,9 @@ function BatchUI.create(deps)
 					table.insert(trace, "Assets: preload complete")
 					local target = sandbox.target
 					task.wait(0.15)
-					local v = WorkflowSchema.deepCopy(job.presetValues)
+					local rawValues = WorkflowSchema.deepCopy(job.presetValues)
+					local v = Presets.sanitizeValues(rawValues) or rawValues
+					v.iconWidth, v.iconHeight = job.width, job.height
 					frameTarget(target, v)
 					viewport.begin(target, v)
 					table.insert(trace, "Viewport: framed with " .. job.presetName)
@@ -1060,6 +1068,13 @@ function BatchUI.create(deps)
 						iconWidth = job.width, iconHeight = job.height,
 						backgroundMode = v.backgroundMode,
 						keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+						particleMode = v.particleMode,
+						studioLightEnabled = v.studioLightEnabled,
+						studioLightAzimuth = v.studioLightAzimuth,
+						studioLightElevation = v.studioLightElevation,
+						studioLightStrength = v.studioLightStrength,
+						studioFillStrength = v.studioFillStrength,
+						studioLightShadows = v.studioLightShadows,
 						frameValues = vModel,
 						cropRect = if vModel.cropRect then {
 							cx = vModel.cropRect[1], cy = vModel.cropRect[2],
@@ -1134,12 +1149,12 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: individual framing. Recreate the exact job clone + mutation recipe;
 	-- the item keeps its own preset/size/effects while only camera values change.
-	buildAdjust = function(items, item, doSave, doUpload)
+	buildAdjust = function(items, item, doSave, doUpload, reviewCanvasPosition)
 		clearCnt()
 		restoreActiveStage()
 		local v = item.presetValues
 		if not item.model or not item.model.Parent then
-			buildReview(items, doSave, doUpload)
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
 			setStatus("That target no longer exists.", true)
 			return
 		end
@@ -1151,18 +1166,20 @@ function BatchUI.create(deps)
 			focus = cam.Focus, subject = cam.CameraSubject,
 		} or nil
 		local frameValues = WorkflowSchema.deepCopy(item.frameValues or v)
+		frameValues.framingMode = if frameValues.framingMode == "Auto" then "Auto" else "Manual"
+		frameValues.fitPadding = math.clamp(tonumber(frameValues.fitPadding) or 0, 0, 20)
 		local resetValues = item.presetFrameValues or v
 		local sandboxHandle, sandboxError = SubjectSandbox.open(WorkflowSchema, item.model, item.changes or {})
 		if not sandboxHandle then
 			studioSnapshot.restore()
-			buildReview(items, doSave, doUpload)
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
 			setStatus("Could not prepare " .. item.name .. ": " .. tostring(sandboxError), true)
 			return
 		end
 		local ready, readyError = sandboxHandle.awaitReady(3)
 		if not ready then
 			sandboxHandle.close(); studioSnapshot.restore()
-			buildReview(items, doSave, doUpload)
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
 			setStatus("Could not prepare " .. item.name .. ": " .. tostring(readyError), true)
 			return
 		end
@@ -1189,7 +1206,7 @@ function BatchUI.create(deps)
 
 		local previewPanel = ui.makePanel(cnt, { title = "Frame " .. item.name, order = 1 })
 		local tip = ui.makeLabel(
-			"The Studio viewport is the live preview. Adjust only this icon below; the selected preset's size, crop, background, and effects stay applied.",
+			"The Studio viewport is the live preview. Auto Fit uses this model's complete bounds and the real capture frame; zoom or pan switches only this icon to Manual.",
 			previewPanel.content, { size = 12, role = "subText", wrap = true, autoHeight = true })
 		tip.LayoutOrder = 1
 		local live = ui.makePill(previewPanel.titleRow)
@@ -1209,24 +1226,66 @@ function BatchUI.create(deps)
 			{ key = "panY", label = "Pan Y", min = R.panMin, max = R.panMax },
 		}
 		local sliders = {}
+		local autoFitControl
+		local function applyFrameAndSync(forceOneShotFit: boolean?)
+			local persistentMode = frameValues.framingMode
+			if forceOneShotFit then frameValues.framingMode = "Auto" end
+			frameTarget(target, frameValues)
+			frameValues.framingMode = persistentMode
+			for _, def in defs do
+				state[def.key] = frameValues[def.key]
+				if sliders[def.key] then sliders[def.key].setValue(frameValues[def.key], false) end
+			end
+			state.framingMode = frameValues.framingMode
+			state.fitPadding = frameValues.fitPadding
+			local manual = frameValues.framingMode == "Manual"
+			for _, key in { "orbitDistance", "panX", "panY" } do
+				if sliders[key] then sliders[key].frame.Visible = manual end
+			end
+		end
+		autoFitControl = ui.makeCheckbox(controlsPanel.content, {
+			label = "Keep this icon fitted",
+			default = frameValues.framingMode == "Auto",
+			onChange = function(enabled)
+				frameValues.framingMode = if enabled then "Auto" else "Manual"
+				applyFrameAndSync()
+			end,
+		})
+		autoFitControl.frame.LayoutOrder = 1
 		for order, def in defs do
 			local slider = ui.makeSlider(controlsPanel.content, {
 				label = def.label, min = def.min, max = def.max,
 				default = frameValues[def.key], suffix = def.suffix,
 				onChange = function(value)
 					frameValues[def.key] = value
-					state[def.key] = value
-					frameTarget(target, frameValues)
+					if def.key == "orbitDistance" or def.key == "panX" or def.key == "panY" then
+						frameValues.framingMode = "Manual"
+						autoFitControl.setValue(false, false)
+					end
+					applyFrameAndSync()
 				end,
 			})
-			slider.frame.LayoutOrder = order
+			slider.frame.LayoutOrder = order + 1
 			sliders[def.key] = slider
 		end
+		for _, key in { "orbitDistance", "panX", "panY" } do
+			sliders[key].frame.Visible = frameValues.framingMode == "Manual"
+		end
+
+		local fitBtn = ui.makeButton("Fit this icon", controlsPanel.content, { variant = "primary" })
+		ui.addButtonIcon(fitBtn, "move", { size = 12, role = "imageAccentText" })
+		fitBtn.LayoutOrder = #defs + 2
+		fitBtn.MouseButton1Click:Connect(function()
+			applyFrameAndSync(true)
+			autoFitControl.setValue(frameValues.framingMode == "Auto", false)
+			setStatus(item.name .. " fitted once; Keep this icon fitted was preserved.")
+		end)
 
 		local resetBtn = ui.makeButton("Reset to preset", controlsPanel.content, {})
 		ui.addButtonIcon(resetBtn, "reset", { size = 12 })
-		resetBtn.LayoutOrder = #defs + 1
+		resetBtn.LayoutOrder = #defs + 3
 		resetBtn.MouseButton1Click:Connect(function()
+			local persistentMode = frameValues.framingMode
 			for _, def in defs do
 				frameValues[def.key] = resetValues[def.key]
 				state[def.key] = resetValues[def.key]
@@ -1236,7 +1295,10 @@ function BatchUI.create(deps)
 				frameValues.cropRect = table.clone(resetValues.cropRect)
 				viewport.applyCropRect(resetValues.cropRect)
 			end
-			frameTarget(target, frameValues)
+			frameValues.framingMode = persistentMode
+			frameValues.fitPadding = resetValues.fitPadding or 0
+			autoFitControl.setValue(frameValues.framingMode == "Auto", false)
+			applyFrameAndSync()
 		end)
 
 		local actionRow = makeFixedRow(58)
@@ -1255,6 +1317,13 @@ function BatchUI.create(deps)
 				iconWidth = item.width, iconHeight = item.height,
 				backgroundMode = v.backgroundMode,
 				keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+				particleMode = v.particleMode,
+				studioLightEnabled = v.studioLightEnabled,
+				studioLightAzimuth = v.studioLightAzimuth,
+				studioLightElevation = v.studioLightElevation,
+				studioLightStrength = v.studioLightStrength,
+				studioFillStrength = v.studioFillStrength,
+				studioLightShadows = v.studioLightShadows,
 				frameValues = frameValues,
 				cropRect = if frameValues.cropRect then {
 					cx = frameValues.cropRect[1], cy = frameValues.cropRect[2],
@@ -1278,7 +1347,7 @@ function BatchUI.create(deps)
 			end
 			s.running = false
 			leaveAdjust()
-			buildReview(items, doSave, doUpload)
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
 			setStatus(if ok and buf then item.name .. " recaptured." else "Recapture failed: " .. tostring(item.capError), not (ok and buf))
 		end)
 
@@ -1287,14 +1356,14 @@ function BatchUI.create(deps)
 		ui.addButtonIcon(cancel, "chevronLeft", { size = 11 })
 		cancel.MouseButton1Click:Connect(function()
 			leaveAdjust()
-			buildReview(items, doSave, doUpload)
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
 		end)
 		setStatus("Adjust " .. item.name .. " in the Studio viewport, then recapture it.")
 	end
 
 	-- ------------------------------------------------------------------
 	-- Stage: review. Keep/skip grid of thumbnails; export or back.
-	buildReview = function(items, doSave, doUpload)
+	buildReview = function(items, doSave, doUpload, restoreCanvasPosition)
 		clearCnt()
 		local THUMB = 96
 
@@ -1442,8 +1511,9 @@ function BatchUI.create(deps)
 				adjust.ZIndex = 4
 				ui.addTooltip(adjust, "Preview and adjust this icon's framing")
 				adjust.MouseButton1Click:Connect(function()
+					local reviewCanvasPosition = cnt.CanvasPosition
 					cleanupReviewImages()
-					buildAdjust(items, it, doSave, doUpload)
+					buildAdjust(items, it, doSave, doUpload, reviewCanvasPosition)
 				end)
 			else
 				local inspect = ui.makeButton("Inspect", card, { width = 54, height = 20, size = 10 })
@@ -1528,6 +1598,22 @@ function BatchUI.create(deps)
 			cleanupReviewImages()
 			buildSetup()
 		end)
+
+		if restoreCanvasPosition then
+			-- AutomaticCanvasSize settles after the cards and fixed action row.
+			-- Re-apply throughout that short window so a return from framing
+			-- lands at the same place in both Simple and Workflow review grids.
+			local function restoreReviewScroll()
+				if reviewPanel.frame.Parent then
+					cnt.CanvasPosition = restoreCanvasPosition
+				end
+			end
+			task.defer(restoreReviewScroll)
+			local settle = cnt:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(restoreReviewScroll)
+			task.delay(0.3, function()
+				settle:Disconnect()
+			end)
+		end
 
 		setStatus(string.format("%d / %d kept. Reframe any icon that needs attention, then Export.", countKept(), #items))
 	end

@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.1.0"
+Changelog.VERSION = "2.2.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,19 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.2.0",
+		date = "2026-07-28",
+		changes = {
+			"Auto Fit is now exact and portable. PixelForge projects every corner of the complete target into the real capture rectangle, including its off-centre position, output aspect, viewport size, FOV, camera angle, roll, depth, and pivot. The limiting edges touch the frame without clipping, and the same preset adapts independently to differently-sized models in single capture, Batch Export, and Capture Workflows.",
+			"Framing now has a clear opt-in Auto / Manual contract: an always-visible Auto Fit: ON / OFF button beside Model is the persistent toggle, while F, Frame Selection, view recipes, and Fit this icon fit once without changing that choice. Startup, Start over, and legacy or unmarked presets stay Manual; newly saved presets remember an explicit Auto choice. While Auto is on it stays fitted after frame, model, view, FOV, pivot, pose, or viewport changes, optional Fit padding adds deliberate breathing room, and a manual zoom or pan visibly switches Auto Fit off while keeping the user's exact composition.",
+			"Interface size can be set to 100%, 125%, or 150% and persists independently of presets and Start over. The capture bar scales with that preference, Capture settings now grows and shrinks live with its visible controls and scrolls only when content exceeds the available viewport, and every capture handle has a much larger hit target.",
+			"Particle capture is controllable per preset: keep authored particles, hide them, or make particle sprites face the camera with a stable world-up orientation. Particle travel and the source model are never rewritten.",
+			"An optional key and fill light is previewed live and adds controllable angle, height, strength, fill, and shadows without changing the place's authored Lighting. The same temporary rig is recreated for capture, and every light and renderer change is restored even when capture fails.",
+			"Fixed Humanoid name and health displays from other models appearing in icons, and tightened isolation so non-target effects nested under Attachments cannot leak into selected-model captures.",
+			"Batch Export Review now returns to the same scroll position after previewing, reframing, or recapturing an icon, in both Simple and Capture Workflow batches.",
+		},
+	},
 	{
 		version = "2.1.0",
 		date = "2026-07-15",

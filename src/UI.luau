@@ -30,6 +30,127 @@ local Colors = require(script.Parent.Colors)
 
 local UI = {}
 
+-- ---------------------------------------------------------------------------
+-- User interface scale
+--
+-- Dock roots opt in through registerScaleRoot(). The viewport HUD deliberately
+-- does not register its root: capture-frame coordinates must remain a physical
+-- 1:1 match with Camera.ViewportSize. A registered root is made into a logical
+-- canvas by shrinking its parent-relative Size by the inverse scale and then
+-- applying UIScale, so it still covers the complete physical PluginGui.
+
+local USER_SCALE_MIN = 0.75
+local USER_SCALE_MAX = 2
+local userScale = 1
+local scaleRoots = setmetatable({}, { __mode = "k" })
+local scaleListeners = {}
+
+local function sanitizeUserScale(value: any): number
+	local n = tonumber(value) or 1
+	if n ~= n or math.abs(n) == math.huge then n = 1 end
+	return math.clamp(n, USER_SCALE_MIN, USER_SCALE_MAX)
+end
+
+local function applyScaleRoot(root: GuiObject, record)
+	if not root.Parent then return end
+	local scale = userScale
+	-- UIScale affects its parent as well as descendants. The inverse logical
+	-- Size keeps the rendered root exactly as large as its physical host.
+	root.Size = UDim2.fromScale(1 / scale, 1 / scale)
+	record.uiScale.Scale = scale
+end
+
+function UI.setUserScale(value: any)
+	local nextScale = sanitizeUserScale(value)
+	if math.abs(nextScale - userScale) < 0.0001 then return end
+	userScale = nextScale
+	for root, record in scaleRoots do
+		if root.Parent then
+			applyScaleRoot(root, record)
+		else
+			if record.destroying then record.destroying:Disconnect() end
+			scaleRoots[root] = nil
+		end
+	end
+	for callback in scaleListeners do
+		pcall(callback, userScale)
+	end
+end
+
+function UI.getUserScale(): number
+	return userScale
+end
+
+function UI.onUserScaleChanged(callback): () -> ()
+	scaleListeners[callback] = true
+	return function()
+		scaleListeners[callback] = nil
+	end
+end
+
+function UI.registerScaleRoot(root: GuiObject): () -> ()
+	local existing = scaleRoots[root]
+	if existing then
+		applyScaleRoot(root, existing)
+		return function() end
+	end
+
+	local scaler = Instance.new("UIScale")
+	scaler.Name = "PixelForgeUserScale"
+	scaler.Parent = root
+	local record = { uiScale = scaler, destroying = nil }
+	scaleRoots[root] = record
+	applyScaleRoot(root, record)
+
+	local removed = false
+	local function unregister(restore: boolean?)
+		if removed then return end
+		removed = true
+		if record.destroying then
+			record.destroying:Disconnect()
+			record.destroying = nil
+		end
+		scaleRoots[root] = nil
+		if scaler.Parent then scaler:Destroy() end
+		if restore and root.Parent then
+			root.Size = UDim2.fromScale(1, 1)
+		end
+	end
+	record.destroying = root.Destroying:Connect(function()
+		unregister(false)
+	end)
+
+	return function()
+		unregister(true)
+	end
+end
+
+function UI.getScaleFor(instance: Instance?): number
+	local current = instance
+	while current do
+		local record = scaleRoots[current]
+		if record then return record.uiScale.Scale end
+		current = current.Parent
+	end
+	return 1
+end
+
+-- AbsolutePosition/AbsoluteSize are physical pixels after UIScale. Positions
+-- assigned with UDim2 offsets and CanvasPosition are logical pixels, so every
+-- popup, drag, and slider calculation must cross this boundary explicitly.
+function UI.getLogicalAbsoluteSize(instance: GuiObject): Vector2
+	return instance.AbsoluteSize / UI.getScaleFor(instance)
+end
+
+function UI.getLogicalPosition(instance: GuiObject, root: GuiObject): Vector2
+	local scale = UI.getScaleFor(root)
+	return (instance.AbsolutePosition - root.AbsolutePosition) / scale
+end
+
+function UI.absoluteToLogical(root: GuiObject, absolutePosition: Vector2): Vector2
+	return (absolutePosition - root.AbsolutePosition) / UI.getScaleFor(root)
+end
+
 UI.makeIcon = Icons.make
 UI.setIcon = Icons.set
 UI.ICONS = Icons.IDS
@@ -690,23 +811,41 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 	local bound = setmetatable({}, { __index = UI })
 	local isPluginGui = host:IsA("PluginGui")
 
-	local function getMouse(): Vector2
-		if isPluginGui then
-			return host:GetRelativeMousePosition()
-		end
-		-- ScreenGui with IgnoreGuiInset=false: shift into gui space.
-		local inset = GuiService:GetGuiInset()
-		local m = UserInputService:GetMouseLocation()
-		return Vector2.new(m.X - inset.X, m.Y - inset.Y)
-	end
-	bound.getMouse = getMouse
-
 	local function popupRoot(): GuiObject?
 		if rootFrame then
 			return rootFrame
 		end
 		return host:FindFirstChildWhichIsA("Frame")
 	end
+
+	-- Manual UIScale layers (the physical 1:1 HUD's action bar/flyout) are not
+	-- registered scale roots. Popups escape those ancestors, so carry only the
+	-- scale between their anchor and popup root into popup metrics.
+	local function relativeVisualScale(instance: Instance, root: Instance?): number
+		local scale = 1
+		local current: Instance? = instance
+		while current and current ~= root do
+			for _, child in current:GetChildren() do
+				if child:IsA("UIScale") then scale *= child.Scale end
+			end
+			current = current.Parent
+		end
+		return math.max(scale, 0.01)
+	end
+
+	local function getMouse(): Vector2
+		local physical
+		if isPluginGui then
+			physical = host:GetRelativeMousePosition()
+		else
+			-- ScreenGui with IgnoreGuiInset=false: shift into gui space.
+			local inset = GuiService:GetGuiInset()
+			local m = UserInputService:GetMouseLocation()
+			physical = Vector2.new(m.X - inset.X, m.Y - inset.Y)
+		end
+		return physical / UI.getScaleFor(popupRoot())
+	end
+	bound.getMouse = getMouse
 
 	local function applyPopupChrome(frame: GuiObject)
 		local edge = stroke(frame, Theme.get().subText, 1)
@@ -751,6 +890,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 	-- parented to the root to escape clipping; destroyed with its owner.
 	function bound.addTooltip(target: GuiObject, text: string, placement: string?)
 		local tip: TextLabel? = nil
+		local tipPadding: UIPadding? = nil
 		local hoverToken = 0
 		local function hide()
 			hoverToken += 1
@@ -791,7 +931,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 							tip.TextColor3 = Theme.get().text
 						end
 					end)
-					padding(tip, 8, 6)
+					tipPadding = padding(tip, 8, 6)
 					corner(tip, 3)
 					themedStroke(tip, "border")
 					tip.Text = text
@@ -803,15 +943,26 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 						end
 					end)
 				end
-				local rootPos = root.AbsolutePosition
-				local pos = target.AbsolutePosition - rootPos
-				local x = math.clamp(pos.X, 4, math.max(4, root.AbsoluteSize.X - 228))
+				local popupScale = relativeVisualScale(target, root)
+				tip.TextSize = 12 * popupScale
+				tip.Size = UDim2.fromOffset(220 * popupScale, 0)
+				if tipPadding then
+					tipPadding.PaddingLeft = UDim.new(0, 8 * popupScale)
+					tipPadding.PaddingRight = UDim.new(0, 8 * popupScale)
+					tipPadding.PaddingTop = UDim.new(0, 6 * popupScale)
+					tipPadding.PaddingBottom = UDim.new(0, 6 * popupScale)
+				end
+				local pos = UI.getLogicalPosition(target, root)
+				local rootSize = UI.getLogicalAbsoluteSize(root)
+				local targetSize = UI.getLogicalAbsoluteSize(target)
+				local gap = 4 * popupScale
+				local x = math.clamp(pos.X, gap, math.max(gap, rootSize.X - 228 * popupScale))
 				if placement == "above" then
 					tip.AnchorPoint = Vector2.new(0, 1)
-					tip.Position = UDim2.fromOffset(x, math.max(4, pos.Y - 4))
+					tip.Position = UDim2.fromOffset(x, math.max(gap, pos.Y - gap))
 				else
 					tip.AnchorPoint = Vector2.zero
-					tip.Position = UDim2.fromOffset(x, pos.Y + target.AbsoluteSize.Y + 4)
+					tip.Position = UDim2.fromOffset(x, pos.Y + targetSize.Y + gap)
 				end
 				tip.Visible = true
 				activeTipHide = hide
@@ -841,7 +992,8 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		if not root then
 			return
 		end
-		local width = widthPx or 160
+		local popupScale = relativeVisualScale(anchor, root)
+		local width = (widthPx or 160) * popupScale
 
 		local catcher = Instance.new("TextButton")
 		catcher.Text = ""
@@ -854,7 +1006,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		menu.Name = "PixelForgePopupMenu"
 		menu.ZIndex = 251
 		menu.BorderSizePixel = 0
-		menu.ScrollBarThickness = 4
+		menu.ScrollBarThickness = math.max(4, math.floor(4 * popupScale + 0.5))
 		menu.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		menu.CanvasSize = UDim2.new()
 		Theme.mark(menu, "titlebarBg")
@@ -862,7 +1014,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		applyPopupChrome(menu)
 		menu.Parent = root
 		vlist(menu, 0)
-		padding(menu, 2, 2, 2, 2)
+		padding(menu, 2 * popupScale, 2 * popupScale, 2 * popupScale, 2 * popupScale)
 
 		-- Reserve a left icon column only when some entry is checked, so plain
 		-- action menus don't carry a dead gutter.
@@ -874,14 +1026,14 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 		end
 
-		local rowH = 24
+		local rowH = 24 * popupScale
 		local count = 0
 		for _, e in entries do
 			count += 1
 			local r = Instance.new("TextButton")
 			r.Text = e.label
 			r.TextXAlignment = Enum.TextXAlignment.Left
-			r.TextSize = 12
+			r.TextSize = 12 * popupScale
 			r.BorderSizePixel = 0
 			r.BackgroundTransparency = 1
 			r.AutoButtonColor = false
@@ -890,14 +1042,16 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			applyFont(r)
 			local actionWidth = 0
 			for _, action in e.actions or {} do
-				actionWidth += action.width or 54
+				actionWidth += (action.width or 54) * popupScale
 			end
-			padding(r, if hasChecks then 26 else 8, 0, 8 + actionWidth, 0)
+			padding(r, (if hasChecks then 26 else 8) * popupScale, 0, 8 * popupScale + actionWidth, 0)
 			if e.checked then
 				-- Negative offset draws inside the padding gutter.
-				local chk = Icons.make("check", r, { size = 11, role = "imageText", zindex = 252 })
+				local chk = Icons.make("check", r, {
+					size = 11 * popupScale, role = "imageText", zindex = 252,
+				})
 				chk.AnchorPoint = Vector2.new(0, 0.5)
-				chk.Position = UDim2.new(0, -18, 0.5, 0)
+				chk.Position = UDim2.new(0, -18 * popupScale, 0.5, 0)
 			end
 			local t = Theme.get()
 			r.TextColor3 = if e.disabled then t.dimText elseif e.danger then t.error else t.text
@@ -906,19 +1060,21 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				local xOffset = 0
 				for i = #e.actions, 1, -1 do
 					local action = e.actions[i]
-					local actionW = action.width or 54
+					local actionW = (action.width or 54) * popupScale
 					local actionBtn = makeButton(if action.icon then "" else action.label, r, {
-						width = actionW - 4, height = rowH - 4, size = 10,
+						width = actionW - 4 * popupScale,
+						height = rowH - 4 * popupScale,
+						size = 10 * popupScale,
 						variant = if action.danger then "danger" else "ghost",
 					})
 					actionBtn.AnchorPoint = Vector2.new(1, 0.5)
 					-- UIPadding shrinks the coordinate space used by descendants;
 					-- compensate for the reserved right gutter so actions hug the row edge.
-					actionBtn.Position = UDim2.new(1, 6 + actionWidth - xOffset, 0.5, 0)
+					actionBtn.Position = UDim2.new(1, 6 * popupScale + actionWidth - xOffset, 0.5, 0)
 					actionBtn.ZIndex = 253
 					if action.icon then
 						local icon = Icons.make(action.icon, actionBtn, {
-							size = action.iconSize or 12,
+							size = (action.iconSize or 12) * popupScale,
 							role = if action.danger then "imageError" else "imageText",
 							zindex = 254,
 						})
@@ -954,14 +1110,15 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 
 		-- Position under the anchor. Most menus preserve the historical
 		-- right-alignment; individual callers can request centered placement.
-		local rootPos = root.AbsolutePosition
-		local aPos = anchor.AbsolutePosition - rootPos
+		local aPos = UI.getLogicalPosition(anchor, root)
+		local anchorSize = UI.getLogicalAbsoluteSize(anchor)
+		local rootSize = UI.getLogicalAbsoluteSize(root)
 		local idealX = if alignment == "center"
-			then aPos.X + (anchor.AbsoluteSize.X - width) / 2
-			else aPos.X + anchor.AbsoluteSize.X - width
-		local x = math.clamp(idealX, 4, math.max(4, root.AbsoluteSize.X - width - 4))
-		local y = aPos.Y + anchor.AbsoluteSize.Y + 2
-		if y + menuH > root.AbsoluteSize.Y - 4 then
+			then aPos.X + (anchorSize.X - width) / 2
+			else aPos.X + anchorSize.X - width
+		local x = math.clamp(idealX, 4, math.max(4, rootSize.X - width - 4))
+		local y = aPos.Y + anchorSize.Y + 2
+		if y + menuH > rootSize.Y - 4 then
 			y = math.max(4, aPos.Y - menuH - 2)
 		end
 		menu.Position = UDim2.fromOffset(x, y)
@@ -1148,10 +1305,14 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			if not dragging then return end
 			local m = getMouse()
 			if dragging == "sv" then
-				s = math.clamp((m.X - sv.AbsolutePosition.X) / math.max(1, sv.AbsoluteSize.X), 0, 1)
-				v = 1 - math.clamp((m.Y - sv.AbsolutePosition.Y) / math.max(1, sv.AbsoluteSize.Y), 0, 1)
+				local svPos = UI.getLogicalPosition(sv, root)
+				local svSize = UI.getLogicalAbsoluteSize(sv)
+				s = math.clamp((m.X - svPos.X) / math.max(1, svSize.X), 0, 1)
+				v = 1 - math.clamp((m.Y - svPos.Y) / math.max(1, svSize.Y), 0, 1)
 			else
-				h = math.clamp((m.Y - hue.AbsolutePosition.Y) / math.max(1, hue.AbsoluteSize.Y), 0, 1)
+				local huePos = UI.getLogicalPosition(hue, root)
+				local hueSize = UI.getLogicalAbsoluteSize(hue)
+				h = math.clamp((m.Y - huePos.Y) / math.max(1, hueSize.Y), 0, 1)
 			end
 			refresh(true)
 		end
@@ -1264,11 +1425,12 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			close()
 		end)
 
-		local rootPos = root.AbsolutePosition
-		local aPos = anchor.AbsolutePosition - rootPos
-		local x = math.clamp(aPos.X, 4, math.max(4, root.AbsoluteSize.X - 304))
-		local y = aPos.Y + anchor.AbsoluteSize.Y + 4
-		if y + 354 > root.AbsoluteSize.Y - 4 then y = math.max(4, aPos.Y - 358) end
+		local aPos = UI.getLogicalPosition(anchor, root)
+		local anchorSize = UI.getLogicalAbsoluteSize(anchor)
+		local rootSize = UI.getLogicalAbsoluteSize(root)
+		local x = math.clamp(aPos.X, 4, math.max(4, rootSize.X - 304))
+		local y = aPos.Y + anchorSize.Y + 4
+		if y + 354 > rootSize.Y - 4 then y = math.max(4, aPos.Y - 358) end
 		popup.Position = UDim2.fromOffset(x, y)
 		refresh(false)
 	end
@@ -1291,12 +1453,15 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		for _, child in menu:GetChildren() do
 			if child:IsA("TextButton") then table.insert(rows, child) end
 		end
-		table.sort(rows, function(a, b) return a.AbsolutePosition.Y < b.AbsolutePosition.Y end)
+		table.sort(rows, function(a, b) return a.LayoutOrder < b.LayoutOrder end)
 		local host = rows[2]
 		if not host then return end
-		local box = makeTextBox(defaultValue, host, { fullWidth = true, height = 20, textSize = 12 })
-		box.Position = UDim2.fromOffset(4, 2)
-		box.Size = UDim2.new(1, -8, 0, 20)
+		local popupScale = relativeVisualScale(anchor, root)
+		local box = makeTextBox(defaultValue, host, {
+			fullWidth = true, height = 20 * popupScale, textSize = 12 * popupScale,
+		})
+		box.Position = UDim2.fromOffset(4 * popupScale, 2 * popupScale)
+		box.Size = UDim2.new(1, -8 * popupScale, 0, 20 * popupScale)
 		box.ZIndex = 254
 		local function submit()
 			if submitted then return end
@@ -1377,7 +1542,10 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 					end,
 				})
 			end
-			bound.openMenu(btn, entries, math.max(btn.AbsoluteSize.X, 120))
+			local root = popupRoot()
+			local localScale = if root then relativeVisualScale(btn, root) else 1
+			local logicalWidth = UI.getLogicalAbsoluteSize(btn).X / localScale
+			bound.openMenu(btn, entries, math.max(logicalWidth, 120))
 		end)
 		setEnabled(enabled)
 		return {
@@ -1494,10 +1662,9 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 		end)
 
-		-- Drag: Heartbeat poll against the host-relative mouse. Works in both
-		-- dock widgets (InputChanged never fires there) and CoreGui overlays.
-		-- Mixing host-relative mouse with AbsolutePosition works because the
-		-- host root sits at the gui origin in both cases.
+		-- Drag: Heartbeat poll in logical root coordinates. Works in dock
+		-- widgets (InputChanged never fires there), scaled roots, and the
+		-- unscaled CoreGui capture HUD.
 		local dragging = false
 		local dragConn: RBXScriptConnection? = nil
 		local function stopDrag()
@@ -1509,7 +1676,10 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		end
 		local function applyMouse()
 			local m = getMouse()
-			local trackPos, trackSize = track.AbsolutePosition, track.AbsoluteSize
+			local root = popupRoot()
+			if not root then return end
+			local trackPos = UI.getLogicalPosition(track, root)
+			local trackSize = UI.getLogicalAbsoluteSize(track)
 			if trackSize.X <= 0 then
 				return
 			end

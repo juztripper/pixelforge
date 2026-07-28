@@ -15,6 +15,8 @@ local Lighting = game:GetService("Lighting")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local Presets = require(script.Parent.Presets)
+local CaptureAppearance = require(script.Parent.CaptureAppearance)
+local StudioLight = require(script.Parent.StudioLight)
 
 local Capture = {}
 
@@ -47,7 +49,7 @@ end
 
 local function restoreLighting(snap: LightingSnapshot)
 	for _, e in snap.effects do
-		(e.effect :: any).Enabled = e.enabled
+		pcall(function() (e.effect :: any).Enabled = e.enabled end)
 	end
 end
 
@@ -810,6 +812,7 @@ function Capture.create(deps)
 	-- On load, repair anything a previously crashed/force-closed capture left in
 	-- the scene (parked Atmosphere/ColorCorrection, stray fog plane or grading).
 	recoverStashedLighting()
+	StudioLight.recover()
 
 	-- Headless capture core. Assumes the camera is ALREADY framed on `target`
 	-- (the single flow lets the user aim; the batch flow frames each model
@@ -818,6 +821,9 @@ function Capture.create(deps)
 	-- (nil, error). Writes no UI and mutates no shared state, so the
 	-- single-capture flow and the batch flow both call it.
 	-- opts: { iconWidth, iconHeight, backgroundMode, solidBg, sceneMode?,
+	--         particleMode? = "As authored" | "Hidden" | "Upright sprites",
+	--         studioLightEnabled?, studioLightAzimuth?, studioLightElevation?,
+	--         studioLightStrength?, studioFillStrength?, studioLightShadows?,
 	--         cropRect? = {cx, cy, w, h} } — cropRect is the HUD capture frame in
 	-- NORMALIZED viewport fractions (IgnoreGuiInset=false space). Fractions are
 	-- scale-free, so they map straight onto the screenshot even when the OS
@@ -856,39 +862,80 @@ function Capture.create(deps)
 			return CaptureMath.computeCrop(srcW, srcH, iconWidth, iconHeight)
 		end
 
-		local hadOverlay = overlayGui.Enabled
-		overlayGui.Enabled = false
-
-		local starterGui = game:GetService("StarterGui")
-		local prevDevGui: boolean? = nil
-		pcall(function()
-			prevDevGui = starterGui.ShowDevelopmentGui
-			starterGui.ShowDevelopmentGui = false
-		end)
-
-		local prevSelection = Selection:Get()
-		Selection:Set({})
-
-		-- Scene (whole-view) capture takes the scene exactly as the user framed
-		-- it, so we do NOT neutralise lighting (bloom/DOF are part of the look),
-		-- do NOT freeze VFX (a single screenshot, so nothing to line up), and use
-		-- no background (the live view IS the icon).
-		local sceneMode = opts.sceneMode == true
-		-- Defensive: undo anything a prior interrupted capture left behind (a
-		-- parked Atmosphere, a stray Retro grading or fog plane) before we touch
-		-- the scene, so two capture cycles can never compound.
-		if not sceneMode then
-			recoverStashedLighting()
+		-- Every borrowed scene resource registers its restore immediately. Cleanup
+		-- runs in reverse acquisition order, and every closure is protected so one
+		-- removed Instance cannot strand the camera, HUD, VFX, or user settings.
+		local cleanupStack = {}
+		local cleanupRan = false
+		local function pushCleanup(fn: () -> ())
+			table.insert(cleanupStack, fn)
 		end
+		local function runCleanup()
+			if cleanupRan then return end
+			cleanupRan = true
+			for i = #cleanupStack, 1, -1 do
+				local okCleanup, cleanupErr = pcall(cleanupStack[i])
+				if not okCleanup then
+					warn("[PixelForge] Capture cleanup step failed: " .. tostring(cleanupErr))
+				end
+			end
+			table.clear(cleanupStack)
+		end
+
+		-- Scene (whole-view) capture takes the scene exactly as the user framed:
+		-- no subject isolation, VFX policy, additive light, or matte lighting.
+		local sceneMode = opts.sceneMode == true
 		local snap: LightingSnapshot? = nil
-		local vfxSnap = if sceneMode then nil else freezeVFX()
 		local fog: FogBackground? = nil
 		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
 		local subjectVisualSnap: GeometrySnapshot? = nil
-		local simulatorRestore = beginHighResolutionSimulation(iconWidth, iconHeight, computeCrop)
 		local cropPlan: CropReadPlan? = nil
+
+		local setupOk, setupErr = pcall(function()
+			local hadOverlay = overlayGui.Enabled
+			overlayGui.Enabled = false
+			pushCleanup(function() overlayGui.Enabled = hadOverlay end)
+
+			local starterGui = game:GetService("StarterGui")
+			local devOk, prevDevGui = pcall(function()
+				local prev = starterGui.ShowDevelopmentGui
+				starterGui.ShowDevelopmentGui = false
+				return prev
+			end)
+			if devOk then
+				pushCleanup(function() starterGui.ShowDevelopmentGui = prevDevGui end)
+			end
+
+			local prevSelection = Selection:Get()
+			Selection:Set({})
+			pushCleanup(function() Selection:Set(prevSelection) end)
+
+			-- A stale additive rig is always plugin-owned, including before a
+			-- Whole-view shot where it must not pollute the user's live scene.
+			StudioLight.recover()
+			if not sceneMode then
+				-- Repair a prior interruption before applying this capture's policy.
+				recoverStashedLighting()
+
+				local appearanceRestore = CaptureAppearance.apply(target, opts)
+				pushCleanup(appearanceRestore)
+
+				local studioLightRestore = StudioLight.begin(target, opts)
+				if studioLightRestore then pushCleanup(studioLightRestore) end
+
+				local vfxSnap = freezeVFX()
+				pushCleanup(function() restoreVFX(vfxSnap) end)
+			end
+
+			local simulatorRestore = beginHighResolutionSimulation(iconWidth, iconHeight, computeCrop)
+			if simulatorRestore then pushCleanup(simulatorRestore) end
+		end)
+		if not setupOk then
+			runCleanup()
+			return nil, tostring(setupErr)
+		end
 
 		-- Read only the integer bounding box around the requested crop. A one-pixel
 		-- gutter preserves both taps of CaptureMath's fractional bilinear samples.
@@ -979,8 +1026,14 @@ function Capture.create(deps)
 				-- One shot against a fog background of the chosen colour, opaque.
 				local cutoff = fogCutoff()
 				fog = spawnFogBackground(cutoff)
+				pushCleanup(function()
+					if fog then (fog :: FogBackground).destroy(); fog = nil end
+				end)
 				;(fog :: FogBackground).setColor(opts.solidBg)
 				geomSnap = hideOtherGeometry(target, (fog :: FogBackground).part, modelBoundingSphere, cutoff)
+				pushCleanup(function()
+					if geomSnap then restoreGeometry(geomSnap); geomSnap = nil end
+				end)
 				task.wait(0.1)
 				local pixels, plan = grabCropRegion()
 				capturedBuf = cropToIcon(pixels, plan)
@@ -990,8 +1043,14 @@ function Capture.create(deps)
 				-- from a normally-lit "graded" on-black pass (see reverseBlend).
 				local cutoff = fogCutoff()
 				fog = spawnFogBackground(cutoff)
+				pushCleanup(function()
+					if fog then (fog :: FogBackground).destroy(); fog = nil end
+				end)
 				local f = fog :: FogBackground
 				geomSnap = hideOtherGeometry(target, f.part, modelBoundingSphere, cutoff)
+				pushCleanup(function()
+					if geomSnap then restoreGeometry(geomSnap); geomSnap = nil end
+				end)
 
 				-- 1) Graded colour pass: user's real look, on black.
 				f.setColor(Color3.new(0, 0, 0))
@@ -1003,6 +1062,12 @@ function Capture.create(deps)
 				-- rendered pixels hidden. This is the exact local background mixed
 				-- into anti-aliased edge pixels in the colour pass.
 				subjectVisualSnap = hideSubjectVisuals(target)
+				pushCleanup(function()
+					if subjectVisualSnap then
+						restoreGeometry(subjectVisualSnap)
+						subjectVisualSnap = nil
+					end
+				end)
 				task.wait(0.05)
 				local gradedBackgroundBuf = grabCropRegion()
 				restoreGeometry(subjectVisualSnap :: GeometrySnapshot)
@@ -1013,7 +1078,13 @@ function Capture.create(deps)
 				-- force Retro. The two graded passes above therefore retain the exact
 				-- Bloom/DOF/Blur/SunRays look visible in Studio.
 				snap = neutralizeLighting()
+				pushCleanup(function()
+					if snap then restoreLighting(snap); snap = nil end
+				end)
 				retroRestore = applyRetroLighting()
+				pushCleanup(function()
+					if retroRestore then retroRestore(); retroRestore = nil end
+				end)
 				task.wait(0.1)
 				local blackBuf = grabCropRegion()
 				f.setColor(Color3.new(1, 1, 1))
@@ -1050,20 +1121,7 @@ function Capture.create(deps)
 			end
 		end)
 
-		-- If grabbing the clean plate failed, the subject may still be hidden.
-		-- Restore it before any other scene snapshot is unwound.
-		if subjectVisualSnap then restoreGeometry(subjectVisualSnap) end
-		if retroRestore then retroRestore() end
-		if fog then (fog :: FogBackground).destroy() end
-		if geomSnap then restoreGeometry(geomSnap) end
-		if vfxSnap then restoreVFX(vfxSnap) end
-		if snap then restoreLighting(snap) end
-		if simulatorRestore then simulatorRestore() end
-		overlayGui.Enabled = hadOverlay
-		Selection:Set(prevSelection)
-		if prevDevGui ~= nil then
-			pcall(function() starterGui.ShowDevelopmentGui = prevDevGui end)
-		end
+		runCleanup()
 
 		if not ok then
 			return nil, tostring(err)
@@ -1124,6 +1182,14 @@ function Capture.create(deps)
 			keyB = state.keyB,
 			solidBg = state.solidBg,
 			cropRect = state.cropRect,
+			particleMode = state.particleMode,
+			lightingMode = state.lightingMode,
+			studioLightEnabled = state.studioLightEnabled,
+			studioLightAzimuth = state.studioLightAzimuth,
+			studioLightElevation = state.studioLightElevation,
+			studioLightStrength = state.studioLightStrength,
+			studioFillStrength = state.studioFillStrength,
+			studioLightShadows = state.studioLightShadows,
 		})
 
 		captureButton.AutoButtonColor = true
