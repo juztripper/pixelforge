@@ -53,10 +53,13 @@ local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
 -- is the closest thing to a resize lock the API offers), themed root frame
 -- registered with Theme so a mid-open theme flip repaints the whole tree.
 local function dialogShell(plugin, ui, id: string, title: string, w: number, h: number, gap: number?)
+	local scale = ui.getUserScale()
+	local scaledW = math.floor(w * scale + 0.5)
+	local scaledH = math.floor(h * scale + 0.5)
 	local info = DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float,
 		true, true,
-		w, h, w, h
+		scaledW, scaledH, scaledW, scaledH
 	)
 	local widget = openDialogGui(plugin, id, info)
 	widget.Title = title
@@ -67,6 +70,7 @@ local function dialogShell(plugin, ui, id: string, title: string, w: number, h: 
 	bg.Size = UDim2.fromScale(1, 1)
 	Theme.mark(bg, "mainBg")
 	bg.Parent = widget
+	ui.registerScaleRoot(bg)
 	Theme.addRoot(bg) -- weak-ref root; dropped when the next open clears children
 
 	ui.padding(bg, 20, 16, 20, 16)

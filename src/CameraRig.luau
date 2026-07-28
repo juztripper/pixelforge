@@ -1,8 +1,8 @@
 --!nocheck
 -- CameraRig: the single owner of camera writes for the capture session.
--- All framing math (bounding spheres, orbit CFrame, geometry-projection fit,
--- camera->state inversion) extracted VERBATIM from init.server.luau; the
--- signs, clamps, margins and skip-conditions are hard-won, do not "improve".
+-- Owns bounding/orbit math, the exact geometry-projection Auto Fit, and
+-- camera->state inversion. Automatic fit values are intentionally not limited
+-- by manual slider ranges; change the pure FramingMath contract with tests.
 --
 -- The activeCameraTween interlock is PRIVATE to this module: every camera
 -- tween (preset apply, frame-on-selection) registers here, the RenderStepped
@@ -18,6 +18,8 @@ local Selection = game:GetService("Selection")
 local Workspace = game:GetService("Workspace")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
+local FramingMath = require(script.Parent.FramingMath)
+
 
 -- =====================================================================
 -- Config (verbatim from init.server.luau)
@@ -41,9 +43,9 @@ local ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX = 0.3, 4.0
 -- radii off-center on screen.
 local PAN_MIN, PAN_MAX = -2.0, 2.0
 
--- How much of the frame the fitted target should fill (1 = the visible geometry
--- exactly touches the edges). Kept just under 1 so anti-aliased edges don't clip.
-local FIT_FILL = 0.98
+-- Automatic Fit is mathematically tight. User-controlled breathing room comes
+-- from state.fitPadding (0..20 percent), never a hidden hard-coded margin.
+local FIT_FILL = 1
 
 local CameraRig = {}
 
@@ -135,6 +137,30 @@ function CameraRig.create(deps)
 		return nil
 	end
 
+	local function appendBoundsCorners(points: { Vector3 }, cf: CFrame, size: Vector3)
+		local half = size / 2
+		for sx = -1, 1, 2 do
+			for sy = -1, 1, 2 do
+				for sz = -1, 1, 2 do
+					table.insert(points, cf * Vector3.new(sx * half.X, sy * half.Y, sz * half.Z))
+				end
+			end
+		end
+	end
+
+	local function targetBoundsCorners(target: Instance): { Vector3 }
+		local points = {}
+		if target:IsA("Model") then
+			if target:FindFirstChildWhichIsA("BasePart", true) then
+				local cf, size = target:GetBoundingBox()
+				appendBoundsCorners(points, cf, size)
+			end
+		elseif target:IsA("BasePart") then
+			appendBoundsCorners(points, target.CFrame, target.Size)
+		end
+		return points
+	end
+
 	-- Full-model bounding sphere; used by backdrop sizing and geometry hiding
 	-- which always need to cover the entire visible model.
 	local function modelBoundingSphere(target: Instance): (Vector3, number)
@@ -151,35 +177,42 @@ function CameraRig.create(deps)
 		return center, r
 	end
 
-	-- The framing target depends on state.centerMode. PrimaryPart / Custom both
-	-- collapse to "Model" when their referenced part is unavailable, so the
-	-- camera always has something sensible to look at.
-	local function partBoundingSphere(p: BasePart): (Vector3, number)
-		local s = p.Size
-		return p.Position, math.sqrt(s.X * s.X + s.Y * s.Y + s.Z * s.Z) / 2
-	end
-
+	-- Pivot mode changes only the orbit origin. Its radius always encloses the
+	-- complete target bounds around that origin, so PrimaryPart/Picked part can
+	-- never redefine Fit to mean "crop everything except this one part".
 	local function getFramingTarget(target: Instance, v: any?): (Vector3, number)
 		-- `v` defaults to the live state; the batch flow passes a preset's values
 		-- so each model is framed by the chosen preset instead of the live UI.
 		v = v or state
+		local center: Vector3? = nil
 		-- Custom re-targets a user-picked part, for Models and single parts alike.
 		-- A preset's values carry no Instance ref (centerCustomPart is nil there),
 		-- so Custom from a preset falls through to whole-model framing.
 		if v.centerMode == "Custom" then
 			local p = v.centerCustomPart
-			if p and p.Parent then
-				return partBoundingSphere(p)
+			if p and p.Parent and p:IsA("BasePart") then
+				center = p.Position
 			end
 		end
 		-- PrimaryPart only means something for a Model; for a single part it's moot.
-		if target:IsA("Model") then
+		if not center and target:IsA("Model") then
 			if v.centerMode == "PrimaryPart" and target.PrimaryPart then
-				return partBoundingSphere(target.PrimaryPart)
+				center = target.PrimaryPart.Position
+			else
+				local cf = target:GetBoundingBox()
+				center = cf.Position
 			end
-			return modelBoundingSphere(target)
 		end
-		return partBoundingSphere(target :: BasePart)
+		if not center then
+			center = (target :: BasePart).Position
+		end
+
+		local radius = 0
+		for _, corner in targetBoundsCorners(target) do
+			radius = math.max(radius, (corner - center).Magnitude)
+		end
+		-- Empty Models are rejected by Fit; keep state inspection finite here.
+		return center, math.max(radius, 1e-6)
 	end
 
 	-- -----------------------------------------------------------------
@@ -235,13 +268,12 @@ function CameraRig.create(deps)
 		)), ORBIT_YAW_MIN, ORBIT_YAW_MAX)
 	end
 
-	-- World-space corners of the geometry that actually RENDERS for `target`,
-	-- mirroring getFramingTarget's instance choice. We fit to these (the 8 corners
-	-- of every visible BasePart) instead of Model:GetBoundingBox(), because that
-	-- box is the oriented bounds and its corners jut into empty space around
-	-- rounded or irregular models, pushing the camera back and leaving the
-	-- visible model small.
-	local function fitPoints(target: Instance, v: any): { Vector3 }
+	-- World-space corners of every BasePart in the complete target. Pivot mode
+	-- never narrows this set: every mode fits the same geometry and differs only
+	-- in the point the camera orbits around. These are conservative render-safe
+	-- OBBs. Roblox exposes no render-triangle silhouette without reading/building
+	-- mesh data, and collision proxies are not guaranteed to match rendered art.
+	local function fitPoints(target: Instance): { Vector3 }
 		local pts = {}
 		local function addPart(p: BasePart)
 			local s = p.Size / 2
@@ -254,124 +286,144 @@ function CameraRig.create(deps)
 				end
 			end
 		end
-		if v.centerMode == "Custom" then
-			local p = v.centerCustomPart
-			if p and p.Parent then addPart(p); return pts end
-		end
 		if target:IsA("Model") then
-			if v.centerMode == "PrimaryPart" and target.PrimaryPart then
-				addPart(target.PrimaryPart); return pts
-			end
 			for _, d in target:GetDescendants() do
-				if d:IsA("BasePart") and d.Transparency < 1 then addPart(d) end
+				if d:IsA("BasePart") then addPart(d) end
 			end
-			if #pts == 0 then
-				-- Nothing visible: fall back to the bounding box so we still frame it.
-				local cf, size = target:GetBoundingBox()
-				local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
-				for sx = -1, 1, 2 do
-					for sy = -1, 1, 2 do
-						for sz = -1, 1, 2 do
-							table.insert(pts, cf * Vector3.new(sx * hx, sy * hy, sz * hz))
-						end
-					end
-				end
-			end
-			return pts
+		else
+			addPart(target :: BasePart)
 		end
-		addPart(target :: BasePart)
 		return pts
 	end
 
-	-- Solve for the orbit distance + pan that make `target` fill the capture area
-	-- as tightly as possible at the CURRENT yaw/pitch/roll/fov (in `v`). Unlike the
-	-- sphere framing in orbitTargetCFrame, this projects the target's visible
-	-- geometry onto the view's right/up axes and fits that real 2D silhouette to
-	-- the cropped icon rectangle, so long/flat/rounded models and non-square icons
-	-- stop wasting space. Returns values in the same units the orbit sliders use
-	-- (distance multiplier, panX, panY) so the result flows through preview,
-	-- capture and presets unchanged. `vpAR` is the live viewport aspect
-	-- (width/height); nil falls back to the icon aspect, which is exact whenever
-	-- the icon is no wider than the viewport.
-	local function computeFitOrbit(target: Instance, v: any?, vpAR: number?): (number, number, number)
+	-- Solve a perspective-tight contain fit at the current yaw/pitch/roll/FOV.
+	-- FramingMath consumes camera-basis coordinates and the actual asymmetric
+	-- capture frustum, including the HUD's off-centre crop and user padding.
+	local function resolvedViewportAspect(vpAR: number?, v: any): number
+		if typeof(vpAR) == "number" and vpAR > 0 then return vpAR end
+		local cam = Workspace.CurrentCamera
+		if cam then
+			local vp = cam.ViewportSize
+			if vp.X > 0 and vp.Y > 0 then return vp.X / vp.Y end
+		end
+		local width = tonumber(v.iconWidth) or 1
+		local height = tonumber(v.iconHeight) or 1
+		return if width > 0 and height > 0 then width / height else 1
+	end
+
+	local function currentNearPlane(): number
+		local nearPlane = 0.01
+		local cam = Workspace.CurrentCamera
+		if cam then
+			local ok, value = pcall(function() return (cam :: any).NearPlaneZ end)
+			if ok and typeof(value) == "number" then
+				nearPlane = math.max(math.abs(value), 0.001)
+			end
+		end
+		return nearPlane
+	end
+
+	local function computeFitSolution(target: Instance, v: any?, vpAR: number?): (any?, string?)
 		v = v or state
 		local center, radius = getFramingTarget(target, v)
-		local pts = fitPoints(target, v)
+		local points = fitPoints(target)
+		if #points == 0 then return nil, "The selected target has no BasePart geometry to fit." end
 
-		-- View basis at this yaw/pitch/roll, same convention as orbitTargetCFrame.
-		local yaw, pitch = math.rad(v.orbitYaw), math.rad(v.orbitPitch)
-		local roll = math.rad(v.orbitRoll or 0)
+		-- Same basis convention as orbitTargetCFrame. Roll rotates right/up before
+		-- projection, so a tilted model is fitted by its tilted screen silhouette.
+		local yaw = math.rad(tonumber(v.orbitYaw) or 0)
+		local pitch = math.rad(tonumber(v.orbitPitch) or 0)
+		local roll = math.rad(tonumber(v.orbitRoll) or 0)
 		local cy, sy = math.cos(yaw), math.sin(yaw)
 		local cp, sp = math.cos(pitch), math.sin(pitch)
 		local offsetUnit = Vector3.new(cp * sy, sp, cp * cy)
-		local lookCF = CFrame.lookAt(center + offsetUnit, center, Vector3.yAxis) * CFrame.Angles(0, 0, roll)
-		local right, up, fwd = lookCF.RightVector, lookCF.UpVector, lookCF.LookVector
-
-		-- Pass 1: lateral extent of the visible corners, to find the silhouette centre.
-		local minR, maxR, minU, maxU = math.huge, -math.huge, math.huge, -math.huge
-		for _, c in pts do
-			local rel = c - center
-			local pr, pu = rel:Dot(right), rel:Dot(up)
-			if pr < minR then minR = pr end
-			if pr > maxR then maxR = pr end
-			if pu < minU then minU = pu end
-			if pu > maxU then maxU = pu end
-		end
-		local cR, cU = (minR + maxR) / 2, (minU + maxU) / 2
-
-		-- Angular half-extents of the FINAL (cropped) icon. When the HUD supplies
-		-- v.cropRect (normalized capture-frame fractions), those ARE the crop
-		-- fractions — the fit targets the actual on-screen rect. Otherwise fall
-		-- back to the legacy centered aspect-fit derivation (Batch preset values
-		-- carry no cropRect).
-		local tanV = math.tan(math.rad(v.fov) / 2)
-		local iconAR = v.iconWidth / v.iconHeight
-		if not vpAR or vpAR <= 0 then vpAR = iconAR end
-		local cropWfrac, cropHfrac
-		local cr = v.cropRect
-		if cr and typeof(cr.w) == "number" and typeof(cr.h) == "number" and cr.w > 0.005 and cr.h > 0.005 then
-			cropWfrac, cropHfrac = math.min(cr.w, 1), math.min(cr.h, 1)
-		elseif iconAR > vpAR then
-			cropWfrac, cropHfrac = 1, vpAR / iconAR
-		else
-			cropWfrac, cropHfrac = iconAR / vpAR, 1
-		end
-		local tanHcrop = tanV * vpAR * cropWfrac
-		local tanVcrop = tanV * cropHfrac
-
-		-- Pass 2: smallest camera->centre distance that keeps every corner inside
-		-- the frame, accounting for each corner's own depth (nearer corners loom
-		-- larger).
-		local need = radius * 0.05
-		for _, c in pts do
-			local rel = c - center
-			local pr = rel:Dot(right) - cR
-			local pu = rel:Dot(up) - cU
-			local pz = rel:Dot(fwd) -- depth beyond the centre plane
-			local dR = math.abs(pr) / (tanHcrop * FIT_FILL) - pz
-			local dU = math.abs(pu) / (tanVcrop * FIT_FILL) - pz
-			if dR > need then need = dR end
-			if dU > need then need = dU end
+		local lookCF = CFrame.lookAt(center + offsetUnit, center, Vector3.yAxis)
+			* CFrame.Angles(0, 0, roll)
+		local right, up, forward = lookCF.RightVector, lookCF.UpVector, lookCF.LookVector
+		local projected = {}
+		for _, corner in points do
+			local relative = corner - center
+			table.insert(projected, {
+				r = relative:Dot(right),
+				u = relative:Dot(up),
+				z = relative:Dot(forward),
+			})
 		end
 
-		local autoDist = (radius * FRAMING_MARGIN) / tanV
-		local orbitDistance = math.clamp(need / autoDist, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
-		local panX = math.clamp(cR / radius, PAN_MIN, PAN_MAX)
-		local panY = math.clamp(cU / radius, PAN_MIN, PAN_MAX)
-		return orbitDistance, panX, panY
+		local width = math.max(tonumber(v.iconWidth) or 1, 1)
+		local height = math.max(tonumber(v.iconHeight) or 1, 1)
+		local fov = tonumber(v.fov) or 50
+		local solution, solveError = FramingMath.solve(projected, {
+			crop = v.cropRect,
+			fov = fov,
+			viewportAspect = resolvedViewportAspect(vpAR, v),
+			outputAspect = width / height,
+			paddingPercent = tonumber(v.fitPadding) or 0,
+			nearPlane = currentNearPlane(),
+		})
+		if not solution then return nil, solveError end
+
+		-- Use the same pure conversion as the FOV regressions. Re-applying these
+		-- normalized values through orbitTargetCFrame reconstructs the solved world
+		-- distance and lateral shifts exactly, including at narrow fields of view.
+		local orbitState, orbitError = FramingMath.toOrbitState(solution, radius, fov, FRAMING_MARGIN)
+		if not orbitState then return nil, orbitError end
+		return {
+			orbitDistance = orbitState.orbitDistance,
+			panX = orbitState.panX,
+			panY = orbitState.panY,
+			worldDistance = orbitState.worldDistance,
+			center = center,
+			radius = radius,
+			fit = solution,
+		}, nil
 	end
 
+	-- Backward-compatible numeric surface used by Batch/Workflow. On malformed
+	-- geometry retain the caller's existing values; explicit Fit uses the richer
+	-- helper below and reports the error instead of writing NaN into state.
+	local function computeFitOrbit(target: Instance, v: any?, vpAR: number?): (number, number, number)
+		v = v or state
+		local solution = computeFitSolution(target, v, vpAR)
+		if not solution then
+			return tonumber(v.orbitDistance) or 1, tonumber(v.panX) or 0, tonumber(v.panY) or 0
+		end
+		return solution.orbitDistance, solution.panX, solution.panY
+	end
+
+	local function fitStateToTarget(target: Instance, v: any?, vpAR: number?): (boolean, string?, any?)
+		v = v or state
+		local solution, fitError = computeFitSolution(target, v, vpAR)
+		if not solution then return false, fitError, nil end
+		v.orbitDistance = solution.orbitDistance
+		v.panX = solution.panX
+		v.panY = solution.panY
+		return true, nil, solution
+	end
 	-- -----------------------------------------------------------------
 	-- Camera writes
 	-- -----------------------------------------------------------------
 
 	-- Snap-apply orbit driven by state. Used while dragging the framing
 	-- gestures. Puts the camera into Scriptable so Studio doesn't fight us.
+	local function refitIfAuto(target: Instance, cam: Camera): boolean
+		if state.framingMode ~= "Auto" then return true end
+		local vp = cam.ViewportSize
+		local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
+		local fitted, fitError = fitStateToTarget(target, state, vpAR)
+		if not fitted then
+			setStatus("Auto Fit could not frame this target: " .. (fitError or "unknown geometry error"), true)
+			return false
+		end
+		return true
+	end
+
 	local function applyOrbit()
 		local m = getSelectedModel()
 		if not m then return end
 		local cam = Workspace.CurrentCamera
 		if not cam then return end
+		if not refitIfAuto(m, cam) then return end
 		local target = orbitTargetCFrame(m)
 		if cam.CameraType ~= Enum.CameraType.Scriptable then
 			cam.CameraType = Enum.CameraType.Scriptable
@@ -379,7 +431,6 @@ function CameraRig.create(deps)
 		cam.CFrame = target
 		cam.FieldOfView = state.fov
 	end
-
 	-- Start a camera tween toward `target`, superseding (cancelling) any tween
 	-- already flying so two tweens never fight over the camera. The completion
 	-- guard only clears the interlock if it still points at THIS tween.
@@ -412,12 +463,12 @@ function CameraRig.create(deps)
 		if not m then return false end
 		local cam = Workspace.CurrentCamera
 		if not cam then return false end
+		if not refitIfAuto(m, cam) then return false end
 		local target = orbitTargetCFrame(m)
 		cam.CameraType = Enum.CameraType.Scriptable
 		playCameraTween(cam, target)
 		return true
 	end
-
 	-- deriveAngle = true adopts the CURRENT Studio camera's viewpoint (the side it
 	-- looks from + its roll/FOV) into the orbit yaw/pitch/roll/fov before fitting,
 	-- so an auto-fit on selection keeps where the user was already looking and just
@@ -446,19 +497,19 @@ function CameraRig.create(deps)
 			state.fov = math.clamp(cam.FieldOfView, FOV_MIN, FOV_MAX)
 		end
 
-		-- Move the camera (distance + pan) so the whole model sits centred and
-		-- nearly fills the frame. With deriveAngle the angle/FOV were just set from
-		-- the live camera; without it, the user's chosen yaw/pitch/roll/FOV are left
-		-- untouched.
+		-- Solve against every BasePart corner and the actual asymmetric HUD crop.
+		-- Padding is the only intentional inset; zero means geometric edge contact.
 		local vp = cam.ViewportSize
 		local vpAR = (vp.X > 0 and vp.Y > 0) and (vp.X / vp.Y) or nil
-		state.orbitDistance, state.panX, state.panY = computeFitOrbit(m, state, vpAR)
+		local fitted, fitError, fitSolution = fitStateToTarget(m, state, vpAR)
+		if not fitted then
+			setStatus("Fit could not frame this target: " .. (fitError or "unknown geometry error"), true)
+			return
+		end
 
-		local targetCFrame, distance, center, radius = orbitTargetCFrame(m)
+		local targetCFrame, _, center = orbitTargetCFrame(m)
 		-- Fit is an explicit recovery/navigation command. Snap deterministically
-		-- instead of leaving the newly computed target state behind a stale tween;
-		-- the old behavior only became visible after the next mouse gesture
-		-- cancelled that tween and applied this state.
+		-- instead of leaving the newly computed target state behind a stale tween.
 		cancelActiveTween()
 		local function commitFit()
 			cam.CameraType = Enum.CameraType.Scriptable
@@ -468,17 +519,34 @@ function CameraRig.create(deps)
 		end
 		commitFit()
 		-- Studio can defer a CameraType/selection transition until the end of the
-		-- current input frame. Reassert once on the scheduler boundary, but only
-		-- if this is still the selected target, so a rapid third selection wins.
+		-- current input frame. Reassert once, only if this target is still selected.
 		task.defer(function()
 			if Workspace.CurrentCamera == cam and getSelectedModel() == m then
 				commitFit()
 			end
 		end)
 		notify()
-		setStatus(string.format("Framed '%s'  (radius=%.1f  dist=%.1f  fov=%d°)", m.Name, radius, distance, state.fov))
+		local label = if state.framingMode == "Auto" then "Auto Fit" else "Framed"
+		local fit = fitSolution and fitSolution.fit
+		local padding = tonumber(state.fitPadding) or 0
+		if fit and fit.limitingAxis ~= "Near" then
+			local tolerance = math.max(1, math.abs(fit.distance)) * 1e-7
+			local horizontalTight = math.abs(fit.distance - fit.horizontalDistance) <= tolerance
+			local verticalTight = math.abs(fit.distance - fit.verticalDistance) <= tolerance
+			local edges = if horizontalTight and verticalTight then "all four edges"
+				elseif horizontalTight then "left/right"
+				else "top/bottom"
+			local contact = if padding > 1e-6
+				then (if horizontalTight and verticalTight then "meet padding on all four edges" else "meet the " .. edges .. " padding")
+				else "touch " .. edges
+			local aspectNote = if horizontalTight ~= verticalTight
+				then "; opposite-axis space preserves the full model"
+				else ""
+			setStatus(string.format("%s: '%s' bounds %s%s.", label, m.Name, contact, aspectNote))
+		else
+			setStatus(string.format("%s: '%s' is safely inside the frame (%g%% padding).", label, m.Name, padding))
+		end
 	end
-
 	-- -----------------------------------------------------------------
 	-- Camera truth: state mirrors the LIVE camera, never the other way round.
 	-- The user can frame with Studio's own navigation (scroll/right-drag);
@@ -488,9 +556,9 @@ function CameraRig.create(deps)
 
 	-- Derive orbit yaw/pitch/roll/fov/distance/pan from the live camera so every
 	-- state-driven consumer matches exactly what is on screen. Never moves the
-	-- camera. Values outside the control ranges clamp (the controls show their
-	-- nearest representable value) but the camera is left alone, so capture stays
-	-- what-you-see-is-what-you-get regardless.
+	-- camera. Distance/pan deliberately retain out-of-slider automatic values:
+	-- the controls may display their nearest endpoint, but state and capture stay
+	-- exact instead of silently clipping unusual model proportions.
 	local function syncStateFromCamera(): boolean
 		local m = getSelectedModel()
 		local cam = Workspace.CurrentCamera
@@ -511,12 +579,12 @@ function CameraRig.create(deps)
 		state.orbitPitch = math.clamp(math.deg(math.asin(math.clamp(offsetUnit.Y, -1, 1))), ORBIT_PITCH_MIN, ORBIT_PITCH_MAX)
 		state.orbitRoll = cameraRollDegrees(cam) or state.orbitRoll
 		local autoDist = (radius * FRAMING_MARGIN) / math.tan(math.rad(fov) / 2)
-		state.orbitDistance = math.clamp(dist / autoDist, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
+		state.orbitDistance = dist / autoDist
 		-- Pan: the camera's displacement from the pure orbit position, measured
 		-- on the view's right/up axes (the inverse of orbitTargetCFrame's shift).
 		local shift = cam.CFrame.Position - center + look * dist
-		state.panX = math.clamp(shift:Dot(cam.CFrame.RightVector) / radius, PAN_MIN, PAN_MAX)
-		state.panY = math.clamp(shift:Dot(cam.CFrame.UpVector) / radius, PAN_MIN, PAN_MAX)
+		state.panX = shift:Dot(cam.CFrame.RightVector) / radius
+		state.panY = shift:Dot(cam.CFrame.UpVector) / radius
 
 		notify()
 		return true
@@ -528,6 +596,10 @@ function CameraRig.create(deps)
 	-- a genuinely off-screen selection moves the camera. The Fit action and
 	-- the framing recipes still auto-fit explicitly.
 	local function fitOrAdopt(m: Instance)
+		if state.framingMode == "Auto" then
+			frameCameraOnSelection(true)
+			return
+		end
 		local cam = Workspace.CurrentCamera
 		if cam then
 			local center, radius = getFramingTarget(m, state)
@@ -546,9 +618,10 @@ function CameraRig.create(deps)
 				return
 			end
 		end
+		-- Manual's legacy off-screen recovery is a one-shot fit. CameraRig never
+		-- changes the persistent mode; the visible Auto control owns that decision.
 		frameCameraOnSelection(true)
 	end
-
 	-- -----------------------------------------------------------------
 	-- Session camera memory (was editor.sessionCameraCFrame/Fov)
 	-- -----------------------------------------------------------------
@@ -620,7 +693,14 @@ function CameraRig.create(deps)
 		notify()
 	end
 
+	function rig.gestureRoll(roll: number)
+		state.orbitRoll = math.clamp(roll, ORBIT_ROLL_MIN, ORBIT_ROLL_MAX)
+		applyOrbit()
+		notify()
+	end
+
 	function rig.gesturePan(panX: number, panY: number)
+		state.framingMode = "Manual"
 		state.panX = math.clamp(panX, PAN_MIN, PAN_MAX)
 		state.panY = math.clamp(panY, PAN_MIN, PAN_MAX)
 		applyOrbit()
@@ -628,6 +708,7 @@ function CameraRig.create(deps)
 	end
 
 	function rig.gestureDistance(d: number)
+		state.framingMode = "Manual"
 		state.orbitDistance = math.clamp(d, ORBIT_DISTANCE_MIN, ORBIT_DISTANCE_MAX)
 		applyOrbit()
 		notify()
@@ -693,6 +774,7 @@ function CameraRig.create(deps)
 	rig.applyOrbitTweened = applyOrbitTweened
 	rig.tweenCameraTo = tweenCameraTo
 	rig.frameCameraOnSelection = frameCameraOnSelection
+	rig.refitCurrent = frameCameraOnSelection
 	rig.syncStateFromCamera = syncStateFromCamera
 	rig.fitOrAdopt = fitOrAdopt
 	rig.rememberCamera = rememberCamera

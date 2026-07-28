@@ -113,6 +113,7 @@ local function makeRenameableName(parent: Instance, opts: {
 	placeholder: string?,
 	onCommit: ((string) -> ())?,
 	onSingleClick: (() -> ())?,
+	getLogicalSize: ((GuiObject) -> Vector2)?,
 })
 	local label = Instance.new("TextLabel")
 	label.BackgroundTransparency = 1
@@ -152,7 +153,9 @@ local function makeRenameableName(parent: Instance, opts: {
 
 	local function syncCatcherWidth()
 		local textWidth = label.TextBounds.X
-		local allotted = label.AbsoluteSize.X
+		local allotted = if opts.getLogicalSize
+			then opts.getLogicalSize(label).X
+			else label.AbsoluteSize.X
 		local target = textWidth + CATCHER_PADDING * 2
 		if allotted > 0 and target > allotted then target = allotted end
 		catcher.Size = UDim2.new(0, target, opts.size.Y.Scale, opts.size.Y.Offset)
@@ -259,6 +262,7 @@ function LibraryUI.create(deps: {
 	root.Size = UDim2.fromScale(1, 1)
 	Theme.mark(root, "mainBg")
 	root.Parent = widget
+	ui.registerScaleRoot(root)
 	Theme.addRoot(root)
 
 	-- Header: title + breadcrumb (left) with the nav buttons right-aligned on
@@ -546,19 +550,19 @@ function LibraryUI.create(deps: {
 
 		-- Keep long Move-to lists bounded and scrollable, then flip above a low
 		-- anchor when needed. Clamp both axes so every destination stays reachable.
-		local anchorPos = anchor.AbsolutePosition
-		local anchorSize = anchor.AbsoluteSize
-		local rootPos = root.AbsolutePosition
-		local menuWidth = math.min(width or 140, math.max(120, root.AbsoluteSize.X - 8))
+		local anchorPos = ui.getLogicalPosition(anchor, root)
+		local anchorSize = ui.getLogicalAbsoluteSize(anchor)
+		local rootSize = ui.getLogicalAbsoluteSize(root)
+		local menuWidth = math.min(width or 140, math.max(120, rootSize.X - 8))
 		local menuHeight = math.min(#entries, 10) * 24 + 8
-		menuHeight = math.min(menuHeight, math.max(32, root.AbsoluteSize.Y - 8))
-		local x = anchorPos.X + anchorSize.X - rootPos.X - menuWidth
-		local y = anchorPos.Y + anchorSize.Y - rootPos.Y + 2
-		if y + menuHeight > root.AbsoluteSize.Y - 4 then
-			y = anchorPos.Y - rootPos.Y - menuHeight - 2
+		menuHeight = math.min(menuHeight, math.max(32, rootSize.Y - 8))
+		local x = anchorPos.X + anchorSize.X - menuWidth
+		local y = anchorPos.Y + anchorSize.Y + 2
+		if y + menuHeight > rootSize.Y - 4 then
+			y = anchorPos.Y - menuHeight - 2
 		end
-		x = math.clamp(x, 4, math.max(4, root.AbsoluteSize.X - menuWidth - 4))
-		y = math.clamp(y, 4, math.max(4, root.AbsoluteSize.Y - menuHeight - 4))
+		x = math.clamp(x, 4, math.max(4, rootSize.X - menuWidth - 4))
+		y = math.clamp(y, 4, math.max(4, rootSize.Y - menuHeight - 4))
 		menu.Position = UDim2.fromOffset(x, y)
 		menu.Size = UDim2.fromOffset(menuWidth, menuHeight)
 		menu.Parent = root
@@ -621,8 +625,8 @@ function LibraryUI.create(deps: {
 	-- Release commits the move via library.moveItem; releasing over no
 	-- target cancels.
 	--
-	-- Heartbeat polls `widget:GetRelativeMousePosition()` — the same pattern
-	-- the slider in UI.luau uses, since `UserInputService.InputChanged` does
+	-- Heartbeat polls `ui.getMouse()` in logical root coordinates — the same
+	-- pattern the slider in UI.luau uses, since `UserInputService.InputChanged` does
 	-- not fire over a DockWidgetPluginGui. Mouse-up detection is delegated
 	-- to `UserInputService.InputEnded` (also slider-proven): polling
 	-- `IsMouseButtonPressed` on the very first Heartbeat after InputBegan
@@ -683,7 +687,6 @@ function LibraryUI.create(deps: {
 	-- frame, all in widget-relative space.
 	local function updateDragHover(mouse: Vector2)
 		if not drag or not drag.started then return end
-		local rootPos = root.AbsolutePosition
 
 		-- Reset previous frame's highlight; we'll re-set if we find a target.
 		if drag.hoveredFolderId then
@@ -700,8 +703,8 @@ function LibraryUI.create(deps: {
 			-- Skip the item's current folder — dropping there is a no-op, and
 			-- the lack of highlight is the cue.
 			if folderId ~= drag.item.folderId then
-				local pos = entry.row.AbsolutePosition - rootPos
-				local size = entry.row.AbsoluteSize
+				local pos = ui.getLogicalPosition(entry.row, root)
+				local size = ui.getLogicalAbsoluteSize(entry.row)
 				if mouse.X >= pos.X and mouse.X < pos.X + size.X
 					and mouse.Y >= pos.Y and mouse.Y < pos.Y + size.Y
 				then
@@ -713,8 +716,8 @@ function LibraryUI.create(deps: {
 		end
 
 		if backBtn.Visible and drag.item.folderId ~= nil then
-			local pos = backBtn.AbsolutePosition - rootPos
-			local size = backBtn.AbsoluteSize
+			local pos = ui.getLogicalPosition(backBtn, root)
+			local size = ui.getLogicalAbsoluteSize(backBtn)
 			if mouse.X >= pos.X and mouse.X < pos.X + size.X
 				and mouse.Y >= pos.Y and mouse.Y < pos.Y + size.Y
 			then
@@ -729,7 +732,7 @@ function LibraryUI.create(deps: {
 		drag = {
 			item = item,
 			ghost = nil,
-			startMouse = widget:GetRelativeMousePosition(),
+			startMouse = ui.getMouse(),
 			started = false,
 			heartbeat = nil,
 			hoveredFolderId = nil,
@@ -737,7 +740,7 @@ function LibraryUI.create(deps: {
 		}
 		drag.heartbeat = RunService.Heartbeat:Connect(function()
 			if not drag then return end
-			local mouse = widget:GetRelativeMousePosition()
+			local mouse = ui.getMouse()
 			if not drag.started then
 				local dx = mouse.X - drag.startMouse.X
 				local dy = mouse.Y - drag.startMouse.Y
@@ -872,6 +875,7 @@ function LibraryUI.create(deps: {
 			size = UDim2.new(1, -130, 1, 0),
 			position = UDim2.new(0, 22, 0, 0),
 			placeholder = "Folder name",
+			getLogicalSize = ui.getLogicalAbsoluteSize,
 			onSingleClick = function() navigate(folder.id) end,
 			onCommit = function(newName)
 				library.renameFolder(folder.id, newName)
@@ -1037,6 +1041,7 @@ function LibraryUI.create(deps: {
 			size = UDim2.new(1, -MID_LEFT - ACTION_COL_W - 8, 0, 20),
 			position = UDim2.new(0, MID_LEFT, 0, 0),
 			placeholder = "Icon name",
+			getLogicalSize = ui.getLogicalAbsoluteSize,
 			onCommit = function(newName)
 				library.renameItem(item.id, newName)
 			end,

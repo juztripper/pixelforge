@@ -1792,8 +1792,8 @@ function WorkflowEditor.create(deps)
 		local function applyScroll()
 			if c.canvasEpoch ~= epoch or not c.boardScroll then return end
 			if wantScroll and c.expandedCard and c.expandedCard.Parent then
-				local target = c.expandedCard.AbsolutePosition.Y - c.boardScroll.AbsolutePosition.Y
-					+ c.boardScroll.CanvasPosition.Y - 10
+				local cardOffset = c.ui.getLogicalPosition(c.expandedCard, c.boardScroll).Y
+				local target = cardOffset + c.boardScroll.CanvasPosition.Y - 10
 				c.boardScroll.CanvasPosition = Vector2.new(0, math.max(0, target))
 			else
 				c.boardScroll.CanvasPosition = keepCanvas
@@ -1815,6 +1815,7 @@ function WorkflowEditor.create(deps)
 		widget:ClearAllChildren()
 		local root = Instance.new("Frame")
 		root.Size = UDim2.fromScale(1, 1); root.BorderSizePixel = 0; Theme.mark(root, "mainBg"); root.Parent = widget
+		UIModule.registerScaleRoot(root)
 		c.root = root; c.ui = UIModule.bind(widget, root); Theme.addRoot(root)
 		local header = Instance.new("Frame")
 		header.Size = UDim2.new(1, 0, 0, 48); header.BorderSizePixel = 0; Theme.mark(header, "headerBg"); header.Parent = root

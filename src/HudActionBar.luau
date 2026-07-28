@@ -24,8 +24,11 @@ local BAR_SIDE_MARGIN = 16
 local BAR_REFERENCE_HEIGHT = 900
 local BAR_MIN_SCALE = 0.82
 local BAR_MAX_SCALE = 1.45
-local BAR_MIN_FIT_SCALE = 0.6
+local BAR_MIN_FIT_SCALE = 0.82
 local BAR_RESERVE = 60
+local FLYOUT_MIN_H = 120
+local FLYOUT_MAX_H = 520
+local FLYOUT_BORDER_ALLOWANCE = 2
 local SIZE_PRESETS = {
 	{ width = 128, height = 128, label = "128 × 128" },
 	{ width = 256, height = 256, label = "256 × 256" },
@@ -144,6 +147,34 @@ function HudActionBar.build(ctx)
 	})
 	controls.mode.frame.Size = UDim2.fromScale(1, 1)
 
+	-- Auto Fit is the primary framing mode, so keep it next to the Model mode
+	-- selector instead of behind output-size or camera controls. Explicit ON / OFF
+	-- text makes the state readable without relying on colour alone.
+	local autoFitBtn = ui.makeButton("Auto Fit: ON", bar, { width = 92, height = 24, size = 11 })
+	autoFitBtn.LayoutOrder = nextOrder()
+	local function paintAutoFitButton()
+		local enabled = state.framingMode == "Auto"
+		local t = Theme.get()
+		autoFitBtn.Text = if enabled then "Auto Fit: ON" else "Auto Fit: OFF"
+		autoFitBtn.TextColor3 = if enabled then t.accentText else t.buttonText
+		Theme.mark(autoFitBtn, if enabled then "accentBg" else "buttonBg")
+		autoFitBtn:SetAttribute("Selected", enabled)
+		local stroke = autoFitBtn:FindFirstChildOfClass("UIStroke")
+		if stroke then
+			Theme.mark(stroke, if enabled then "accentStroke" else "buttonBorder")
+		end
+	end
+	ui.onTheme(autoFitBtn, paintAutoFitButton)
+	autoFitBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		deps.setFramingMode(if state.framingMode == "Auto" then "Manual" else "Auto")
+	end)
+	ui.addTooltip(
+		autoFitBtn,
+		"Keeps every model corner inside the capture frame after model, frame, FOV, view, pivot, pose, preset, or viewport changes. Pan or zoom switches Auto Fit off.",
+		"above"
+	)
+
 	local function divider()
 		local d = Instance.new("Frame")
 		d.BorderSizePixel = 0
@@ -256,14 +287,13 @@ function HudActionBar.build(ctx)
 	-- mode now — Whole view was already opaque — so there is nothing to pick.)
 
 	-- ------------------------------------------------------------------
-	-- Cluster: views (recipes + fit) — Model mode only
+	-- Cluster: view recipes — Model mode only. Auto Fit has its persistent
+	-- toggle and F performs a one-shot fit, so Fit is not duplicated here.
 
 	local viewBtn = ui.makeMenuButton("View", bar, { width = 60, height = 24, size = 12 })
 	viewBtn.LayoutOrder = nextOrder()
 	viewBtn.MouseButton1Click:Connect(function()
-		local entries = {
-			{ label = "Fit to frame", onClick = function() deps.fitToFrame() end },
-		}
+		local entries = {}
 		for _, r in rig.RECIPES do
 			local name, yaw, pitch, roll = r[1], r[2], r[3], r[4]
 			table.insert(entries, {
@@ -285,6 +315,7 @@ function HudActionBar.build(ctx)
 				label = "Clear pose",
 				onClick = function()
 					pose.clear()
+					deps.refitForFrameChange()
 					api.refreshControls()
 				end,
 			})
@@ -302,6 +333,7 @@ function HudActionBar.build(ctx)
 					onClick = function()
 						local ok, err = pose.apply(item.animation)
 						if not ok then api.flashError(err or "Could not apply the pose.") end
+						if ok then deps.refitForFrameChange() end
 						api.refreshControls()
 					end,
 				})
@@ -318,10 +350,15 @@ function HudActionBar.build(ctx)
 	tuneBtn.LayoutOrder = nextOrder()
 	ui.addTooltip(tuneBtn, "Fine-tune camera values, framing pivot, and the active animation pose frame.", "above")
 
-	local flyout = Instance.new("Frame")
+	local flyout = Instance.new("ScrollingFrame")
 	flyout.BorderSizePixel = 0
-	flyout.Size = UDim2.fromOffset(250, 0)
-	flyout.AutomaticSize = Enum.AutomaticSize.Y
+	flyout.Size = UDim2.fromOffset(284, FLYOUT_MIN_H)
+	flyout.AutomaticCanvasSize = Enum.AutomaticSize.None
+	flyout.CanvasSize = UDim2.fromOffset(0, 0)
+	flyout.ScrollBarThickness = 0
+	flyout.ScrollingEnabled = false
+	flyout.ScrollingDirection = Enum.ScrollingDirection.Y
+	flyout.VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar
 	flyout.ZIndex = 25
 	flyout.Visible = false
 	Theme.mark(flyout, "titlebarBg")
@@ -330,8 +367,34 @@ function HudActionBar.build(ctx)
 	flyout.Parent = ctx.root
 	local flyoutScale = Instance.new("UIScale")
 	flyoutScale.Parent = flyout
-	ui.padding(flyout, 10, 8, 10, 8)
-	ui.vlist(flyout, 2)
+	local flyoutPadding = ui.padding(flyout, 10, 8, 10, 8)
+	local flyoutList = ui.vlist(flyout, 2)
+	local lastFlyoutContentHeight: number? = nil
+
+	-- UIListLayout.AbsoluteContentSize can lag while the flyout is hidden and
+	-- has changed across Studio versions around Visible=false children. Measure
+	-- the actual visible top-level rows instead. Every current row owns a fixed
+	-- logical Y offset; the AbsoluteSize fallback keeps future auto-sized rows
+	-- correct under the flyout's UIScale.
+	local function measureFlyoutContentHeight(): number
+		local total = flyoutPadding.PaddingTop.Offset + flyoutPadding.PaddingBottom.Offset
+		local visibleCount = 0
+		local scale = math.max(flyoutScale.Scale, 0.01)
+		for _, child in flyout:GetChildren() do
+			if child:IsA("GuiObject") and child.Visible then
+				local size = child.Size
+				local height = if size.Y.Scale == 0 and size.Y.Offset > 0
+					then size.Y.Offset
+					else child.AbsoluteSize.Y / scale
+				total += math.max(0, height)
+				visibleCount += 1
+			end
+		end
+		if visibleCount > 1 then
+			total += (visibleCount - 1) * flyoutList.Padding.Offset
+		end
+		return math.ceil(total + FLYOUT_BORDER_ALLOWANCE)
+	end
 
 	-- Match dropdown dismissal: a transparent layer behind the flyout consumes
 	-- the next click anywhere else and closes the settings.
@@ -352,25 +415,43 @@ function HudActionBar.build(ctx)
 
 	do
 		local R = rig.RANGES
-		local title = ui.makeLabel("Fine-tune", flyout, { size = 12, weight = Enum.FontWeight.SemiBold, role = "subText" })
+		local title = ui.makeLabel("Capture settings", flyout, { size = 12, weight = Enum.FontWeight.SemiBold, role = "subText" })
 		title.LayoutOrder = 0
+		controls.fitPadding = ui.makeSlider(flyout, {
+			label = "Auto Fit padding %",
+			min = 0,
+			max = 20,
+			default = state.fitPadding,
+			step = 1,
+			onChange = function(v)
+				if not ctx.busy then deps.setFitPadding(v) end
+			end,
+		})
+		controls.fitPadding.frame.LayoutOrder = 1
+		ui.addTooltip(
+			controls.fitPadding.frame,
+			"Adds breathing room when Auto Fit is on. Use 0% when the limiting model edges should touch the capture frame.",
+			"right"
+		)
+
+		local cameraTitle = ui.makeLabel("Camera", flyout, {
+			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
+		})
+		cameraTitle.LayoutOrder = 10
 		local defs = {
-			{ key = "fov", label = "FOV", min = R.fovMin, max = R.fovMax, order = 1,
+			{ key = "fov", label = "FOV", min = R.fovMin, max = R.fovMax, order = 11,
 				apply = function(v) rig.gestureFov(v) end },
-			{ key = "orbitYaw", label = "Yaw", min = R.yawMin, max = R.yawMax, order = 2,
+			{ key = "orbitYaw", label = "Yaw", min = R.yawMin, max = R.yawMax, order = 12,
 				apply = function(v) rig.gestureOrbit(v, state.orbitPitch) end },
-			{ key = "orbitPitch", label = "Pitch", min = R.pitchMin, max = R.pitchMax, order = 3,
+			{ key = "orbitPitch", label = "Pitch", min = R.pitchMin, max = R.pitchMax, order = 13,
 				apply = function(v) rig.gestureOrbit(state.orbitYaw, v) end },
-			{ key = "orbitRoll", label = "Roll", min = R.rollMin, max = R.rollMax, order = 4,
-				apply = function(v)
-					state.orbitRoll = v
-					rig.applyOrbit()
-				end },
-			{ key = "orbitDistance", label = "Distance", min = R.distMin, max = R.distMax, order = 5,
+			{ key = "orbitRoll", label = "Roll", min = R.rollMin, max = R.rollMax, order = 14,
+				apply = function(v) rig.gestureRoll(v) end },
+			{ key = "orbitDistance", label = "Distance", min = R.distMin, max = R.distMax, order = 15,
 				apply = function(v) rig.gestureDistance(v) end },
-			{ key = "panX", label = "Pan X", min = R.panMin, max = R.panMax, order = 6,
+			{ key = "panX", label = "Pan X", min = R.panMin, max = R.panMax, order = 16,
 				apply = function(v) rig.gesturePan(v, state.panY) end },
-			{ key = "panY", label = "Pan Y", min = R.panMin, max = R.panMax, order = 7,
+			{ key = "panY", label = "Pan Y", min = R.panMin, max = R.panMax, order = 17,
 				apply = function(v) rig.gesturePan(state.panX, v) end },
 		}
 		controls.tune = {}
@@ -405,7 +486,7 @@ function HudActionBar.build(ctx)
 				)
 			end,
 		})
-		pivotRow.frame.LayoutOrder = 8
+		pivotRow.frame.LayoutOrder = 18
 		controls.pivot = pivotRow
 
 		local poseTime = ui.makeSlider(flyout, {
@@ -415,11 +496,84 @@ function HudActionBar.build(ctx)
 			default = 0,
 			step = 1,
 			onChange = function(v)
-				if pose and pose.isActive() then pose.setTime(v / 100) end
+				if pose and pose.isActive() then
+					pose.setTime(v / 100)
+					deps.refitForFrameChange()
+				end
 			end,
 		})
-		poseTime.frame.LayoutOrder = 9
+		poseTime.frame.LayoutOrder = 19
 		controls.poseTime = poseTime
+
+		local appearanceTitle = ui.makeLabel("Capture appearance", flyout, {
+			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
+		})
+		appearanceTitle.LayoutOrder = 30
+		controls.particleMode = ui.makeDropdown(flyout, {
+			label = "Particles",
+			options = { "As authored", "Hidden", "Upright sprites" },
+			default = state.particleMode,
+			onChange = function(v) deps.setParticleMode(v) end,
+		})
+		controls.particleMode.frame.LayoutOrder = 31
+		ui.addTooltip(
+			controls.particleMode.frame,
+			"Hidden removes particle emitters (including legacy fire, smoke, and sparkles) while preserving authored beams and trails. Upright sprites keeps ParticleEmitter sprites camera-facing with stable world-up; it does not change travel.",
+			"right"
+		)
+		controls.studioLightEnabled = ui.makeCheckbox(flyout, {
+			label = "Add capture light",
+			default = state.studioLightEnabled,
+			onChange = function(v) deps.setStudioLightEnabled(v) end,
+		})
+		controls.studioLightEnabled.frame.LayoutOrder = 32
+		ui.addTooltip(
+			controls.studioLightEnabled.frame,
+			"Previews a temporary key and fill light live, then applies the same rig during capture. Authored Lighting is never changed.",
+			"right"
+		)
+
+		controls.studioLight = {}
+		local lightDefs = {
+			{ key = "studioLightAzimuth", label = "Light angle", min = -180, max = 180, step = 1, order = 33 },
+			{ key = "studioLightElevation", label = "Light height", min = -80, max = 80, step = 1, order = 34 },
+			{ key = "studioLightStrength", label = "Key strength", min = 0, max = 8, step = 0.1, order = 35 },
+			{ key = "studioFillStrength", label = "Fill strength", min = 0, max = 4, step = 0.05, order = 36 },
+		}
+		for _, def in lightDefs do
+			local slider = ui.makeSlider(flyout, {
+				label = def.label,
+				min = def.min,
+				max = def.max,
+				step = def.step,
+				default = state[def.key],
+				onChange = function(v)
+					if not ctx.busy then deps.setStudioLightValue(def.key, v) end
+				end,
+			})
+			slider.frame.LayoutOrder = def.order
+			controls.studioLight[def.key] = slider
+		end
+		controls.studioLightShadows = ui.makeCheckbox(flyout, {
+			label = "Light casts shadows",
+			default = state.studioLightShadows,
+			onChange = function(v) deps.setStudioLightValue("studioLightShadows", v) end,
+		})
+		controls.studioLightShadows.frame.LayoutOrder = 37
+
+		local interfaceTitle = ui.makeLabel("Interface", flyout, {
+			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
+		})
+		interfaceTitle.LayoutOrder = 50
+		controls.uiScale = ui.makeDropdown(flyout, {
+			label = "Interface size",
+			options = { "100%", "125%", "150%" },
+			default = string.format("%d%%", math.floor((state.uiScale or 1) * 100 + 0.5)),
+			onChange = function(v)
+				deps.setUiScale((tonumber(string.match(v, "%d+")) or 100) / 100)
+			end,
+		})
+		controls.uiScale.frame.LayoutOrder = 51
 	end
 
 	tuneBtn.MouseButton1Click:Connect(function()
@@ -504,6 +658,7 @@ function HudActionBar.build(ctx)
 	-- Bar-level behaviors
 
 	function api.setBusy(busy: boolean)
+		autoFitBtn.AutoButtonColor = not busy
 		captureBtn.Text = if busy then "Capturing…" else "Capture"
 		captureBtn.AutoButtonColor = not busy
 		local t = Theme.get()
@@ -523,6 +678,12 @@ function HudActionBar.build(ctx)
 		for key, slider in controls.tune do
 			slider.setValue(state[key])
 		end
+		paintAutoFitButton()
+		controls.fitPadding.setValue(state.fitPadding or 0)
+		local manualFraming = state.framingMode == "Manual"
+		controls.tune.orbitDistance.frame.Visible = manualFraming
+		controls.tune.panX.frame.Visible = manualFraming
+		controls.tune.panY.frame.Visible = manualFraming
 		controls.pivot.setValue(
 			if state.centerMode == "PrimaryPart" then "PrimaryPart"
 			elseif state.centerMode == "Custom" then "Picked part"
@@ -530,11 +691,21 @@ function HudActionBar.build(ctx)
 		)
 		controls.poseTime.frame.Visible = pose ~= nil and pose.isActive()
 		if pose and pose.isActive() then controls.poseTime.setValue(pose.time() * 100) end
+		controls.particleMode.setValue(state.particleMode or "As authored")
+		controls.studioLightEnabled.setValue(state.studioLightEnabled == true)
+		for key, slider in controls.studioLight do
+			slider.setValue(state[key])
+			slider.frame.Visible = state.studioLightEnabled == true
+		end
+		controls.studioLightShadows.setValue(state.studioLightShadows ~= false)
+		controls.studioLightShadows.frame.Visible = state.studioLightEnabled == true
+		controls.uiScale.setValue(string.format("%d%%", math.floor((state.uiScale or 1) * 100 + 0.5)))
 	end
 
 	-- Mode-dependent visibility + full resync.
 	function api.refreshAll()
 		local scene = ctx.isScene()
+		autoFitBtn.Visible = not scene
 		viewBtn.Visible = not scene
 		poseBtn.Visible = not scene and pose ~= nil and pose.available()
 		tuneBtn.Visible = not scene
@@ -553,11 +724,12 @@ function HudActionBar.build(ctx)
 		-- floor, preserving the existing emergency behavior for tiny docks.
 		local currentScale = math.max(barScale.Scale, 0.01)
 		local unscaledW = bar.AbsoluteSize.X / currentScale
-		local desiredScale = math.clamp(
+		local responsiveScale = math.clamp(
 			math.sqrt(math.max(vp.Y, 1) / BAR_REFERENCE_HEIGHT),
 			BAR_MIN_SCALE,
 			BAR_MAX_SCALE
 		)
+		local desiredScale = responsiveScale * math.clamp(state.uiScale or 1, 1, 1.5)
 		local fitScale = if unscaledW > 0
 			then math.max(BAR_MIN_FIT_SCALE, (vp.X - BAR_SIDE_MARGIN) / unscaledW)
 			else desiredScale
@@ -579,8 +751,33 @@ function HudActionBar.build(ctx)
 		if flyout.Visible then
 			local barPos = bar.AbsolutePosition - ctx.root.AbsolutePosition
 			local tunePos = tuneBtn.AbsolutePosition - ctx.root.AbsolutePosition
-			local flyoutW = flyout.AbsoluteSize.X
 			local edge = 4 * scale
+			local availablePhysicalH = math.max(1, barPos.Y - edge * 2 - BAR_STATUS_GAP * scale)
+			local viewportCapH = math.min(FLYOUT_MAX_H, availablePhysicalH / math.max(scale, 0.01))
+			local contentH = measureFlyoutContentHeight()
+			local flyoutH = math.min(math.max(contentH, FLYOUT_MIN_H), viewportCapH)
+			local needsScroll = contentH > flyoutH + 0.5
+			flyout.Size = UDim2.fromOffset(284, math.floor(flyoutH + 0.5))
+			flyout.CanvasSize = UDim2.fromOffset(0, contentH)
+			flyout.ScrollingEnabled = needsScroll
+			flyout.ScrollBarThickness = if needsScroll then 4 else 0
+			if lastFlyoutContentHeight ~= contentH then
+				-- A control group was shown/hidden. Its former scroll offset may now
+				-- point below the new content, so reopen the changed settings at top.
+				lastFlyoutContentHeight = contentH
+				flyout.CanvasPosition = Vector2.zero
+			elseif not needsScroll and flyout.CanvasPosition.Y ~= 0 then
+				flyout.CanvasPosition = Vector2.zero
+			elseif needsScroll then
+				-- CanvasPosition is expressed in rendered (post-UIScale) pixels.
+				-- Clamp against Roblox's rendered sizes so a viewport resize cannot
+				-- leave the user scrolled into blank space.
+				local maxScroll = math.max(0, flyout.AbsoluteCanvasSize.Y - flyout.AbsoluteWindowSize.Y)
+				if flyout.CanvasPosition.Y > maxScroll then
+					flyout.CanvasPosition = Vector2.new(0, maxScroll)
+				end
+			end
+			local flyoutW = flyout.AbsoluteSize.X
 			flyout.Position = UDim2.fromOffset(
 				math.clamp(
 					tunePos.X + (tuneBtn.AbsoluteSize.X - flyoutW) / 2,
