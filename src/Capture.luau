@@ -412,23 +412,27 @@ end
 -- just behind the subject (see captureTarget) so in-scene props behind it are
 -- erased too -- the job the old near backdrop did by physically occluding.
 --
--- A backstop plane is parked deep down the view axis as a belt-and-suspenders
+-- A backstop plane is parked far down the view as a belt-and-suspenders
 -- surface to catch the fog colour (fog paints it flat regardless of depth).
--- Nothing about it is magic: its depth scales with the fog cutoff, clamped far
--- enough away that inverse-square makes its GI light-bounce onto the subject
--- negligible (the whole reason the old near backdrop failed) yet safely inside
--- the engine's ~100k-stud far plane; its size is the view-frustum cross-section
--- at that depth with a wide margin; and it is skewed slightly off the world
--- axes, because an exactly axis-aligned mega-part at extreme depth can drop out
--- to distance-culling/precision quirks (the margin swallows the skew).
+-- Depth stays large so GI bounce onto the subject is negligible (the old near
+-- coloured backdrop's bug) and still inside the engine's ~100k-stud far plane.
+--
+-- Engine frustum/distance culling uses Part.Size, not SpecialMesh bounds. A
+-- 1-stud part at 20k+ studs is treated as a speck and dropped — especially
+-- when the camera look sits on a world axis (typed yaw 90 / pitch 0) and
+-- Studio edit quality is not max (the same axis-aligned yaw render-distance
+-- bug PhotoBooth documented). Rotation-only skew does not move the part off
+-- that axis, so it is not enough: give the part a max-size AABB, offset it
+-- off the look axis (BACKSTOP_MARGIN swallows the shift), and keep a non-zero
+-- mesh thickness so the visual is not a degenerate slab.
 -- `setColor` swaps the background between black and white for the matte passes
 -- with zero light change on the model.
 local BACKSTOP_MIN_DEPTH = 20000
 local BACKSTOP_MAX_DEPTH = 80000
 local BACKSTOP_MARGIN = 4
--- Pitch tips the face normal off the world axes; roll de-aligns the edges. Both
--- are invisible behind the fog and tiny next to BACKSTOP_MARGIN.
-local BACKSTOP_SKEW = CFrame.Angles(math.rad(0.5), 0, math.rad(7))
+local BACKSTOP_PART_EXTENT = 2048 -- engine Size cap; this AABB is what culling sees
+local BACKSTOP_OFF_AXIS = 0.06 -- fraction of depth; well inside the 4x frustum margin
+local BACKSTOP_SKEW = CFrame.Angles(math.rad(11), math.rad(7), math.rad(17))
 
 type FogBackground = {
 	part: Part,
@@ -466,15 +470,28 @@ local function spawnFogBackground(cutoff: number): FogBackground
 	part.CastShadow = false
 	part.Material = Enum.Material.SmoothPlastic
 	part.Color = Color3.new(0, 0, 0)
-	part.Size = Vector3.one
+	-- Culling uses this AABB. Size=1 + a huge SpecialMesh is the engine
+	-- "visual bounds vs frustum bounds" mismatch: the speck is dropped
+	-- while the mesh would have covered the view.
+	part.Size = Vector3.new(BACKSTOP_PART_EXTENT, BACKSTOP_PART_EXTENT, BACKSTOP_PART_EXTENT)
 
 	-- Parts cap at 2048 studs; a Brick SpecialMesh scales past the cap.
+	-- Scale multiplies Size, so divide the frustum extent back out.
 	local mesh = Instance.new("SpecialMesh")
 	mesh.MeshType = Enum.MeshType.Brick
-	mesh.Scale = Vector3.new(extent, extent, 0)
+	mesh.Scale = Vector3.new(
+		extent / BACKSTOP_PART_EXTENT,
+		extent / BACKSTOP_PART_EXTENT,
+		32 / BACKSTOP_PART_EXTENT
+	)
 	mesh.Parent = part
 
-	part.CFrame = camCF * CFrame.new(0, 0, -depth) * BACKSTOP_SKEW
+	-- Off-axis translation is the actual anti-cull: at yaw 90 / pitch 0 the
+	-- look vector is a world axis, and a part parked exactly on that ray at
+	-- extreme depth is what the quality-scaled render distance drops.
+	part.CFrame = camCF
+		* CFrame.new(depth * BACKSTOP_OFF_AXIS, depth * BACKSTOP_OFF_AXIS * 0.65, -depth)
+		* BACKSTOP_SKEW
 	part.Parent = Workspace
 
 	-- Hard cutoff (Start == End) just behind the subject: everything past it is

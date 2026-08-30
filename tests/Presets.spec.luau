@@ -91,4 +91,18 @@ do
 	assert(values.particleMode == "As authored")
 end
 
+-- Solid capture left the UI in v1.8. Migrated presets must still run the
+-- transparent fog/matte path; they cannot strand capture in an opaque mode.
+do
+	local raw = legacyValues()
+	raw.backgroundMode = "Solid"
+	raw.orbitYaw = 90
+	raw.orbitPitch = 0
+	local values = Presets.sanitizeValues(raw)
+	assert(values ~= nil)
+	assert(values.backgroundMode == "Transparent", "v1.8 Solid must coerce to Transparent")
+	assert(values.orbitYaw == 90)
+	assert(values.orbitPitch == 0)
+end
+
 print("Preset migration regressions passed")
