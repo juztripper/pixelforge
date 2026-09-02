@@ -509,11 +509,66 @@ local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStat
 	task.defer(refreshStatus)
 end
 
+-- One-time Creator Store review ask. Neutral wording only: never "positive"
+-- review, never a reward. The caller must have already proven this is a
+-- Creator Store install (AssetId). We show the URL and copy it; plugins
+-- cannot reliably open create.roblox.com in the system browser.
+local STORE_REVIEWS_URL =
+	"https://create.roblox.com/store/asset/103129928198990/PixelForge-3D-Icon-Studio/reviews"
+
+local function showStoreReview(plugin, ui)
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeStoreReview"), "PixelForge", 500, 280)
+
+	local title = ui.makeLabel("Leave a review on Creator Store", bg, {
+		size = 18, weight = Enum.FontWeight.Bold,
+		wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center,
+	})
+	title.LayoutOrder = 1
+
+	local body = ui.makeLabel(
+		"If PixelForge is useful in your work, you can leave a review on Creator Store. Reviews help other creators decide whether it fits their workflow."
+			.. "\n\nThis is optional and will not be shown again.",
+		bg, { size = 12, wrap = true, autoHeight = true, xAlign = Enum.TextXAlignment.Center }
+	)
+	body.TextYAlignment = Enum.TextYAlignment.Top
+	body.LayoutOrder = 2
+
+	local urlBox = ui.makeTextBox(STORE_REVIEWS_URL, bg, { fullWidth = true, height = 28, textSize = 11 })
+	urlBox.TextEditable = false
+	urlBox.LayoutOrder = 3
+	ui.onTheme(urlBox, function()
+		urlBox.TextColor3 = Theme.get().link
+	end)
+
+	local row = buttonRow(ui, bg, 4)
+	local copyBtn = ui.makeButton("Copy link", row, { width = 130, height = 32 })
+	copyBtn.LayoutOrder = 1
+	copyBtn.MouseButton1Click:Connect(function()
+		urlBox:CaptureFocus()
+		urlBox.CursorPosition = #urlBox.Text + 1
+		urlBox.SelectionStart = 1
+		if setclipboard then
+			pcall(setclipboard, STORE_REVIEWS_URL)
+		end
+		copyBtn.Text = "Copied"
+		task.delay(1.6, function()
+			if copyBtn.Parent then copyBtn.Text = "Copy link" end
+		end)
+	end)
+	local closeBtn = ui.makeButton("Close", row, { variant = "primary", width = 110, height = 32 })
+	closeBtn.LayoutOrder = 2
+	closeBtn.MouseButton1Click:Connect(function()
+		w.Enabled = false
+	end)
+end
+
 Dialogs.showCaptureWarning = showCaptureWarning
 Dialogs.showPlaytestCapture = showPlaytestCapture
 Dialogs.showWelcome = showWelcome
 Dialogs.showChangelog = showChangelog
 Dialogs.showAbout = showAbout
 Dialogs.showHelperApp = showHelperApp
+Dialogs.showStoreReview = showStoreReview
+Dialogs.STORE_REVIEWS_URL = STORE_REVIEWS_URL
 
 return Dialogs

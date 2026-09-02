@@ -175,6 +175,35 @@ function HudActionBar.build(ctx)
 		"above"
 	)
 
+	-- Frame-lock pins the crop in screen space. It is not Auto Fit: orbit
+	-- still turns the model, and Auto Fit still fits into this rectangle.
+	local frameLockBtn = ui.makeButton("Lock frame: OFF", bar, { width = 108, height = 24, size = 11 })
+	frameLockBtn.LayoutOrder = nextOrder()
+	local function paintFrameLockButton()
+		local locked = state.frameLocked == true
+		local t = Theme.get()
+		frameLockBtn.Text = if locked then "Lock frame: ON" else "Lock frame: OFF"
+		frameLockBtn.TextColor3 = if locked then t.accentText else t.buttonText
+		Theme.mark(frameLockBtn, if locked then "accentBg" else "buttonBg")
+		frameLockBtn:SetAttribute("Selected", locked)
+		local stroke = frameLockBtn:FindFirstChildOfClass("UIStroke")
+		if stroke then
+			Theme.mark(stroke, if locked then "accentStroke" else "buttonBorder")
+		end
+	end
+	ui.onTheme(frameLockBtn, paintFrameLockButton)
+	frameLockBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		if deps.setFrameLocked then
+			deps.setFrameLocked(state.frameLocked ~= true)
+		end
+	end)
+	ui.addTooltip(
+		frameLockBtn,
+		"Pins the capture rectangle on screen. Orbit and moving the model stay inside this crop. Auto Fit still fits into the locked rectangle and is a separate control.",
+		"above"
+	)
+
 	local function divider()
 		local d = Instance.new("Frame")
 		d.BorderSizePixel = 0
@@ -561,6 +590,23 @@ function HudActionBar.build(ctx)
 		})
 		controls.studioLightShadows.frame.LayoutOrder = 37
 
+		controls.bloomHalo = ui.makeSlider(flyout, {
+			label = "Bloom fringe",
+			min = 0,
+			max = 1,
+			step = 0.05,
+			default = if type(state.bloomHalo) == "number" then state.bloomHalo else 0.55,
+			onChange = function(v)
+				if not ctx.busy and deps.setBloomHalo then deps.setBloomHalo(v) end
+			end,
+		})
+		controls.bloomHalo.frame.LayoutOrder = 38
+		ui.addTooltip(
+			controls.bloomHalo.frame,
+			"How much Studio Bloom, blur, and SunRays outside the silhouette stay in the transparent capture. Lower removes purple flash fringes. 1 keeps the full viewport glow.",
+			"right"
+		)
+
 		local interfaceTitle = ui.makeLabel("Interface", flyout, {
 			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
 		})
@@ -590,6 +636,18 @@ function HudActionBar.build(ctx)
 	presetsBtn.LayoutOrder = nextOrder()
 	presetsBtn.MouseButton1Click:Connect(function()
 		local entries = {}
+		local packs = if deps.getStylePacks then deps.getStylePacks() else {}
+		if #packs > 0 then
+			table.insert(entries, { label = "Style packs", disabled = true })
+			for _, pack in packs do
+				local item = pack
+				table.insert(entries, {
+					label = item.name,
+					onClick = function() deps.applyPresetByName(item.name) end,
+				})
+			end
+			table.insert(entries, { label = "———", disabled = true })
+		end
 		local names = deps.getPresetNames()
 		if #names == 0 then
 			table.insert(entries, { label = "No saved presets yet", disabled = true })
@@ -679,6 +737,7 @@ function HudActionBar.build(ctx)
 			slider.setValue(state[key])
 		end
 		paintAutoFitButton()
+		paintFrameLockButton()
 		controls.fitPadding.setValue(state.fitPadding or 0)
 		local manualFraming = state.framingMode == "Manual"
 		controls.tune.orbitDistance.frame.Visible = manualFraming
@@ -699,6 +758,9 @@ function HudActionBar.build(ctx)
 		end
 		controls.studioLightShadows.setValue(state.studioLightShadows ~= false)
 		controls.studioLightShadows.frame.Visible = state.studioLightEnabled == true
+		if controls.bloomHalo then
+			controls.bloomHalo.setValue(if type(state.bloomHalo) == "number" then state.bloomHalo else 0.55)
+		end
 		controls.uiScale.setValue(string.format("%d%%", math.floor((state.uiScale or 1) * 100 + 0.5)))
 	end
 
@@ -706,6 +768,7 @@ function HudActionBar.build(ctx)
 	function api.refreshAll()
 		local scene = ctx.isScene()
 		autoFitBtn.Visible = not scene
+		frameLockBtn.Visible = not scene
 		viewBtn.Visible = not scene
 		poseBtn.Visible = not scene and pose ~= nil and pose.available()
 		tuneBtn.Visible = not scene

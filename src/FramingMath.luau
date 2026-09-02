@@ -342,4 +342,10 @@ function FramingMath.toOrbitState(
 		nil
 end
 
+-- Model mode force-centers the crop so camera pan moves the subject.
+-- Frame-lock (and Whole view) keep the stored screen position instead.
+function FramingMath.shouldForceCenterCrop(isScene: boolean, frameLocked: boolean): boolean
+	return not isScene and not frameLocked
+end
+
 return FramingMath

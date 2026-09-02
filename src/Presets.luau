@@ -48,6 +48,8 @@ export type PresetValues = {
 	studioLightStrength: number,
 	studioFillStrength: number,
 	studioLightShadows: boolean,
+	bloomHalo: number,      -- 0..1 scales capture Bloom/SunRays fringe alpha
+	frameLocked: boolean,   -- pin crop in screen space; independent of Auto Fit
 	backgroundMode: string, -- "Transparent" / "Solid"
 	keyA: { number },       -- {R, G, B} floats 0..1
 	keyB: { number },
@@ -140,6 +142,8 @@ function Presets.fromState(name: string, state: any): Preset
 			studioLightStrength = state.studioLightStrength,
 			studioFillStrength = state.studioFillStrength,
 			studioLightShadows = state.studioLightShadows,
+			bloomHalo = state.bloomHalo,
+			frameLocked = state.frameLocked == true,
 			backgroundMode = state.backgroundMode,
 			keyA = rgbFromColor3(state.keyA),
 			keyB = rgbFromColor3(state.keyB),
@@ -234,6 +238,10 @@ function Presets.sanitize(raw: any): Preset?
 			studioLightStrength = math.clamp(num(v.studioLightStrength, 2), 0, 8),
 			studioFillStrength = math.clamp(num(v.studioFillStrength, 0.35), 0, 4),
 			studioLightShadows = bool(v.studioLightShadows, true),
+			-- Missing bloomHalo keeps the pre-2.4 full fringe (1). New captures
+			-- default lower in live state; only an explicit save stores that.
+			bloomHalo = math.clamp(num(v.bloomHalo, 1), 0, 1),
+			frameLocked = bool(v.frameLocked, false),
 			-- Solid capture was removed from the UI; coerce older saved presets
 			-- so applying one can never strand the state in a mode with no
 			-- controls to leave it.
@@ -287,6 +295,31 @@ end
 
 function Presets.color3FromRGB(rgb: { number }): Color3
 	return Color3.new(rgb[1], rgb[2], rgb[3])
+end
+
+-- Resolve a named look for apply / Batch / Workflows.
+-- Order: Current setup (live state) → user-saved preset → first-party pack.
+-- User names win so a saved copy of a pack is never shadowed.
+function Presets.resolve(name: string, userPresets: { any }?, liveState: any?, packs: { any }?): Preset?
+	if type(name) ~= "string" or name == "" then return nil end
+	if name == "Current setup" and liveState then
+		return Presets.fromState("Current setup", liveState)
+	end
+	if type(userPresets) == "table" then
+		for _, preset in userPresets do
+			if type(preset) == "table" and preset.name == name then
+				return Presets.sanitize(preset) or preset
+			end
+		end
+	end
+	if type(packs) == "table" then
+		for _, pack in packs do
+			if type(pack) == "table" and pack.name == name then
+				return Presets.sanitize(pack)
+			end
+		end
+	end
+	return nil
 end
 
 -- =====================================================================

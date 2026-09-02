@@ -105,4 +105,27 @@ do
 	assert(values.orbitPitch == 0)
 end
 
+-- New capture fields must default safely so existing presets are not surprised.
+do
+	local values = Presets.sanitizeValues(legacyValues())
+	assert(values.frameLocked == false, "legacy presets must not enable frame-lock")
+	assert(values.bloomHalo == 1, "missing bloomHalo must keep the pre-2.4 full fringe")
+end
+
+do
+	local raw = legacyValues()
+	raw.frameLocked = true
+	raw.bloomHalo = 0.4
+	local values = Presets.sanitizeValues(raw)
+	assert(values.frameLocked == true, "explicit frame-lock must round-trip")
+	assert(math.abs(values.bloomHalo - 0.4) < 1e-6, "explicit bloomHalo must round-trip")
+end
+
+do
+	local raw = legacyValues()
+	raw.bloomHalo = 9
+	local values = Presets.sanitizeValues(raw)
+	assert(values.bloomHalo == 1, "bloomHalo should clamp to 1")
+end
+
 print("Preset migration regressions passed")

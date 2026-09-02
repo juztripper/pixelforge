@@ -8,12 +8,38 @@
 
 local AnimationPose = {}
 
+-- Length is 0 until the animation asset finishes loading. First-click pose
+-- must wait; a single deferred setTime is what made reselect appear required.
+function AnimationPose.lengthIsReady(length: any): boolean
+	return type(length) == "number" and length > 0 and length == length
+end
+
+function AnimationPose.timePosition(normalizedTime: number, length: number): number?
+	if not AnimationPose.lengthIsReady(length) then return nil end
+	return math.clamp(normalizedTime, 0, 1) * length
+end
+
 function AnimationPose.create(deps)
+	local RunService = game:GetService("RunService")
 	local activeTarget = nil
 	local activeTrack = nil
 	local activeAnimation = nil
 	local jointSnapshot = nil
 	local normalizedTime = 0
+	local poseGeneration = 0
+	local lengthConn = nil
+	local lengthPoll = nil
+
+	local function disconnectLengthWait()
+		if lengthConn then
+			pcall(function() lengthConn:Disconnect() end)
+			lengthConn = nil
+		end
+		if lengthPoll then
+			pcall(function() lengthPoll:Disconnect() end)
+			lengthPoll = nil
+		end
+	end
 
 	local function snapshotJoints(target)
 		local snap = {}
@@ -26,8 +52,11 @@ function AnimationPose.create(deps)
 	end
 
 	local function restoreJoints()
+		poseGeneration += 1
+		disconnectLengthWait()
 		local track = activeTrack
 		local snap = jointSnapshot
+		local restoreGen = poseGeneration
 		if activeTrack then
 			pcall(function() activeTrack:Stop(0) end)
 		end
@@ -47,6 +76,7 @@ function AnimationPose.create(deps)
 		-- edit-time pose on the next scheduler turn, then release the track.
 		if snap then
 			task.defer(function()
+				if poseGeneration ~= restoreGen then return end
 				for _, item in snap do
 					if item.instance and item.instance.Parent then
 						pcall(function() item.instance.Transform = item.transform end)
@@ -121,19 +151,52 @@ function AnimationPose.create(deps)
 			restoreJoints()
 			return false, "PixelForge could not preview that animation."
 		end
-		task.defer(function()
-			if activeTrack == track then api.setTime(normalizedTime) end
-		end)
+		api.setTime(normalizedTime)
 		return true
+	end
+
+	local function applyTrackTime(track)
+		if activeTrack ~= track then return end
+		pcall(function()
+			track:AdjustSpeed(0)
+			local t = AnimationPose.timePosition(normalizedTime, track.Length)
+			if t then track.TimePosition = t end
+		end)
 	end
 
 	function api.setTime(value)
 		normalizedTime = math.clamp(value, 0, 1)
-		if not activeTrack then return end
+		local track = activeTrack
+		if not track then return end
+		applyTrackTime(track)
+		if AnimationPose.lengthIsReady(track.Length) then
+			disconnectLengthWait()
+			return
+		end
+		disconnectLengthWait()
+		local gen = poseGeneration
 		pcall(function()
-			activeTrack:AdjustSpeed(0)
-			local length = activeTrack.Length
-			if length > 0 then activeTrack.TimePosition = normalizedTime * length end
+			lengthConn = track:GetPropertyChangedSignal("Length"):Connect(function()
+				if poseGeneration ~= gen then return end
+				if AnimationPose.lengthIsReady(track.Length) then
+					applyTrackTime(track)
+					disconnectLengthWait()
+				end
+			end)
+		end)
+		local elapsed = 0
+		lengthPoll = RunService.Heartbeat:Connect(function(dt)
+			if poseGeneration ~= gen or activeTrack ~= track then
+				disconnectLengthWait()
+				return
+			end
+			elapsed += dt
+			if AnimationPose.lengthIsReady(track.Length) then
+				applyTrackTime(track)
+				disconnectLengthWait()
+			elseif elapsed > 2 then
+				disconnectLengthWait()
+			end
 		end)
 	end
 

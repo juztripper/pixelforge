@@ -26,6 +26,7 @@ local Selection = game:GetService("Selection")
 local Workspace = game:GetService("Workspace")
 
 local Theme = require(script.Parent.Theme)
+local StylePacks = require(script.Parent.StylePacks)
 
 local BatchUI = {}
 
@@ -215,9 +216,7 @@ function BatchUI.create(deps)
 
 	local function findPreset(n)
 		if not n then return nil end
-		if n == "Current setup" then return Presets.fromState("Current setup", state) end
-		for _, p in getPresets() do if p.name == n then return p end end
-		return nil
+		return Presets.resolve(n, getPresets(), state, StylePacks.list())
 	end
 
 	local function findWorkflow(id)
@@ -864,7 +863,10 @@ function BatchUI.create(deps)
 			label = "Preset",
 			options = function()
 				local names = { "Current setup" }
-				for _, p in getPresets() do table.insert(names, p.name) end
+				for _, name in StylePacks.names() do table.insert(names, name) end
+				for _, p in getPresets() do
+					if not StylePacks.isPack(p.name) then table.insert(names, p.name) end
+				end
 				return names
 			end,
 			default = s.presetName,
@@ -1075,6 +1077,7 @@ function BatchUI.create(deps)
 						studioLightStrength = v.studioLightStrength,
 						studioFillStrength = v.studioFillStrength,
 						studioLightShadows = v.studioLightShadows,
+						bloomHalo = v.bloomHalo,
 						frameValues = vModel,
 						cropRect = if vModel.cropRect then {
 							cx = vModel.cropRect[1], cy = vModel.cropRect[2],
@@ -1324,6 +1327,7 @@ function BatchUI.create(deps)
 				studioLightStrength = v.studioLightStrength,
 				studioFillStrength = v.studioFillStrength,
 				studioLightShadows = v.studioLightShadows,
+				bloomHalo = v.bloomHalo,
 				frameValues = frameValues,
 				cropRect = if frameValues.cropRect then {
 					cx = frameValues.cropRect[1], cy = frameValues.cropRect[2],

@@ -189,12 +189,17 @@ function CaptureMath.reverseBlend(
 	width: number,
 	height: number,
 	backgroundBuf: buffer?,
-	outBuf: buffer?
+	outBuf: buffer?,
+	bloomHalo: number?
 ): buffer
 	local n = width * height
 	local out = outBuf or buffer.create(n * 4)
 	local SNAP_LO, SNAP_HI = 0.02, 0.98
 	local plateMaps: { { number } }? = nil
+	local halo = 1
+	if type(bloomHalo) == "number" and bloomHalo == bloomHalo then
+		halo = math.clamp(bloomHalo, 0, 1)
+	end
 
 	if backgroundBuf then
 		-- Calibrate only when the clean-plate mismatch is coherent across most
@@ -332,7 +337,7 @@ function CaptureMath.reverseBlend(
 				math.abs((colorB :: number) - localBgB)
 			)
 			if maxDifference > 2 then
-				effectAlpha = maxDifference / 255
+				effectAlpha = (maxDifference / 255) * halo
 			end
 		end
 		local alpha = math.max(matteAlpha, effectAlpha)
@@ -620,11 +625,27 @@ local function dilateAlpha(srcBuf: buffer, width: number, height: number, radius
 	return out
 end
 
--- Shrink the source content into a centered rect with `pad` pixels of
--- transparent border on each side, preserving the source's aspect ratio.
--- Used before applyOutline's dilation so the stroke has room to render on
--- every side, even when the original silhouette ran to the buffer edge
--- (capture crop, model touching the image edge).
+-- True when any visible pixel sits within `pad` of a canvas edge, so a
+-- stroke would clip unless the silhouette is inset first.
+local function silhouetteTouchesEdge(srcBuf: buffer, width: number, height: number, pad: number): boolean
+	if pad <= 0 then return false end
+	local edge = math.max(0, math.floor(pad))
+	for y = 0, height - 1 do
+		local yEdge = y < edge or y >= height - edge
+		for x = 0, width - 1 do
+			if yEdge or x < edge or x >= width - edge then
+				if buffer.readu8(srcBuf, (y * width + x) * 4 + 3) > 8 then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Shrink into a centered rect with `pad` px of transparent border. Nearest
+-- neighbor keeps the subject sharp; bilinear was the "stroke blurs the icon"
+-- complaint. Only used when the silhouette already touches the canvas edge.
 local function insetForOutline(srcBuf: buffer, width: number, height: number, pad: number): buffer
 	local out = buffer.create(width * height * 4)
 	if pad <= 0 then
@@ -639,35 +660,13 @@ local function insetForOutline(srcBuf: buffer, width: number, height: number, pa
 	local offsetX = math.floor((width - contentW) / 2)
 	local offsetY = math.floor((height - contentH) / 2)
 	for y = 0, contentH - 1 do
-		local fy = ((y + 0.5) / contentH) * height - 0.5
-		local y0 = math.floor(fy)
-		local y1 = math.min(y0 + 1, height - 1)
-		local ty = fy - y0
-		y0 = math.max(0, math.min(y0, height - 1))
+		local srcY = math.clamp(math.floor((y + 0.5) * height / contentH), 0, height - 1)
 		local dstY = y + offsetY
 		for x = 0, contentW - 1 do
-			local fx = ((x + 0.5) / contentW) * width - 0.5
-			local x0 = math.floor(fx)
-			local x1 = math.min(x0 + 1, width - 1)
-			local tx = fx - x0
-			x0 = math.max(0, math.min(x0, width - 1))
-
-			local i00 = (y0 * width + x0) * 4
-			local i01 = (y0 * width + x1) * 4
-			local i10 = (y1 * width + x0) * 4
-			local i11 = (y1 * width + x1) * 4
+			local srcX = math.clamp(math.floor((x + 0.5) * width / contentW), 0, width - 1)
+			local src = (srcY * width + srcX) * 4
 			local dst = (dstY * width + (x + offsetX)) * 4
-
-			for c = 0, 3 do
-				local a = buffer.readu8(srcBuf, i00 + c)
-				local b = buffer.readu8(srcBuf, i01 + c)
-				local d = buffer.readu8(srcBuf, i10 + c)
-				local e = buffer.readu8(srcBuf, i11 + c)
-				local top = a + (b - a) * tx
-				local bot = d + (e - d) * tx
-				local v = top + (bot - top) * ty
-				buffer.writeu8(out, dst + c, math.clamp(math.floor(v + 0.5), 0, 255))
-			end
+			buffer.copy(out, dst, srcBuf, src, 4)
 		end
 	end
 	return out
@@ -675,9 +674,9 @@ end
 
 -- Add a colored outline around the alpha silhouette. The stroke is placed
 -- UNDER the source pixels (so anti-aliased edges of the model stay clean and
--- the outline only appears where the source was transparent). The source
--- content is shrunk by `radius` pixels first so the stroke is always visible
--- on every side, including edges where the original silhouette was clipped.
+-- the outline only appears where the source was transparent). The source is
+-- inset only when the silhouette already touches the canvas; otherwise the
+-- original pixels are kept sharp and the stroke grows into existing padding.
 --   radius : pixels of stroke width outward from the silhouette (0 = no-op)
 --   color  : stroke color
 --   opacity: 0..1 scaling on the stroke alpha
@@ -695,14 +694,17 @@ function CaptureMath.applyOutline(
 		buffer.copy(out, 0, srcBuf, 0, total * 4)
 		return out
 	end
-	local inset = insetForOutline(srcBuf, width, height, radius)
-	local dilated = dilateAlpha(inset, width, height, radius)
+	local source = srcBuf
+	if silhouetteTouchesEdge(srcBuf, width, height, radius) then
+		source = insetForOutline(srcBuf, width, height, radius)
+	end
+	local dilated = dilateAlpha(source, width, height, radius)
 	local sr = color.R * 255
 	local sg = color.G * 255
 	local sb = color.B * 255
 	for i = 0, total - 1 do
 		local off = i * 4
-		local origA = buffer.readu8(inset, off + 3)
+		local origA = buffer.readu8(source, off + 3)
 		local dA = buffer.readu8(dilated, i)
 		local addA = math.max(0, dA - origA) * opacity
 
@@ -713,9 +715,9 @@ function CaptureMath.applyOutline(
 		if resAf < 1e-3 then
 			resR, resG, resB = 0, 0, 0
 		else
-			local r = buffer.readu8(inset, off + 0)
-			local g = buffer.readu8(inset, off + 1)
-			local b = buffer.readu8(inset, off + 2)
+			local r = buffer.readu8(source, off + 0)
+			local g = buffer.readu8(source, off + 1)
+			local b = buffer.readu8(source, off + 2)
 			local w = outAf * (1 - srcAf)
 			resR = (r * srcAf + sr * w) / resAf
 			resG = (g * srcAf + sg * w) / resAf

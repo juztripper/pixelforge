@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.2.1"
+Changelog.VERSION = "2.4.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,18 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.4.0",
+		date = "2026-09-02",
+		changes = {
+			"Style packs: click Pet Simulator, Adopt Me, Murder Mystery, or Pet Shop to apply a first-party shop-icon starting look (camera, size, light, particles, and effects). They use the same apply path as your saved presets, so Batch Export and Capture Workflows can pick them too. Saving still writes only your own presets.",
+			"Posing a rig from an Animation now lands on the first click. PixelForge waits for the track length instead of applying once before the asset has loaded.",
+			"Lock frame pins the capture rectangle on screen. Orbit and moving the model stay inside that crop. Auto Fit is unchanged and still fits into the locked rectangle. Existing presets stay unlocked unless you save Lock frame on.",
+			"Outline no longer shrinks and blurs an icon that already has padding; the stroke grows outward. A Bloom fringe slider (saved on presets) dims capture glow and flash fringes. Older presets keep the previous full glow until you change the slider.",
+			"A one-time Creator Store prompt can ask you to leave a review, with a copyable link. It never appears on itch or local rbxmx installs, and it never asks for a positive review.",
+			"No free Lite plugin in this release. A Lite that can produce icons would replace the paid tool for the first job most buyers have.",
+		},
+	},
 	{
 		version = "2.2.1",
 		date = "2026-09-02",

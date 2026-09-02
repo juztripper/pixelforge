@@ -1110,6 +1110,10 @@ function Capture.create(deps)
 
 				-- Write back into gradedBuf: the extra clean plate replaces the old
 				-- output allocation, so peak full-frame buffer count does not grow.
+				local bloomHalo = opts.bloomHalo
+				if type(bloomHalo) ~= "number" or bloomHalo ~= bloomHalo then
+					bloomHalo = 1
+				end
 				local combined = CaptureMath.reverseBlend(
 					whiteBuf,
 					blackBuf,
@@ -1117,7 +1121,8 @@ function Capture.create(deps)
 					region.readSize.X,
 					region.readSize.Y,
 					gradedBackgroundBuf,
-					gradedBuf
+					gradedBuf,
+					bloomHalo
 				)
 				-- The white/black pair and clean plate are no longer needed after
 				-- compositing. Drop their references before allocating the requested
@@ -1207,6 +1212,7 @@ function Capture.create(deps)
 			studioLightStrength = state.studioLightStrength,
 			studioFillStrength = state.studioFillStrength,
 			studioLightShadows = state.studioLightShadows,
+			bloomHalo = state.bloomHalo,
 		})
 
 		captureButton.AutoButtonColor = true

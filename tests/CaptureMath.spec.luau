@@ -105,4 +105,58 @@ do
 	expect(channel(pixels, 2, 3), 0, "bleed preserves transparent alpha")
 end
 
+-- Outline must not bilinear-blur an icon that already has transparent padding.
+do
+	local width, height = 16, 16
+	local src = buffer.create(width * height * 4)
+	-- 6x6 opaque red square inset by 5px so a 2px stroke has room.
+	for y = 5, 10 do
+		for x = 5, 10 do
+			local o = (y * width + x) * 4
+			buffer.writeu8(src, o + 0, 200)
+			buffer.writeu8(src, o + 1, 40)
+			buffer.writeu8(src, o + 2, 40)
+			buffer.writeu8(src, o + 3, 255)
+		end
+	end
+	local before = channel(src, 7 * width + 7, 0)
+	local outlined = CaptureMath.applyOutline(src, width, height, 2, { R = 0, G = 0, B = 0 }, 1)
+	expect(channel(outlined, 7 * width + 7, 0), before, "padded interior RGB stays sharp")
+	expect(channel(outlined, 7 * width + 7, 3), 255, "padded interior stays opaque")
+	-- A pixel just outside the square should pick up the black stroke.
+	local outside = 4 * width + 7
+	expect(channel(outlined, outside, 3), 255, "stroke appears outside the silhouette")
+	expect(channel(outlined, outside, 0), 0, "stroke is black", 2)
+end
+
+-- Edge-touching silhouettes still get a full-width stroke via inset.
+do
+	local width, height = 8, 8
+	local src = buffer.create(width * height * 4)
+	for y = 0, height - 1 do
+		for x = 0, width - 1 do
+			local o = (y * width + x) * 4
+			buffer.writeu8(src, o + 0, 0)
+			buffer.writeu8(src, o + 1, 180)
+			buffer.writeu8(src, o + 2, 0)
+			buffer.writeu8(src, o + 3, 255)
+		end
+	end
+	local outlined = CaptureMath.applyOutline(src, width, height, 1, { R = 1, G = 1, B = 1 }, 1)
+	-- After inset, the outer ring should be stroke (white) rather than empty.
+	assert(channel(outlined, 0, 3) > 0, "edge-touching silhouette still has a visible stroke")
+end
+
+-- bloomHalo scales recovered glow alpha; omitted arg keeps the legacy full fringe.
+do
+	local white = makePixel(255, 255, 255, 255)
+	local black = makePixel(0, 0, 0, 255)
+	local graded = makePixel(0, 0, 102, 255)
+	local cleanPlate = makePixel(0, 0, 0, 255)
+	local half = CaptureMath.reverseBlend(white, black, graded, 1, 1, cleanPlate, nil, 0.5)
+	expect(channel(half, 0, 3), 51, "half bloomHalo halves effect alpha")
+	local none = CaptureMath.reverseBlend(white, black, graded, 1, 1, cleanPlate, nil, 0)
+	expect(channel(none, 0, 3), 0, "zero bloomHalo drops flash fringe")
+end
+
 print("CaptureMath synthetic regressions passed")

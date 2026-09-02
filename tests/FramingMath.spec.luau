@@ -366,4 +366,12 @@ do
 	assert(bad == nil and type(badErr) == "string", "non-finite geometry must be rejected")
 end
 
+-- Frame-lock is independent of Auto Fit: only the crop-centering policy changes.
+do
+	assert(FramingMath.shouldForceCenterCrop(false, false) == true, "Model + unlocked centers")
+	assert(FramingMath.shouldForceCenterCrop(false, true) == false, "Model + locked keeps placed crop")
+	assert(FramingMath.shouldForceCenterCrop(true, false) == false, "Whole view never force-centers")
+	assert(FramingMath.shouldForceCenterCrop(true, true) == false, "Whole view + lock still free")
+end
+
 print("FramingMath synthetic regressions passed")

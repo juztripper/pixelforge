@@ -104,6 +104,8 @@ local state = {
 	studioLightStrength = 2,
 	studioFillStrength = 0.35,
 	studioLightShadows = true,
+	bloomHalo = 0.55, -- 0..1; missing presets keep 1 so old captures stay unchanged
+	frameLocked = false, -- pin crop in screen space; independent of Auto Fit
 	uiScale = preferences.uiScale,
 	-- Capture source + background
 	captureSource = "Selected model", -- | "Whole view"
@@ -910,6 +912,22 @@ do
 		for _, p in list do table.insert(names, p.name) end
 		return names
 	end
+	hudDeps.getStylePacks = function()
+		if state.captureSource == "Whole view" then return {} end
+		local StylePacks = require(script:WaitForChild("StylePacks"))
+		return StylePacks.list()
+	end
+	hudDeps.setFrameLocked = function(locked)
+		state.frameLocked = locked == true
+		hud.refreshFromState()
+		setStatus(if state.frameLocked
+			then "Frame locked — the crop stays put while you orbit or move the model."
+			else "Frame unlocked — Model mode keeps the crop centered.")
+	end
+	hudDeps.setBloomHalo = function(value)
+		state.bloomHalo = math.clamp(tonumber(value) or 0.55, 0, 1)
+		setStatus(string.format("Bloom fringe: %d%%", math.floor(state.bloomHalo * 100 + 0.5)))
+	end
 	hudDeps.applyPresetByName = function(name)
 		presetHooks.apply(name)
 	end
@@ -949,11 +967,17 @@ end
 -- =====================================================================
 
 do
+	local StylePacks = require(script:WaitForChild("StylePacks"))
+
 	local function findIndex(list, name)
 		for i, p in list do
 			if p.name == name then return i end
 		end
 		return nil
+	end
+
+	local function resolveNamedLook(name)
+		return Presets.resolve(name, presets, state, StylePacks.list())
 	end
 
 	-- Push freshly-applied state at every surface, and restyle the selected
@@ -996,6 +1020,8 @@ do
 		state.studioLightStrength = v.studioLightStrength
 		state.studioFillStrength = v.studioFillStrength
 		state.studioLightShadows = v.studioLightShadows
+		state.bloomHalo = if type(v.bloomHalo) == "number" then math.clamp(v.bloomHalo, 0, 1) else 0.55
+		state.frameLocked = v.frameLocked == true
 		state.keyA = Presets.color3FromRGB(v.keyA)
 		state.keyB = Presets.color3FromRGB(v.keyB)
 		state.solidBg = Presets.color3FromRGB(v.solidBg)
@@ -1096,8 +1122,8 @@ do
 			local i = findIndex(scenePresets, name)
 			if i then applyScenePreset(scenePresets[i]) end
 		else
-			local i = findIndex(presets, name)
-			if i then applyModelPreset(presets[i]) end
+			local resolved = resolveNamedLook(name)
+			if resolved then applyModelPreset(resolved) end
 		end
 	end
 
@@ -1213,8 +1239,8 @@ do
 		return WorkflowCompiler.compile(WorkflowSchema, workflow, sources, {
 			currentPreset = Presets.fromState("Current setup", state),
 			getPreset = function(name)
-				for _, preset in presets do if preset.name == name then return preset end end
-				return nil
+				local StylePacks = require(script:WaitForChild("StylePacks"))
+				return Presets.resolve(name, presets, state, StylePacks.list())
 			end,
 		})
 	end
@@ -1224,14 +1250,18 @@ do
 		Schema = WorkflowSchema,
 		store = workflowStore,
 		getPresetNames = function()
+			local StylePacks = require(script:WaitForChild("StylePacks"))
 			local names = { "Current setup" }
-			for _, preset in presets do table.insert(names, preset.name) end
+			for _, name in StylePacks.names() do table.insert(names, name) end
+			for _, preset in presets do
+				if not StylePacks.isPack(preset.name) then table.insert(names, preset.name) end
+			end
 			return names
 		end,
 		getPresetSnapshot = function(name)
-			if name == "Current setup" then return Presets.fromState("Current setup", state).values end
-			for _, preset in presets do if preset.name == name then return preset.values end end
-			return nil
+			local StylePacks = require(script:WaitForChild("StylePacks"))
+			local resolved = Presets.resolve(name, presets, state, StylePacks.list())
+			return if resolved then resolved.values else nil
 		end,
 		compile = compileWorkflow,
 		gatherTargets = BatchUI.gatherTargets,
@@ -1515,6 +1545,8 @@ editorCallbacks.startOver = function()
 	state.studioLightStrength = 2
 	state.studioFillStrength = 0.35
 	state.studioLightShadows = true
+	state.bloomHalo = 0.55
+	state.frameLocked = false
 	state.keyA = Color3.fromRGB(255, 0, 255)
 	state.keyB = Color3.fromRGB(0, 255, 0)
 	state.solidBg = DEFAULT_SOLID_BG
@@ -1597,7 +1629,10 @@ do
 	local okWelcome, welcomeShown = pcall(function() return plugin:GetSetting(welcomeKey) end)
 	local okVer, lastSeen = pcall(function() return plugin:GetSetting(versionKey) end)
 
+	local showedWelcome = false
+	local showedChangelog = false
 	if not okWelcome or not welcomeShown then
+		showedWelcome = true
 		pcall(function() plugin:SetSetting(welcomeKey, true) end)
 		pcall(function() plugin:SetSetting(versionKey, Changelog.VERSION) end)
 		task.delay(0.5, function()
@@ -1606,6 +1641,7 @@ do
 			end)
 		end)
 	elseif (not okVer) or type(lastSeen) ~= "string" or lastSeen ~= Changelog.VERSION then
+		showedChangelog = true
 		local previous: string? = if type(lastSeen) == "string" then lastSeen else nil
 		local entries = Changelog.entriesSince(previous)
 		pcall(function() plugin:SetSetting(versionKey, Changelog.VERSION) end)
@@ -1614,6 +1650,23 @@ do
 				pcall(function() Dialogs.showChangelog(plugin, UIModule, entries, Changelog.VERSION) end)
 			end)
 		end
+	end
+
+	-- Creator Store only. itch/local rbxmx installs have AssetId 0.
+	-- Skip when welcome or changelog already owns this session.
+	local StoreInstall = require(script:WaitForChild("StoreInstall"))
+	local reviewKey = SETTING_PREFIX .. "ReviewPromptShown"
+	local okReview, reviewShown = pcall(function() return plugin:GetSetting(reviewKey) end)
+	if
+		not showedWelcome
+		and not showedChangelog
+		and StoreInstall.isCreatorStore(plugin)
+		and (not okReview or not reviewShown)
+	then
+		pcall(function() plugin:SetSetting(reviewKey, true) end)
+		task.delay(0.8, function()
+			pcall(function() Dialogs.showStoreReview(plugin, UIModule) end)
+		end)
 	end
 end
 

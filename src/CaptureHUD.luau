@@ -36,6 +36,7 @@ local ContextActionService = game:GetService("ContextActionService")
 
 local Theme = require(script.Parent.Theme)
 local HudActionBar = require(script.Parent.HudActionBar)
+local FramingMath = require(script.Parent.FramingMath)
 
 local CaptureHUD = {}
 
@@ -205,13 +206,14 @@ function CaptureHUD.create(deps)
 		r.wPx, r.hPx = drawW, drawH
 		local drawCxFrac = r.cxFrac
 		local drawCyFrac = r.cyFrac
-		if not isScene() then
-			-- Model mode: centered on the working area (capture crop is
-			-- center-friendly; camera pan moves the subject).
+		if FramingMath.shouldForceCenterCrop(isScene(), state.frameLocked == true) then
+			-- Model mode unlocked: centered on the working area (camera pan
+			-- moves the subject). Write back so locking starts from this center.
 			drawCxFrac = 0.5
 			drawCyFrac = (EDGE_MARGIN + maxH / 2) / vp.Y
+			r.cxFrac, r.cyFrac = drawCxFrac, drawCyFrac
 		else
-			-- Free rect: clamp position so it stays inside the working area.
+			-- Locked or Whole view: keep the stored screen position.
 			local cx = math.clamp(r.cxFrac * vp.X, EDGE_MARGIN + drawW / 2, EDGE_MARGIN + maxW - drawW / 2)
 			local cy = math.clamp(r.cyFrac * vp.Y, EDGE_MARGIN + drawH / 2, EDGE_MARGIN + maxH - drawH / 2)
 			drawCxFrac, drawCyFrac = cx / vp.X, cy / vp.Y
@@ -588,7 +590,8 @@ function CaptureHUD.create(deps)
 
 		-- Whole-view move handle: the badge itself.
 		badge.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 and isScene() then
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+			if isScene() or state.frameLocked == true then
 				beginDrag("move", nil)
 			end
 		end)
@@ -629,16 +632,21 @@ function CaptureHUD.create(deps)
 			ctx.lastAutoFitSignature = nil
 			return
 		end
-		local signature = table.concat({
+		-- Frame-lock pins crop independently of orbit. Auto Fit still refits
+		-- into that crop when the rectangle, FOV, or pivot changes.
+		local signatureParts = {
 			tostring(target), x, y, w, h,
 			string.format("%.4f", state.fov or 0),
-			string.format("%.4f", state.orbitYaw or 0),
-			string.format("%.4f", state.orbitPitch or 0),
-			string.format("%.4f", state.orbitRoll or 0),
 			tostring(state.centerMode),
 			tostring(state.centerCustomPart),
 			string.format("%.3f", state.fitPadding or 0),
-		}, "|")
+		}
+		if state.frameLocked ~= true then
+			table.insert(signatureParts, string.format("%.4f", state.orbitYaw or 0))
+			table.insert(signatureParts, string.format("%.4f", state.orbitPitch or 0))
+			table.insert(signatureParts, string.format("%.4f", state.orbitRoll or 0))
+		end
+		local signature = table.concat(signatureParts, "|")
 		if signature == ctx.lastAutoFitSignature then return end
 		ctx.lastAutoFitSignature = signature
 		ctx.autoFitToken += 1
@@ -727,8 +735,9 @@ function CaptureHUD.create(deps)
 		if math.max(w, h) * scaleOS < math.max(state.iconWidth, state.iconHeight) - 1 then
 			upscaled = "  ·  upscaled"
 		end
-		badgeIcon.Visible = isScene()
-		badgePad.PaddingLeft = UDim.new(0, if isScene() then 24 else 8)
+		local canMoveFrame = isScene() or state.frameLocked == true
+		badgeIcon.Visible = canMoveFrame
+		badgePad.PaddingLeft = UDim.new(0, if canMoveFrame then 24 else 8)
 		badgeLabel.Text = string.format("%d × %d  ·  %s%s", state.iconWidth, state.iconHeight, ratioTxt, upscaled)
 
 		-- Fixed at the viewport's top-left: riding the frame's corner put it
@@ -737,6 +746,8 @@ function CaptureHUD.create(deps)
 		hintLabel.Position = UDim2.fromOffset(10, 8)
 		if isScene() then
 			hintLabel.Text = "Frame with Studio's camera · drag the size badge to move the crop · handles resize"
+		elseif framed and state.frameLocked == true then
+			hintLabel.Text = "Frame locked · drag the size badge to place it · orbit stays inside this crop"
 		elseif framed then
 			hintLabel.Text = "F = fit once · drag inside = orbit · Shift = pan · wheel = zoom · Ctrl+wheel = FOV · handles resize"
 		else
