@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.2.0"
+Changelog.VERSION = "2.2.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,13 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.2.1",
+		date = "2026-09-02",
+		changes = {
+			"Transparent captures no longer keep the real sky or ground when the camera is exactly axis-aligned (Yaw 90 / Pitch 0, including migrated v1.8 side-view presets). The fog backstop now uses a real-size bounding box and sits off the look axis so Studio cannot cull it.",
+		},
+	},
 	{
 		version = "2.2.0",
 		date = "2026-07-28",
