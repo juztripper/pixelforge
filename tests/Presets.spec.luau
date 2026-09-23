@@ -106,3 +106,13 @@ do
 end
 
 print("Preset migration regressions passed")
+-- The new pixel options migrate together for both model and whole-view presets.
+do
+	local legacy = Presets.sanitizeValues(legacyValues())
+	assert(legacy.outlineFollows == "Subject + glow" and legacy.effectSpace == "Keep framing")
+	local updated = legacyValues(); updated.outlineFollows = "Subject"; updated.effectSpace = "Auto"
+	local roundtrip = Presets.sanitizeValues(updated)
+	assert(roundtrip.outlineFollows == "Subject" and roundtrip.effectSpace == "Auto")
+	local scene = Presets.sanitizeScene({ name="Scene", values={cam={0,0,0,1,0,0,0,1,0,0,0,1}} })
+	assert(scene and scene.values.outlineFollows == "Subject + glow" and scene.values.effectSpace == "Keep framing")
+end

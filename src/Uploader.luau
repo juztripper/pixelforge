@@ -8,22 +8,25 @@
 -- the upload to that helper (an npm tool the user runs with
 -- `npx pixelforge-uploader`); the plugin only ever talks to localhost.
 --
---   POST http://localhost:34890/upload
+--   POST http://localhost:34890/upload-jobs (then poll its returned job id)
 --     headers: x-pf-width, x-pf-height, x-pf-name (ASCII fallback),
 --              x-pf-name-b64 (UTF-8 base64)
 --     body:    raw RGBA bytes (width*height*4)
---   -> 200 { imageId } | { error }
+--   -> 202 { jobId }; GET /upload-jobs/{id} returns stage/result
 --   POST http://localhost:34890/save  (same headers + body)
 --   -> 200 { path }    | { error }    -- writes a PNG to disk instead
 --   GET /ping detects readiness and verifies protocol compatibility.
 
-local HttpService = game:GetService("HttpService")
+local function create(deps)
+local HttpService = deps.HttpService
+local wait = deps.wait or (task and task.wait)
+local clock = deps.clock or os.clock
 
 local Uploader = {}
 
 -- Must match the default PORT in helper/src.js.
 local BASE_URL = "http://localhost:34890"
-local EXPECTED_PROTOCOL_VERSION = "6"
+local EXPECTED_PROTOCOL_VERSION = "7"
 local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 -- HttpService rejects '%' and control/non-ASCII bytes in header values, so the
@@ -79,7 +82,7 @@ local function translateNetworkError(raw: any): string
 	if string.find(s, "HttpPermissionDenied", 1, true) or string.find(s, "not allowed to access", 1, true) then
 		return "Studio refused the request. Try Upload again and approve the HTTP permission prompt the first time."
 	end
-	if string.find(s, "Http requests", 1, true) or string.find(s, "HttpEnabled", 1, true) then
+	if string.find(s, "Http requests", 1, true) or string.find(s, "HTTP requests", 1, true) or string.find(s, "HttpEnabled", 1, true) then
 		return "Enable HTTP requests in Game Settings (Security > Allow HTTP Requests), then try again."
 	end
 	return "Upload helper error: " .. s
@@ -128,37 +131,66 @@ function Uploader.getStatus(): any
 	}
 end
 
--- Sends raw RGBA pixels to the Uploader, which encodes the PNG and uploads it.
--- Returns (true, imageId, nil) on success or (false, errorMessage). The nil
--- third value keeps the (imageId, decalId) shape some callers destructure.
-function Uploader.upload(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string, string?)
-	local headers = {
-		["Content-Type"] = "application/octet-stream",
-		["x-pf-width"] = tostring(opts.width),
-		["x-pf-height"] = tostring(opts.height),
-	}
-	Uploader.addTextHeader(headers, "x-pf-name", opts.name or "Icon")
-	local request = {
-		Url = BASE_URL .. "/upload",
-		Method = "POST",
-		Headers = headers,
-		Body = rgba,
-	}
-	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
-	if not ok then
-		return false, translateNetworkError(resp)
+-- A retry with an existing job id only resumes observation; it never submits
+-- the same accepted image twice after a local connection failure.
+function Uploader.upload(rgba: string, opts: any): (boolean, string, string?)
+	local function progress(text)
+		if opts.onProgress then pcall(opts.onProgress, text) end
 	end
-	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
-	if not resp.Success then
-		if okDec and type(dec) == "table" and type(dec.error) == "string" then
-			return false, dec.error
+	local function request(method, route, headers, body)
+		local ok, resp = pcall(function()
+			return HttpService:RequestAsync({ Url = BASE_URL .. route, Method = method, Headers = headers, Body = body, Timeout = 30 })
+		end)
+		if not ok then return nil, translateNetworkError(resp) end
+		local decoded, data = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+		if not decoded or type(data) ~= "table" then return nil, "Unexpected response from the Uploader." end
+		if not resp.Success then return nil, data.error or "Uploader request failed. Try again.", resp.StatusCode end
+		return data
+	end
+	local id = opts.jobId
+	if not id then
+		progress("Sending to Uploader")
+		local headers = { ["Content-Type"] = "application/octet-stream", ["x-pf-width"] = tostring(opts.width), ["x-pf-height"] = tostring(opts.height) }
+		Uploader.addTextHeader(headers, "x-pf-name", opts.name or "Icon")
+		local requestId = string.lower(opts.requestId or HttpService:GenerateGUID(false))
+		headers["x-pf-job-id"] = requestId
+		if opts.onRequest then opts.onRequest(requestId) end
+		local started = clock()
+		local data, err = request("POST", "/upload-jobs", headers, rgba)
+		if not data then return false, err end
+		id = data.jobId
+		if type(id) ~= "string" or not id:match("^[%x%-]+$") then return false, "Uploader returned an invalid upload record." end
+		if opts.onJob then opts.onJob(id) end
+		if opts.onMetrics then opts.onMetrics({ transferMs = (clock() - started) * 1000 }) end
+	end
+	local deadline = clock() + 9 * 60
+	while clock() < deadline do
+		local job, err, status = request("GET", "/upload-jobs/" .. id)
+		if not job then
+			if status == 404 then
+				if opts.onResolved then opts.onResolved() end
+				return false, "The Uploader no longer has this upload record. Check your Roblox creations first; pressing Upload again starts a new upload."
+			end
+			return false, err .. " The image may still be processing; Retry reconnects to this upload."
 		end
-		return false, "Upload failed (HTTP " .. tostring(resp.StatusCode) .. ")."
+		if job.stage == "complete" and job.imageId then
+			if opts.onResolved then opts.onResolved() end
+			if opts.onMetrics then opts.onMetrics(job.metrics) end
+			progress("Uploaded")
+			return true, tostring(job.imageId), nil
+		elseif job.stage == "failed" then
+			if opts.onResolved then opts.onResolved() end
+			return false, job.error or "Upload failed. Check the Uploader and try again."
+		elseif job.stage == "encoding" then progress("Preparing image")
+		elseif job.stage == "sending" then progress("Sending to Roblox")
+		elseif job.stage == "retrying" then
+			progress((if job.reason == "rate-limit" then "Retrying after rate limit" else "Retrying after Roblox error")
+				.. " (" .. tostring(math.ceil((tonumber(job.waitMs) or 0) / 1000)) .. "s)")
+		elseif job.stage == "processing" then progress("Roblox is processing this image")
+		else return false, "Unexpected upload state. Update the Uploader and reconnect." end
+		wait(0.5)
 	end
-	if not okDec or type(dec) ~= "table" or dec.imageId == nil then
-		return false, "Unexpected response from the PixelForge Uploader."
-	end
-	return true, tostring(dec.imageId), nil
+	return false, "Upload status timed out. The image may still be processing; Retry reconnects to this upload."
 end
 
 -- Sends the same raw RGBA pixels to the Uploader, which encodes the PNG and
@@ -200,3 +232,8 @@ function Uploader.save(rgba: string, opts: { width: number, height: number, name
 end
 
 return Uploader
+end
+
+local api = if game then create({ HttpService = game:GetService("HttpService") }) else {}
+api.create = create
+return api

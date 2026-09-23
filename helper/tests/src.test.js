@@ -84,6 +84,6 @@ test("Roblox retry handling backs off for transient failures and returns success
 });
 
 test("package and protocol versions are explicit", () => {
-	assert.equal(uploader.PACKAGE_VERSION, "2.5.0");
-	assert.equal(uploader.PROTOCOL_VERSION, "6");
+	assert.equal(uploader.PACKAGE_VERSION, "2.6.0");
+	assert.equal(uploader.PROTOCOL_VERSION, "7");
 });

@@ -846,7 +846,7 @@ function Capture.create(deps)
 	-- scale-free, so they map straight onto the screenshot even when the OS
 	-- display scale makes the EditableImage larger than Camera.ViewportSize.
 	-- Without cropRect the crop falls back to the centered aspect fit.
-	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
+	local function captureTarget(target: Instance, opts: any): (buffer?, string?, buffer?)
 		-- Final backend guard: UI/preset/workflow ingress also sanitises these,
 		-- but headless callers must never allocate or silently relabel a buffer
 		-- outside the supported contract.
@@ -906,6 +906,7 @@ function Capture.create(deps)
 		local fog: FogBackground? = nil
 		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
+		local subjectMask: buffer? = nil
 		local geomSnap: GeometrySnapshot? = nil
 		local subjectVisualSnap: GeometrySnapshot? = nil
 		local cropPlan: CropReadPlan? = nil
@@ -1110,15 +1111,28 @@ function Capture.create(deps)
 
 				-- Write back into gradedBuf: the extra clean plate replaces the old
 				-- output allocation, so peak full-frame buffer count does not grow.
-				local combined = CaptureMath.reverseBlend(
+				local diagnostic = if opts.onDiagnostic then {} else nil
+				if opts.onDiagnostic then
+					for name, pixels in { gradedSubject = gradedBuf, gradedPlate = gradedBackgroundBuf, linearBlack = blackBuf, linearWhite = whiteBuf } do
+						opts.onDiagnostic(name, pixels, region.readSize.X, region.readSize.Y, false)
+					end
+				end
+				local combined, regionMask = CaptureMath.reverseBlend(
 					whiteBuf,
 					blackBuf,
 					gradedBuf,
 					region.readSize.X,
 					region.readSize.Y,
 					gradedBackgroundBuf,
-					gradedBuf
+					gradedBuf,
+					diagnostic
 				)
+				if opts.onDiagnostic then
+					opts.onDiagnostic("subjectShape", regionMask, region.readSize.X, region.readSize.Y, true)
+					opts.onDiagnostic("residualEffect", diagnostic.residual, region.readSize.X, region.readSize.Y, true)
+					opts.onDiagnostic("combined", combined, region.readSize.X, region.readSize.Y, false)
+				end
+				diagnostic = nil
 				-- The white/black pair and clean plate are no longer needed after
 				-- compositing. Drop their references before allocating the requested
 				-- output, giving Luau a yield in which to reclaim large UHD ROIs.
@@ -1127,6 +1141,9 @@ function Capture.create(deps)
 				gradedBackgroundBuf = nil
 				task.wait()
 				capturedBuf = cropToIcon(combined, region)
+				subjectMask = CaptureMath.resizeMask(regionMask, region.readSize.X, region.readSize.Y,
+					region.cropX, region.cropY, region.cropW, region.cropH, iconWidth, iconHeight)
+				regionMask = nil
 				-- `combined` aliases gradedBuf. Release both ROI references before the
 				-- distance transform allocates its seed/score work buffers.
 				combined = nil
@@ -1146,7 +1163,7 @@ function Capture.create(deps)
 		if not capturedBuf then
 			return nil, "no pixel buffer produced"
 		end
-		return capturedBuf, nil
+		return capturedBuf, nil, subjectMask
 	end
 
 	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a fog
@@ -1190,7 +1207,7 @@ function Capture.create(deps)
 		state.iconWidth = clampOutputDimension(state.iconWidth)
 		state.iconHeight = clampOutputDimension(state.iconHeight)
 
-		local capturedBuf, err = captureTarget((model :: any), {
+		local capturedBuf, err, subjectMask = captureTarget((model :: any), {
 			sceneMode = sceneMode,
 			iconWidth = state.iconWidth,
 			iconHeight = state.iconHeight,
@@ -1220,6 +1237,7 @@ function Capture.create(deps)
 		state.originalWidth = state.iconWidth
 		state.originalHeight = state.iconHeight
 		state.originalBuffer = capturedBuf
+		state.subjectMask = subjectMask
 		state.capturedName = if sceneMode then "Viewport Capture" else (model :: any).Name
 		state.capturedHasTransparency = CaptureMath.hasTransparency(
 			capturedBuf, state.iconWidth, state.iconHeight

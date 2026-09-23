@@ -83,6 +83,29 @@ function CaptureMath.resizeAndCrop(
 	return out
 end
 
+-- Bilinear scalar resampling keeps the geometric matte independent of glow RGB.
+function CaptureMath.resizeMask(src: buffer, sw: number, sh: number, cx: number, cy: number, cw: number, ch: number, w: number, h: number): buffer
+	local out = buffer.create(w * h)
+	for y = 0, h - 1 do
+		local fy = cy + (y + 0.5) * ch / h - 0.5
+		local y0 = math.floor(fy)
+		local ty = fy - y0
+		local y1 = math.clamp(y0 + 1, 0, sh - 1)
+		y0 = math.clamp(y0, 0, sh - 1)
+		for x = 0, w - 1 do
+			local fx = cx + (x + 0.5) * cw / w - 0.5
+			local x0 = math.floor(fx)
+			local tx = fx - x0
+			local x1 = math.clamp(x0 + 1, 0, sw - 1)
+			x0 = math.clamp(x0, 0, sw - 1)
+			local a = buffer.readu8(src, y0 * sw + x0) * (1 - tx) + buffer.readu8(src, y0 * sw + x1) * tx
+			local b = buffer.readu8(src, y1 * sw + x0) * (1 - tx) + buffer.readu8(src, y1 * sw + x1) * tx
+			buffer.writeu8(out, y * w + x, math.floor(a * (1 - ty) + b * ty + 0.5))
+		end
+	end
+	return out
+end
+
 -- Two-background alpha extraction ("reverse blend"): triangulation matting,
 -- after Smith & Blinn, "Blue Screen Matting" (SIGGRAPH 1996) -- solve per-pixel
 -- coverage from two shots of the subject against known distinct backgrounds.
@@ -189,10 +212,13 @@ function CaptureMath.reverseBlend(
 	width: number,
 	height: number,
 	backgroundBuf: buffer?,
-	outBuf: buffer?
-): buffer
+	outBuf: buffer?,
+	diagnostics: any?
+): (buffer, buffer)
 	local n = width * height
 	local out = outBuf or buffer.create(n * 4)
+	local subjectMask = buffer.create(n)
+	local effectMask = if diagnostics then buffer.create(n) else nil
 	local SNAP_LO, SNAP_HI = 0.02, 0.98
 	local plateMaps: { { number } }? = nil
 
@@ -258,6 +284,41 @@ function CaptureMath.reverseBlend(
 		end
 	end
 
+	-- Finish residual analysis BEFORE writing an aliased graded buffer. A compact
+	-- byte plane makes the neighbourhood decision independent of traversal order.
+	local residual = if backgroundBuf then buffer.create(n) else nil
+	local noiseFloor = 2
+	if backgroundBuf and residual then
+		local histogram = table.create(256, 0)
+		local samples = 0
+		local stride = math.max(1, math.floor(n / 131072))
+		for i = 0, n - 1 do
+			local o = i * 4
+			local difference, matte = 0, 0
+			for c = 0, 2 do
+				local bg = buffer.readu8(backgroundBuf, o + c)
+				if plateMaps then bg = plateMaps[c + 1][bg + 1] end
+				difference = math.max(difference, math.abs(buffer.readu8(colorBuf, o + c) - bg))
+				matte = math.max(matte, 255 - buffer.readu8(whiteBuf, o + c) + buffer.readu8(blackBuf, o + c))
+			end
+			local byte = math.clamp(math.floor(difference + 0.5), 0, 255)
+			buffer.writeu8(residual, i, byte)
+			if matte <= SNAP_LO * 255 and i % stride == 0 then
+				histogram[byte + 1] += 1
+				samples += 1
+			end
+		end
+		-- A bounded lower quantile estimates empty-space noise, not a large glow.
+		-- Strong detached particles never need connectivity to the main subject.
+		if samples >= 64 then
+			local count = 0
+			for byte = 0, 8 do
+				count += histogram[byte + 1]
+				if count >= samples * 0.6 then noiseFloor = math.max(2, byte); break end
+			end
+		end
+	end
+
 	-- Legacy fallback: sample one global pedestal from the four corner patches.
 	-- The live capture path always supplies a per-pixel graded clean plate.
 	local bgR, bgG, bgB, bgN = 0, 0, 0, 0
@@ -308,6 +369,8 @@ function CaptureMath.reverseBlend(
 			matteAlpha = 1
 		end
 
+		buffer.writeu8(subjectMask, i, math.floor(matteAlpha * 255 + 0.5))
+
 		-- With a clean plate, read BOTH sources before any aliased output write.
 		local localBgR, localBgG, localBgB = pedR, pedG, pedB
 		local colorR: number? = nil
@@ -326,15 +389,27 @@ function CaptureMath.reverseBlend(
 			colorR = buffer.readu8(colorBuf, o + 0)
 			colorG = buffer.readu8(colorBuf, o + 1)
 			colorB = buffer.readu8(colorBuf, o + 2)
-			local maxDifference = math.max(
-				math.abs((colorR :: number) - localBgR),
-				math.abs((colorG :: number) - localBgG),
-				math.abs((colorB :: number) - localBgB)
-			)
-			if maxDifference > 2 then
-				effectAlpha = maxDifference / 255
+			local difference = buffer.readu8(residual :: buffer, i)
+			if difference > noiseFloor then
+				local coherent = 0
+				local x, y = i % width, math.floor(i / width)
+				for dy = -1, 1 do
+					for dx = -1, 1 do
+						if (dx ~= 0 or dy ~= 0) and x + dx >= 0 and x + dx < width and y + dy >= 0 and y + dy < height then
+							local neighbour = buffer.readu8(residual :: buffer, (y + dy) * width + x + dx)
+							if neighbour > noiseFloor and neighbour >= difference / 2 and neighbour <= difference * 2 then coherent += 1 end
+						end
+					end
+				end
+				-- Weak isolated differences are quantisation; a coherent low halo
+				-- fades smoothly instead of hitting a global alpha threshold.
+				local confidence = if coherent >= 2 or matteAlpha > 0 then 1
+					else math.clamp((difference - noiseFloor - 4) / 8, 0, 1)
+				local fade = math.clamp((difference - noiseFloor) / 2, 0, 1)
+				effectAlpha = difference / 255 * confidence * fade
 			end
 		end
+		if effectMask then buffer.writeu8(effectMask, i, math.clamp(math.floor(effectAlpha * 255 + 0.5), 0, 255)) end
 		local alpha = math.max(matteAlpha, effectAlpha)
 
 		if alpha <= 0 then
@@ -358,7 +433,8 @@ function CaptureMath.reverseBlend(
 			buffer.writeu8(out, o + 3, math.clamp(math.floor(alpha * 255 + 0.5), 0, 255))
 		end
 	end
-	return out
+	if diagnostics then diagnostics.subjectMask = subjectMask; diagnostics.residual = effectMask; diagnostics.noiseFloor = noiseFloor end
+	return out, subjectMask
 end
 
 -- Alpha bleed (a.k.a. edge padding / dilation): fill the RGB of EVERY
@@ -589,7 +665,7 @@ end
 -- byte buffer (one u8 per pixel). Separable max-filter: O(W*H*radius) per
 -- pass, two passes total. The result is what an outline "fills" — anywhere
 -- the dilated alpha exceeds the original alpha is fresh edge.
-local function dilateAlpha(srcBuf: buffer, width: number, height: number, radius: number): buffer
+local function dilateAlpha(srcBuf: buffer, width: number, height: number, radius: number, mask: buffer?): buffer
 	local horiz = buffer.create(width * height)
 	for y = 0, height - 1 do
 		local rowOff = y * width
@@ -598,7 +674,7 @@ local function dilateAlpha(srcBuf: buffer, width: number, height: number, radius
 			local x1 = math.min(width - 1, x + radius)
 			local m = 0
 			for k = x0, x1 do
-				local a = buffer.readu8(srcBuf, (rowOff + k) * 4 + 3)
+				local a = if mask then buffer.readu8(mask, rowOff + k) else buffer.readu8(srcBuf, (rowOff + k) * 4 + 3)
 				if a > m then m = a end
 			end
 			buffer.writeu8(horiz, rowOff + x, m)
@@ -687,7 +763,9 @@ function CaptureMath.applyOutline(
 	height: number,
 	radius: number,
 	color: Color3,
-	opacity: number
+	opacity: number,
+	mask: buffer?,
+	skipInset: boolean?
 ): buffer
 	local total = width * height
 	local out = buffer.create(total * 4)
@@ -695,8 +773,16 @@ function CaptureMath.applyOutline(
 		buffer.copy(out, 0, srcBuf, 0, total * 4)
 		return out
 	end
-	local inset = insetForOutline(srcBuf, width, height, radius)
-	local dilated = dilateAlpha(inset, width, height, radius)
+	local inset = if skipInset then srcBuf else insetForOutline(srcBuf, width, height, radius)
+	if mask and not skipInset then
+		local scale = math.min(math.max(1, width - radius * 2) / width, math.max(1, height - radius * 2) / height)
+		local cw, ch = math.max(1, math.floor(width * scale + 0.5)), math.max(1, math.floor(height * scale + 0.5))
+		local small = CaptureMath.resizeMask(mask, width, height, 0, 0, width, height, cw, ch)
+		mask = buffer.create(width * height)
+		local ox, oy = math.floor((width - cw) / 2), math.floor((height - ch) / 2)
+		for y = 0, ch - 1 do buffer.copy(mask, (oy + y) * width + ox, small, y * cw, cw) end
+	end
+	local dilated = dilateAlpha(inset, width, height, radius, mask)
 	local sr = color.R * 255
 	local sg = color.G * 255
 	local sb = color.B * 255
@@ -704,7 +790,8 @@ function CaptureMath.applyOutline(
 		local off = i * 4
 		local origA = buffer.readu8(inset, off + 3)
 		local dA = buffer.readu8(dilated, i)
-		local addA = math.max(0, dA - origA) * opacity
+		local shapeA = if mask then buffer.readu8(mask, i) else origA
+		local addA = math.max(0, dA - shapeA) * opacity
 
 		local srcAf = origA / 255
 		local outAf = addA / 255

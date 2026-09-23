@@ -106,3 +106,40 @@ do
 end
 
 print("CaptureMath synthetic regressions passed")
+
+-- Empty-space quantisation is suppressed without connecting detached effects
+-- to the subject. The mask remains geometric even when graded glow survives.
+do
+	local w,h=32,32
+	local white,black,graded,plate=buffer.create(w*h*4),buffer.create(w*h*4),buffer.create(w*h*4),buffer.create(w*h*4)
+	for i=0,w*h-1 do
+		buffer.writeu32(white,i*4,0xffffffff)
+		buffer.writeu32(plate,i*4,0xff202020)
+		buffer.writeu32(graded,i*4,0xff202020)
+		-- Sparse one-to-six-byte differences in areas known to be empty.
+		if i%17==0 then buffer.writeu8(graded,i*4+1,32+1+i%6) end
+	end
+	for y=10,15 do for x=10,15 do
+		local i=y*w+x
+		buffer.writeu8(graded,i*4+2,62)
+	end end
+	local edge=24*w+24
+	buffer.writeu32(white,edge*4,0xff808080)
+	buffer.writeu32(graded,edge*4,0xff607080)
+	local detached=4*w+25
+	buffer.writeu8(graded,detached*4,160)
+	local result,shape=CaptureMath.reverseBlend(white,black,graded,w,h,plate)
+	local inplace,inplaceMask=CaptureMath.reverseBlend(white,black,graded,w,h,plate,graded)
+	assert(buffer.tostring(result)==buffer.tostring(inplace),"confidence must support aliased output")
+	assert(buffer.tostring(shape)==buffer.tostring(inplaceMask))
+	for i=0,w*h-1 do
+		local x,y=i%w,math.floor(i/w)
+		if not (x>=10 and x<=15 and y>=10 and y<=15) and i~=edge and i~=detached then
+			assert(channel(result,i,3)==0,"empty background must have zero alpha: "..i)
+		end
+	end
+	expect(buffer.readu8(shape,edge),127,"geometric antialias",1)
+	expect(buffer.readu8(shape,detached),0,"graded-only particle is outside subject mask")
+	assert(channel(result,detached,3)>100,"detached VFX retained")
+	assert(channel(result,12*w+12,3)>20,"coherent glow retained")
+end

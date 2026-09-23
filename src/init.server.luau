@@ -123,6 +123,8 @@ local state = {
 	contrast = 0,
 	outlineThickness = 0,
 	outlineEnabled = false,
+	outlineFollows = "Subject",
+	effectSpace = "Auto",
 	outlineColor = Color3.fromRGB(0, 0, 0),
 	outlineOpacity = 1.0,
 	chromaticEnabled = false,
@@ -537,7 +539,7 @@ editorCallbacks.requestCapture = function()
 		setStatus("Click a model in the viewport (or Explorer) to frame it first.", true)
 		return
 	end
-	local requestedBytes = state.iconWidth * state.iconHeight * 4
+	local requestedBytes = state.iconWidth * state.iconHeight * (if state.captureSource == "Whole view" then 4 else 5)
 	if session.isFull(requestedBytes) then
 		setStatus("Session is full — remove shots from the filmstrip (or Start over) before capturing more.", true)
 		return
@@ -554,105 +556,76 @@ editorCallbacks.requestCapture = function()
 end
 
 do
-	-- Upload: POST raw pixels to the local Uploader (localhost only); it holds
-	-- the API key, encodes the PNG, and performs the Open Cloud upload.
-	local uploadBusy = false
-	editorCallbacks.requestUpload = function()
-		if uploadBusy then return end
-		if not state.originalBuffer then
-			setStatus("Capture an icon first, then Upload to Roblox.", true)
-			return
-		end
-		uploadBusy = true
-		setStatus("Checking the Uploader…")
-		task.spawn(function()
-			local function finish()
-				uploadBusy = false
-				editorUI.refreshActionStates()
-			end
-			local readiness = uploader.getStatus()
-			editorUI.applyUploaderState(readiness)
-			if not readiness.running or not readiness.configured then
-				finish()
-				setStatus(if not readiness.running
-					then readiness.error or "Uploader offline. Open Upload settings, run the command, then try again."
-					else "Uploader is in Save-only mode. Open its settings to add Roblox uploading.", true)
-				if openConfigureUpload then openConfigureUpload() end
-				return
-			end
-			setStatus("Rendering final…")
-			local finalBuf, fullW, fullH = editorUI.buildFullResBuffer()
-			if not finalBuf then
-				finish()
-				setStatus("Nothing to upload (no captured pixels).", true)
-				return
-			end
-			local assetName = state.capturedName
-			if assetName == "" then assetName = "Icon" end
-			local shotId = session.selectedId()
-
-			setStatus("Uploading via the PixelForge Uploader…")
-			local ok, imageIdOrErr, decalId = uploader.upload(buffer.tostring(finalBuf), {
-				width = fullW,
-				height = fullH,
-				name = assetName,
-			})
-			finish()
-			if not ok then
-				setStatus("Upload failed: " .. tostring(imageIdOrErr), true)
-				editorUI.refreshUploaderReadiness()
-				return
-			end
-			if shotId then session.markUploaded(shotId, imageIdOrErr) end
-			-- Uploads are asynchronous; do not show this result on a different
-			-- history item if the user switched shots while the request ran.
-			if shotId and session.selectedId() == shotId then
-				editorUI.setResult(imageIdOrErr, assetName)
-			end
-			setStatus("Uploaded (moderation may take a few minutes). ID copied when possible.")
-			if setclipboard then pcall(setclipboard, tostring(imageIdOrErr)) end
-			pcall(function() library.addItem(imageIdOrErr, assetName, nil, decalId) end)
-		end)
+	local folders = require(script.SaveFolders).create(plugin)
+	local exportBusy = false
+	editorCallbacks.getSaveFolders = folders.get
+	editorCallbacks.setSaveFolder = function(name, isNew)
+		local ok, value = folders.select(name, isNew)
+		if not ok then setStatus(value, true); return end
+		local base = (editorUI.uploaderState and editorUI.uploaderState.saveDir) or "PixelForge"
+		setStatus("Save PNG destination: " .. base .. (if value ~= "" then "/" .. value else ""))
 	end
-
-	editorCallbacks.requestSave = function()
-		if not state.originalBuffer then
-			setStatus("Capture an icon first, then Save PNG.", true)
-			return
-		end
+	local function exportShot(upload)
+		if exportBusy then return end
+		local shot = session.selected()
+		if not shot or not shot.buffer then setStatus("Capture an icon first, then " .. (if upload then "Upload." else "Save PNG."), true); return end
+		-- Snapshot before any yield: switching shots/renaming/editing during a
+		-- request cannot redirect its pixels, name, destination or result.
+		local snapshot = table.clone(shot)
+		snapshot.edits = table.clone(shot.edits)
+		local destination = folders.get().selected
+		exportBusy = true
 		setStatus("Checking the Uploader…")
 		task.spawn(function()
-			local readiness = uploader.getStatus()
-			editorUI.applyUploaderState(readiness)
-			if not readiness.running then
-				setStatus(readiness.error or "Uploader offline. Start it to save PNG files, then try again.", true)
-				if openConfigureUpload then openConfigureUpload() end
-				return
-			end
-			setStatus("Rendering final…")
-			local finalBuf, fullW, fullH = editorUI.buildFullResBuffer()
-			if not finalBuf then
-				setStatus("Nothing to save (no captured pixels).", true)
-				return
-			end
-			local assetName = state.capturedName
-			if assetName == "" then assetName = "Icon" end
-			local shotId = session.selectedId()
-			local ok, pathOrErr = uploader.save(buffer.tostring(finalBuf), {
-				width = fullW,
-				height = fullH,
-				name = assetName,
-			})
+			local protected, errorMessage = pcall(function()
+				local readiness = uploader.getStatus()
+				editorUI.applyUploaderState(readiness)
+				if not readiness.running or (upload and not readiness.configured) then
+					setStatus(readiness.error or (if not readiness.running then "Uploader is offline — start it to save or upload."
+						else "Uploader is in Save-only mode. Open its dashboard to set up uploading."), true)
+					if openConfigureUpload then openConfigureUpload() end
+					return
+				end
+				setStatus("Preparing image")
+				local renderStarted = os.clock()
+				local finalBuf, w, h = editorUI.buildFullResBuffer(snapshot)
+				if not finalBuf then error("No captured pixels. Capture the icon again.") end
+				local renderMs = (os.clock() - renderStarted) * 1000
+				local opts = { width = w, height = h, name = snapshot.name, subdir = destination,
+					jobId = shot.uploadJobId, requestId = shot.uploadRequestId,
+					onRequest = function(id) shot.uploadRequestId = id end,
+					onJob = function(id) shot.uploadJobId = id; shot.uploadJobName = snapshot.name end,
+					onResolved = function() shot.uploadJobId = nil; shot.uploadRequestId = nil end,
+					onProgress = function(text) setStatus(text) end,
+					onMetrics = function(metrics)
+						if metrics then
+							print(string.format("[PixelForge timing] %dx%d render=%.0fms transfer=%.0fms encode=%.0fms post=%.0fms retry=%.0fms polling=%.0fms bytes=%d attempts=%d status=%dxx",
+								w, h, renderMs, metrics.transferMs or 0, metrics.encodeMs or 0, metrics.postMs or 0, metrics.retryMs or 0, metrics.pollMs or 0,
+								metrics.encodedBytes or 0, metrics.attemptCount or 0, metrics.httpStatusClass or 0))
+						end
+					end,
+				}
+				local ok, value
+				if upload then ok, value = uploader.upload(buffer.tostring(finalBuf), opts)
+				else ok, value = uploader.save(buffer.tostring(finalBuf), opts) end
+				if not ok then setStatus((if upload then "Upload failed: " else "Save failed: ") .. tostring(value), true); return end
+				if upload then
+					session.markUploaded(snapshot.id, value)
+					if session.selectedId() == snapshot.id then editorUI.setResult(value, snapshot.name) end
+					pcall(function() library.addItem(value, shot.uploadJobName or snapshot.name) end)
+					setStatus("Uploaded. Roblox moderation may take a few minutes.")
+				else
+					session.markSaved(snapshot.id, value)
+					setStatus("Saved PNG to " .. tostring(value))
+				end
+			end)
+			exportBusy = false
 			editorUI.refreshActionStates()
-			if not ok then
-				setStatus("Save failed: " .. tostring(pathOrErr), true)
-				editorUI.refreshUploaderReadiness()
-				return
-			end
-			if shotId then session.markSaved(shotId, tostring(pathOrErr)) end
-			setStatus("Saved PNG to " .. tostring(pathOrErr))
+			if not protected then setStatus("Could not prepare the image: " .. tostring(errorMessage) .. ". Your shot is still available.", true) end
 		end)
 	end
+	editorCallbacks.requestUpload = function() exportShot(true) end
+	editorCallbacks.requestSave = function() exportShot(false) end
 end
 
 -- =====================================================================
@@ -1006,6 +979,8 @@ do
 		state.contrast = v.contrast
 		state.outlineThickness = v.outlineThickness
 		state.outlineEnabled = v.outlineEnabled
+		state.outlineFollows = v.outlineFollows
+		state.effectSpace = v.effectSpace
 		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 		state.outlineOpacity = v.outlineOpacity
 		state.chromaticEnabled = v.chromaticEnabled
@@ -1050,6 +1025,8 @@ do
 		state.contrast = v.contrast
 		state.outlineThickness = v.outlineThickness
 		state.outlineEnabled = v.outlineEnabled
+		state.outlineFollows = v.outlineFollows
+		state.effectSpace = v.effectSpace
 		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
 		state.outlineOpacity = v.outlineOpacity
 		state.chromaticEnabled = v.chromaticEnabled
@@ -1485,6 +1462,7 @@ editorCallbacks.startOver = function()
 		state.fullEditableImage = nil
 	end
 	state.originalBuffer = nil
+	state.subjectMask = nil
 	state.previewBuffer = nil
 	state.displayBuffer = nil
 	state.originalWidth, state.originalHeight = 0, 0
@@ -1525,6 +1503,8 @@ editorCallbacks.startOver = function()
 	state.contrast = 0
 	state.outlineThickness = 0
 	state.outlineEnabled = false
+	state.outlineFollows = "Subject"
+	state.effectSpace = "Auto"
 	state.outlineColor = Color3.fromRGB(0, 0, 0)
 	state.outlineOpacity = 1.0
 	state.chromaticEnabled = false

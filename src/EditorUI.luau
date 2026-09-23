@@ -45,6 +45,7 @@ function EditorUI.create(deps)
 	local state = deps.state
 	local session = deps.session
 	local CaptureMath = deps.CaptureMath
+	local pipeline = require(script.Parent.EditPipeline).create(CaptureMath)
 	local Colors = deps.Colors
 	local uploader = deps.uploader
 	local callbacks = deps.callbacks
@@ -93,7 +94,12 @@ function EditorUI.create(deps)
 	workspace.Parent = root
 	ctx.workspace = workspace
 
-	local previewColumn = Instance.new("Frame")
+	local previewColumn = Instance.new("ScrollingFrame")
+	previewColumn.ScrollBarThickness = 4
+	previewColumn.ScrollingDirection = Enum.ScrollingDirection.Y
+	previewColumn.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	previewColumn.CanvasSize = UDim2.new()
+	previewColumn.ClipsDescendants = true
 	previewColumn.BackgroundTransparency = 1
 	previewColumn.BorderSizePixel = 0
 	previewColumn.Parent = workspace
@@ -131,7 +137,7 @@ function EditorUI.create(deps)
 			scroll.Position = UDim2.fromOffset(leftW + 1, 0)
 			scroll.Size = UDim2.new(1, -leftW - 1, 1, 0)
 		else
-			local previewH = math.min(420, math.max(300, math.floor(workspaceSize.Y * 0.56)))
+			local previewH = math.min(420, math.max(0, workspaceSize.Y - 80), math.max(132, math.floor(workspaceSize.Y * 0.6)))
 			previewColumn.Position = UDim2.fromOffset(0, 0)
 			previewColumn.Size = UDim2.new(1, 0, 0, previewH)
 			divider.Visible = true
@@ -169,71 +175,12 @@ function EditorUI.create(deps)
 	local pendingEditRender = false
 
 	local function renderEdits(src: buffer, w: number, h: number, outlineScale: number): buffer
-		local hasGrade = state.adjustmentsEnabled ~= false
-			and (state.hueShift ~= 0 or state.saturation ~= 0 or state.brightness ~= 0 or state.contrast ~= 0)
-		local working: buffer
-		if hasGrade then
-			working =
-				CaptureMath.applyHSV(src, w, h, state.hueShift, state.saturation, state.brightness, state.contrast)
-		else
-			working = buffer.create(w * h * 4)
-			buffer.copy(working, 0, src, 0, w * h * 4)
+		local mask = state.subjectMask
+		if mask and (w ~= state.originalWidth or h ~= state.originalHeight) then
+			mask = CaptureMath.resizeMask(mask, state.originalWidth, state.originalHeight,
+				0, 0, state.originalWidth, state.originalHeight, w, h)
 		end
-
-		local needsBleed = false
-		if state.chromaticEnabled and math.abs(state.chromaticAmount) > 0 then
-			working = CaptureMath.applyChromaticAberration(working, w, h, state.chromaticAmount * outlineScale)
-			needsBleed = true
-		end
-
-		local scaledRadius = math.floor(state.outlineThickness * outlineScale + 0.5)
-		if state.outlineThickness > 0 and scaledRadius < 1 then
-			scaledRadius = 1
-		end
-		local canUseSilhouette = state.capturedHasTransparency == true
-		if canUseSilhouette and state.innerShadowEnabled and state.innerShadowOpacity > 0 then
-			local innerBlur = math.floor(state.innerShadowBlur * outlineScale + 0.5)
-			if state.innerShadowBlur > 0 and innerBlur < 1 then innerBlur = 1 end
-			working = CaptureMath.applyInnerShadow(
-				working, w, h,
-				state.innerShadowOffsetX * outlineScale,
-				state.innerShadowOffsetY * outlineScale,
-				innerBlur, state.innerShadowColor, state.innerShadowOpacity
-			)
-		end
-		if canUseSilhouette and state.outlineEnabled and scaledRadius > 0 and state.outlineOpacity > 0 then
-			working = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
-			needsBleed = true
-		end
-		if canUseSilhouette and state.glowEnabled and state.glowRadius > 0 and state.glowOpacity > 0 then
-			local glowRadius = math.floor(state.glowRadius * outlineScale + 0.5)
-			if glowRadius < 1 then
-				glowRadius = 1
-			end
-			working = CaptureMath.applyOuterGlow(working, w, h, glowRadius, state.glowColor, state.glowOpacity)
-			needsBleed = true
-		end
-		if canUseSilhouette and state.shadowEnabled and state.shadowOpacity > 0 then
-			local shadowBlur = math.floor(state.shadowBlur * outlineScale + 0.5)
-			if state.shadowBlur > 0 and shadowBlur < 1 then
-				shadowBlur = 1
-			end
-			working = CaptureMath.applyDropShadow(
-				working,
-				w,
-				h,
-				state.shadowOffsetX * outlineScale,
-				state.shadowOffsetY * outlineScale,
-				shadowBlur,
-				state.shadowColor,
-				state.shadowOpacity
-			)
-			needsBleed = true
-		end
-
-		-- Alpha-producing effects write into formerly-transparent pixels; re-run
-		-- the full bleed so render-time mipmaps never ring the silhouette.
-		return if needsBleed then CaptureMath.bleedAlpha(working, w, h) else working
+		return pipeline.render(src, w, h, state, mask, outlineScale, state.capturedHasTransparency == true)
 	end
 
 	local function applyEdits()
@@ -308,7 +255,8 @@ function EditorUI.create(deps)
 	end
 	editor.requestEditRender = requestEditRender
 
-	editor.buildFullResBuffer = function(): (buffer?, number, number)
+	editor.buildFullResBuffer = function(shot): (buffer?, number, number)
+		if shot then return pipeline.render(shot.buffer, shot.width, shot.height, shot.edits, shot.subjectMask, 1, shot.hasTransparency), shot.width, shot.height end
 		local src = state.originalBuffer
 		if not src then
 			return nil, 0, 0
@@ -320,6 +268,7 @@ function EditorUI.create(deps)
 	-- Edit-control change funnel: write state → write through to the shot →
 	-- coalesced re-render.
 	function ctx.onEditChanged()
+		if editor.refreshEffectVisibility then editor.refreshEffectVisibility() end
 		local sel = session.selectedId()
 		if sel then
 			session.updateEdits(sel, state)
@@ -394,6 +343,7 @@ function EditorUI.create(deps)
 		end
 
 		state.originalBuffer = shot.buffer
+		state.subjectMask = shot.subjectMask
 		state.originalWidth, state.originalHeight = shot.width, shot.height
 		state.capturedName = shot.name
 		state.capturedHasTransparency = shot.hasTransparency
@@ -732,6 +682,15 @@ function buildPreview(ctx)
 	stage.ClipsDescendants = true
 	stage.Parent = panel.content
 	ui.corner(stage, 3)
+	-- Keep the result above the fold at short/high-scale dock sizes. The
+	-- independent preview column can scroll to its filmstrip without moving
+	-- the effects inspector or allowing either surface to overlap the other.
+	local function fitPreviewHeight()
+		local available = ui.getLogicalAbsoluteSize(ctx.previewColumn).Y
+		stage.Size = UDim2.new(1, 0, 0, math.min(PREVIEW_H, math.max(48, available - 84)))
+	end
+	ctx.previewColumn:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitPreviewHeight)
+	task.defer(fitPreviewHeight)
 
 	local checkerBg = Instance.new("ImageLabel")
 	checkerBg.BackgroundTransparency = 1
@@ -878,6 +837,8 @@ function buildEffects(ctx)
 		state.brightness = 0
 		state.contrast = 0
 		state.outlineEnabled = false
+		state.outlineFollows = "Subject"
+		state.effectSpace = "Auto"
 		state.outlineThickness = 4
 		state.outlineColor = Color3.fromRGB(0, 0, 0)
 		state.outlineOpacity = 1
@@ -1012,6 +973,11 @@ function buildEffects(ctx)
 	outlineGroup.Parent = silhouette
 	ui.vlist(outlineGroup, 4)
 	ctx.outlineGroup = outlineGroup
+	controls.outlineFollows = ui.makeDropdown(outlineGroup, {
+		label = "Outline follows", options = { "Subject", "Subject + glow" }, default = state.outlineFollows,
+		onChange = function(v) state.outlineFollows = v; ctx.onEditChanged() end,
+	})
+
 	slider(outlineGroup, "Thickness", "outlineThickness", 1, 16, 1)
 	controls.outlineColor = colorRow(outlineGroup, "Outline color", function()
 		return state.outlineColor
@@ -1073,6 +1039,21 @@ function buildEffects(ctx)
 	end)
 	slider(shadowGroup, "Shadow opacity", "shadowOpacity", 0, 1, 0.01)
 
+	local spaceGroup = Instance.new("Frame")
+	spaceGroup.BackgroundTransparency = 1
+	spaceGroup.AutomaticSize = Enum.AutomaticSize.Y
+	spaceGroup.Size = UDim2.new(1, 0, 0, 0)
+	spaceGroup.Parent = silhouette
+	ui.vlist(spaceGroup, 4)
+	controls.effectSpace = ui.makeDropdown(spaceGroup, {
+		label = "Effect space", options = { "Auto", "Keep framing" }, default = state.effectSpace,
+		onChange = function(v) state.effectSpace = v; ctx.onEditChanged() end,
+	})
+	ui.addTooltip(controls.effectSpace.frame, "Auto may make the subject slightly smaller to leave room for effects.")
+	local spaceWarning = ui.makeLabel("Use a smaller effect radius or a larger output to fit the complete effect.", spaceGroup,
+		{ size = 11, role = "subText", wrap = true, autoHeight = true })
+	local effectPipeline = require(script.Parent.EditPipeline).create(ctx.deps.CaptureMath)
+
 	ui.makeDivider(content)
 	toggle(content, "Chromatic aberration", "chromaticEnabled")
 	local chromaGroup = Instance.new("Frame")
@@ -1099,6 +1080,10 @@ function buildEffects(ctx)
 		ctx.glowGroup.Visible = state.glowEnabled == true
 		ctx.shadowGroup.Visible = state.shadowEnabled == true
 		ctx.chromaGroup.Visible = state.chromaticEnabled == true
+		controls.outlineFollows.frame.Visible = state.subjectMask ~= nil and state.outlineOpacity > 0
+		local margins = effectPipeline.margins(state, math.max(1, state.originalWidth), math.max(1, state.originalHeight), 1)
+		spaceGroup.Visible = silhouetteOk and margins.active
+		spaceWarning.Visible = state.effectSpace == "Auto" and margins.limited
 	end
 
 	editor.refreshEffectControls = function()
@@ -1174,6 +1159,8 @@ function buildFooter(ctx)
 	local status = ui.makeLabel("", footer, { size = 12, role = "subText" })
 	status.Position = UDim2.fromOffset(0, 0)
 	status.Size = UDim2.new(1, 0, 0, 16)
+	status.TextTruncate = Enum.TextTruncate.AtEnd
+	ui.addTooltip(status, function() return status.Text end, "above")
 
 	local statusToken = 0
 	function ctx.setDockStatus(text, isError)
@@ -1189,6 +1176,23 @@ function buildFooter(ctx)
 		deps.callbacks.requestSave()
 	end)
 
+	local destination = ui.makeGlyphButton("▾", footer, { width = 26, height = 26 })
+	destination.Position = UDim2.fromOffset(98, 22)
+	ui.addTooltip(destination, "Save to")
+	destination.Activated:Connect(function()
+		local folders = deps.callbacks.getSaveFolders()
+		local entries = { { label = "Save to", disabled = true }, { label = "Main folder" .. (if folders.selected == "" then " ✓" else ""), onClick = function() deps.callbacks.setSaveFolder("") end } }
+		for _, folder in folders.recent do
+			local name = folder
+			table.insert(entries, { label = name .. (if folders.selected == name then " ✓" else ""), onClick = function() deps.callbacks.setSaveFolder(name) end })
+		end
+		table.insert(entries, { label = "New folder…", onClick = function()
+			ui.openTextPrompt(destination, "New folder name", "", function(name) deps.callbacks.setSaveFolder(name, true) end, 260, "left")
+		end })
+		table.insert(entries, { label = "Change base location…", onClick = function() deps.callbacks.openUploadSettings() end })
+		ui.openMenu(destination, entries, 280, "left")
+	end)
+
 	local uploadBtn = ui.makeButton("Upload to Roblox", footer, {
 		width = 130,
 		height = 26,
@@ -1196,7 +1200,7 @@ function buildFooter(ctx)
 		variant = "primary",
 		weight = Enum.FontWeight.SemiBold,
 	})
-	uploadBtn.Position = UDim2.fromOffset(104, 22)
+	uploadBtn.Position = UDim2.fromOffset(132, 22)
 	ui.addButtonIcon(uploadBtn, "upload", { size = 13, pad = 6, role = "imageAccentText" })
 	uploadBtn.MouseButton1Click:Connect(function()
 		deps.callbacks.requestUpload()
@@ -1215,7 +1219,7 @@ function buildFooter(ctx)
 	-- Last uploaded id sits beside Upload so a successful upload does not grow
 	-- the footer or leave a detached second action row.
 	local idBox = ui.makeTextBox("", footer, { width = 170, height = 26 })
-	idBox.Position = UDim2.fromOffset(242, 22)
+	idBox.Position = UDim2.fromOffset(270, 22)
 	idBox.TextEditable = false
 	idBox.Visible = false
 	idBox.Focused:Connect(function()
@@ -1225,7 +1229,7 @@ function buildFooter(ctx)
 		end)
 	end)
 	local copyBtn = ui.makeButton("Copy ID", footer, { width = 78, height = 26, size = 11 })
-	copyBtn.Position = UDim2.fromOffset(420, 22)
+	copyBtn.Position = UDim2.fromOffset(448, 22)
 	copyBtn.Visible = false
 	ui.addButtonIcon(copyBtn, "copy", { size = 11, pad = 6 })
 	copyBtn.MouseButton1Click:Connect(function()
@@ -1244,6 +1248,20 @@ function buildFooter(ctx)
 		end)
 	end)
 
+	local function layoutFooter()
+		local width = ui.getLogicalAbsoluteSize(footer).X - 20
+		local hasId = idBox.Visible
+		local settingsY = if width >= 382 then 22 else 54
+		settingsLink.Position = UDim2.new(1, 0, 0, settingsY)
+		local resultY = if width >= 648 then 22 else settingsY + 32
+		idBox.Position = UDim2.fromOffset(if resultY == 22 then 270 else 0, resultY)
+		idBox.Size = UDim2.fromOffset(math.min(170, math.max(70, width - 86)), 26)
+		copyBtn.Position = UDim2.fromOffset(if resultY == 22 then 448 else math.min(178, math.max(78, width - 78)), resultY)
+		ctx.setFooterHeight(math.max(settingsY, if hasId then resultY else 22) + 26 + FOOTER_PAD_Y * 2)
+	end
+	footer:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutFooter)
+	task.defer(layoutFooter)
+
 	editor.setResult = function(assetId, _name)
 		if assetId then
 			idBox.Text = tostring(assetId)
@@ -1254,6 +1272,7 @@ function buildFooter(ctx)
 			idBox.Visible = false
 			copyBtn.Visible = false
 		end
+		layoutFooter()
 	end
 
 	-- Enablement rules: Save needs a capture + a running uploader; Upload also

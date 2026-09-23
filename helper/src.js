@@ -46,7 +46,7 @@ const PACKAGE_VERSION = require("./package.json").version;
 
 const PORT = Number(process.env.PIXELFORGE_PORT || process.argv[3] || 34890);
 const HOST = "127.0.0.1";
-const PROTOCOL_VERSION = "6";
+const PROTOCOL_VERSION = "7";
 const MIN_IMAGE_DIMENSION = 1;
 const MAX_IMAGE_DIMENSION = 4096;
 const MAX_BATCH_ITEMS = 256;
@@ -636,6 +636,8 @@ function robloxRequest(method, url, headers, bodyBuffer, timeoutMs) {
 				resolve({ status: resp.statusCode, json, raw, headers: resp.headers });
 			});
 		});
+		const deadlineTimer = setTimeout(() => req.destroy(new Error("Roblox request timed out.")), timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS);
+		req.on("close", () => clearTimeout(deadlineTimer));
 		req.on("error", reject);
 		req.setTimeout(timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS, () => {
 			req.destroy(new Error("Roblox request timed out after " + Math.round((timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS) / 1000) + " seconds."));
@@ -660,10 +662,16 @@ async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
 	const random = opts.random || Math.random;
 	const report = opts.log || log;
 	for (let attempt = 1; ; attempt++) {
-		const resp = await request(method, url, headers, bodyBuffer, opts.timeoutMs);
+		if (opts.deadline && Date.now() >= opts.deadline) throw new Error("Upload timed out. Check Roblox before retrying an accepted image.");
+		const started = Date.now();
+		if (opts.onStage) opts.onStage("sending", { attempt });
+		const timeout = opts.deadline ? Math.max(1, Math.min(opts.timeoutMs || ROBLOX_REQUEST_TIMEOUT_MS, opts.deadline - Date.now())) : opts.timeoutMs;
+		const resp = await request(method, url, headers, bodyBuffer, timeout);
+		if (opts.onResponse) opts.onResponse({ attempt, httpStatusClass: Math.floor(resp.status / 100), elapsedMs: Date.now() - started });
 		const retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
 		if (!retryable || attempt >= maxAttempts) return resp;
-		const retryAfter = Number(resp.headers && resp.headers["retry-after"]);
+		const header = resp.headers && resp.headers["retry-after"];
+		const retryAfter = Number.isFinite(Number(header)) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
 		let waitMs;
 		if (Number.isFinite(retryAfter) && retryAfter > 0) {
 			waitMs = Math.min(retryAfter * 1000, 60000);
@@ -672,11 +680,19 @@ async function robloxRequestRetry(method, url, headers, bodyBuffer, opts) {
 		}
 		const why = resp.status === 429 ? "Rate limited by Roblox" : "Roblox returned " + resp.status;
 		report(col("yellow", "⏳ " + why + "; waiting " + Math.round(waitMs / 1000) + "s (" + attempt + "/" + (maxAttempts - 1) + ")…"));
+		if (opts.deadline && Date.now() + waitMs >= opts.deadline) throw new Error("Upload timed out during Roblox retry. Try again later.");
+		if (opts.onRetry) opts.onRetry(waitMs);
+		if (opts.onStage) opts.onStage("retrying", { attempt, waitMs, reason: resp.status === 429 ? "rate-limit" : "service" });
 		await wait(waitMs);
 	}
 }
 
-async function uploadImage(c, name, pngBuffer) {
+async function uploadImage(c, name, pngBuffer, options = {}) {
+	const deadline = options.deadline || Date.now() + 8 * 60 * 1000;
+	const metrics = options.metrics || {};
+	const onStage = options.onStage || (() => {});
+	const request = options.request || robloxRequest;
+	const wait = options.sleep || sleep;
 	const creator = c.creatorType === "group" ? { groupId: Number(c.creatorId) } : { userId: Number(c.creatorId) };
 	const meta = JSON.stringify({ assetType: "Image", displayName: name || "Icon", description: "Created with PixelForge", creationContext: { creator } });
 	const boundary = "----PixelForgeUploader" + Date.now().toString(16);
@@ -690,28 +706,43 @@ async function uploadImage(c, name, pngBuffer) {
 		"x-api-key": c.apiKey,
 		"Content-Type": "multipart/form-data; boundary=" + boundary,
 		"Content-Length": body.length,
-	}, body);
+	}, body, {
+		request, sleep: wait, deadline, onStage,
+		onRetry: ms => { metrics.retryMs = (metrics.retryMs || 0) + ms; },
+		log: options.log || log,
+		onResponse: (r) => { metrics.attemptCount = r.attempt; metrics.httpStatusClass = r.httpStatusClass; metrics.postMs = (metrics.postMs || 0) + r.elapsedMs; },
+	});
+	metrics.retryMs = metrics.retryMs || 0;
 
 	if (post.status === 401 || post.status === 403) {
 		throw new Error("API key rejected (HTTP " + post.status + "). Check asset:write and that it matches the creator.");
 	}
 	if (post.status !== 200 || !post.json) {
-		const detail = (post.json && (post.json.message || (post.json.error && post.json.error.message))) || post.raw.slice(0, 200);
-		throw new Error("Upload failed (HTTP " + post.status + "): " + detail);
+		throw new Error("Upload failed (HTTP " + post.status + "). Check the Uploader settings or try again later.");
 	}
 
 	const readId = (op) => {
 		if (!op || op.done !== true) return null;
-		if (op.error && op.error.message) throw new Error("Asset rejected: " + op.error.message);
+		if (op.error && op.error.message) throw new Error("Roblox rejected this asset. Check the image and creator permissions before retrying.");
 		return op.response && op.response.assetId != null ? String(op.response.assetId) : null;
 	};
 	let id = readId(post.json);
 	if (id) return id;
 	const opId = (post.json.path || "").match(/operations\/(.+)$/);
 	if (!opId) throw new Error("Upload accepted but no operation id returned.");
+	onStage("processing", {});
+	const pollStarted = Date.now();
 	for (let i = 0; i < POLL_MAX_ATTEMPTS; i++) {
-		await sleep(POLL_INTERVAL_MS);
-		const poll = await robloxRequest("GET", OPERATION_URL + opId[1], { "x-api-key": c.apiKey });
+		if (Date.now() + POLL_INTERVAL_MS >= deadline) break;
+		await wait(POLL_INTERVAL_MS);
+		const poll = await robloxRequestRetry("GET", OPERATION_URL + opId[1], { "x-api-key": c.apiKey }, null, {
+			request, sleep: wait, deadline, log: options.log || log,
+			onRetry: ms => { metrics.retryMs = (metrics.retryMs || 0) + ms; },
+			onResponse: r => { metrics.pollAttemptCount = (metrics.pollAttemptCount || 0) + 1; metrics.httpStatusClass = r.httpStatusClass; },
+			onStage: (stage, data) => onStage(stage === "sending" ? "processing" : stage, data),
+		});
+		metrics.pollMs = Date.now() - pollStarted;
+		if (poll.status === 401 || poll.status === 403) throw new Error("Roblox rejected the key while checking the image. Check creator permissions.");
 		if (poll.status === 200 && poll.json) {
 			id = readId(poll.json);
 			if (id) return id;
@@ -754,6 +785,7 @@ function readBody(req, maxBytes) {
 			if (!settled) resolve(Buffer.concat(chunks, total));
 		});
 		req.on("error", reject);
+		req.on("aborted", () => reject(requestError(400, "Image transfer was interrupted. Try again.")));
 	});
 }
 
@@ -792,7 +824,7 @@ function decodeTextHeader(headers, name, fallback) {
 function safeFileName(name) {
 	let s = String(name || "Icon").trim();
 	s = s.replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
-	return s || "Icon";
+	return normalizeSegment(s) || "Icon";
 }
 
 // Like safeFileName but for an optional single subfolder segment (mass exports
@@ -802,7 +834,148 @@ function safeFileName(name) {
 function safeSubdir(name) {
 	if (!name) return "";
 	let s = String(name).replace(/[\/\\:*?"<>|\x00-\x1f]/g, "").replace(/^\.+/, "").replace(/[. ]+$/, "").trim();
-	return s;
+	return normalizeSegment(s);
+}
+
+function normalizeSegment(s) {
+	if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s)) s = "_" + s;
+	// Bound UTF-8 bytes without splitting an emoji or accent.
+	let out = "";
+	for (const character of s) { if (Buffer.byteLength(out + character) > 160) break; out += character; }
+	return out;
+}
+
+function savePng(png, baseDir, subdir, name) {
+	fs.mkdirSync(baseDir, { recursive: true });
+	const base = fs.realpathSync(baseDir);
+	const sub = safeSubdir(subdir);
+	const dir = sub ? path.join(base, sub) : base;
+	if (sub) {
+		try { fs.mkdirSync(dir); } catch (err) { if (err.code !== "EEXIST") throw err; }
+		if (fs.lstatSync(dir).isSymbolicLink() || fs.realpathSync(dir) !== dir) throw requestError(400, "Choose a folder inside the configured save location, not a linked folder.");
+	}
+	const stem = safeFileName(name);
+	for (let i = 1; ; i++) {
+		const output = path.join(dir, stem + (i === 1 ? "" : " (" + i + ")") + ".png");
+		try { fs.writeFileSync(output, png, { flag: "wx" }); return output; }
+		catch (err) { if (err.code !== "EEXIST") throw err; }
+	}
+}
+
+// Save and upload are independent outcomes: a disk failure must not discard
+// a valid upload, and an upload failure must not hide a successfully saved PNG.
+async function exportPng(png, name, mode, options) {
+	const result = { name, savedPath: null, imageId: null };
+	if (mode === "save" || mode === "both") {
+		try { result.savedPath = await options.save(png, name); }
+		catch (err) { result.saveError = err.message || String(err); }
+	}
+	if (mode === "upload" || mode === "both") {
+		try { result.imageId = await options.upload(png, name); }
+		catch (err) { result.uploadError = err.message || String(err); }
+	}
+	const errors = [result.saveError && "Save failed: " + result.saveError, result.uploadError && "Upload failed: " + result.uploadError].filter(Boolean);
+	if (errors.length) result.error = errors.join("; ");
+	return result;
+}
+
+function batchExportOptions(sub) {
+	return {
+		save(png, name) {
+			const output = savePng(png, saveDir(), sub, name);
+			saveCount++;
+			log(col("cyan", "↓ ") + name + col("gray", " → " + output));
+			return output;
+		},
+		async upload(png, name) {
+			if (!canUpload()) throw new Error("Uploading isn't set up. Choose Set up uploading in the Uploader.");
+			const id = await uploadImage(cfg, name, png);
+			uploadCount++;
+			log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", id));
+			return id;
+		},
+	};
+}
+
+// The job registry contains only progress/metrics. Receipt is reserved before
+// reading pixels, and encoding drops its raw buffer before awaiting Roblox.
+function createUploadJobs(options = {}) {
+	const jobs = new Map();
+	const receiving = new Set();
+	const now = options.now || Date.now;
+	const upload = options.upload || uploadImage;
+	const getConfig = options.getConfig || (() => cfg);
+	const ttl = options.ttlMs || 10 * 60 * 1000;
+	const maxActive = options.maxActive || 2;
+	const maxRecords = options.maxRecords || 64;
+	let active = 0;
+	function prune() {
+		for (const [id, job] of jobs) if (job.finishedAt && now() - job.finishedAt >= ttl) jobs.delete(id);
+		for (const [id, job] of jobs) { if (jobs.size < maxRecords) break; if (job.finishedAt) jobs.delete(id); }
+	}
+	function publicJob(job) {
+		return { jobId: job.jobId, stage: job.stage, waitMs: Math.max(0, (job.retryAt || 0) - now()), reason: job.reason,
+			imageId: job.imageId, error: job.error, metrics: { ...job.metrics } };
+	}
+	return {
+		async handle(req, res) {
+			if (req.method === "GET" && /^\/upload-jobs\/[a-f0-9-]+$/i.test(req.url)) {
+				prune();
+				const job = jobs.get(req.url.slice("/upload-jobs/".length).toLowerCase());
+				json(res, job ? 200 : 404, job ? publicJob(job) : { error: "This upload record expired. Check Roblox before uploading again." });
+				return true;
+			}
+			if (req.method !== "POST" || req.url !== "/upload-jobs") return false;
+			const config = { ...getConfig() };
+			if (!config.apiKey || !config.creatorId) { req.resume(); json(res, 400, { error: "Uploading isn't set up. In the Uploader, choose Set up uploading to Roblox." }); return true; }
+			prune();
+			const requestId = req.headers["x-pf-job-id"]?.toLowerCase();
+			if (requestId && !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) { req.resume(); json(res,400,{error:"Invalid upload request id."}); return true; }
+			if (requestId && jobs.has(requestId)) { req.resume(); json(res,202,{jobId:requestId}); return true; }
+			if (requestId && receiving.has(requestId)) { req.resume(); json(res,429,{error:"This image is still being received. Try reconnecting shortly."}); return true; }
+			if (active >= maxActive || jobs.size >= maxRecords) { req.resume(); json(res, 429, { error: "Uploader is busy. Wait for the current image, then try again." }); return true; }
+			active++;
+			if (requestId) receiving.add(requestId);
+			const receivedAt = now();
+			let rgba;
+			try {
+				const width = Number(req.headers["x-pf-width"]), height = Number(req.headers["x-pf-height"]);
+				const error = validateDimensions(width, height);
+				if (error) throw requestError(400, error);
+				rgba = await readBody(req, width * height * 4);
+				if (rgba.length !== width * height * 4) throw requestError(400, "Pixel data does not match the image dimensions.");
+				const name = decodeTextHeader(req.headers, "x-pf-name", "Icon");
+				const jobId = requestId || require("crypto").randomUUID();
+				const job = { jobId, stage: "encoding", metrics: { width, height, transferMs: now() - receivedAt, attemptCount: 0 } };
+				jobs.set(jobId, job);
+				if (requestId) receiving.delete(requestId);
+				json(res, 202, { jobId });
+				setImmediate(async () => {
+					try {
+						const t = now();
+						const png = encodePng(rgba, width, height);
+						rgba = null;
+						job.metrics.encodeMs = now() - t;
+						job.metrics.encodedBytes = png.length;
+						job.imageId = await upload(config, name, png, {
+							metrics: job.metrics, deadline: Date.now() + 8 * 60 * 1000,
+							onStage(stage, details = {}) { job.stage = stage; job.retryAt = details.waitMs ? now() + details.waitMs : 0; job.reason = details.reason; },
+						});
+						job.stage = "complete"; uploadCount++; batchTick("upload");
+					} catch (err) {
+						job.stage = "failed";
+						job.error = String(err.message || "Upload failed. Try again.").split(config.apiKey).join("[redacted]");
+						batchTick("fail");
+					} finally {
+						rgba = null; active--; job.finishedAt = now(); job.retryAt = 0;
+						job.metrics.totalMs = now() - receivedAt;
+						if (process.env.PIXELFORGE_DEBUG === "1") log("Upload timings " + JSON.stringify(job.metrics));
+					}
+				});
+			} catch (err) { rgba = null; active--; if (requestId) receiving.delete(requestId); req.resume(); json(res, err.statusCode || 502, { error: err.message }); }
+			return true;
+		},
+	};
 }
 
 // First free "<base>.png", then "<base> (2).png", ... so saves never overwrite.
@@ -813,7 +986,9 @@ function uniquePngPath(dir, base) {
 }
 
 function startServer() {
+	const uploadJobs = createUploadJobs();
 	server = http.createServer(async (req, res) => {
+		if (await uploadJobs.handle(req, res)) return;
 		if (req.method === "GET" && req.url === "/ping") {
 			return json(res, 200, {
 				ok: true,
@@ -853,7 +1028,7 @@ function startServer() {
 			batchEnd();
 			return json(res, 200, { ok: true });
 		}
-		if (req.method === "POST" && req.url.startsWith("/save")) {
+		if (req.method === "POST" && req.url === "/save") {
 			const rawName = decodeTextHeader(req.headers, "x-pf-name", "Icon");
 			try {
 				const width = Number(req.headers["x-pf-width"]);
@@ -882,32 +1057,13 @@ function startServer() {
 					const count = rgba.length / chunkSize;
 					if (count > MAX_BATCH_ITEMS) return json(res, 400, { error: "A batch can contain at most " + MAX_BATCH_ITEMS + " images." });
 					const dir = sub ? path.join(saveDir(), sub) : saveDir();
-					if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+
 					const results = [];
 					for (let i = 0; i < count; i++) {
 						const n = safeFileName(names[i] || `Icon_${i + 1}`);
 						const chunk = rgba.slice(i * chunkSize, (i + 1) * chunkSize);
 						const png = encodePng(chunk, width, height);
-						let savedPath = null;
-						let imageId = null;
-						if (mode === "save" || mode === "both") {
-							const outPath = uniquePngPath(dir, n);
-							fs.writeFileSync(outPath, png);
-							savedPath = outPath;
-							saveCount++;
-							log(col("cyan", "↓ ") + n + col("gray", " → " + outPath));
-						}
-						if ((mode === "upload" || mode === "both") && canUpload()) {
-							try {
-								imageId = await uploadImage(cfg, n, png);
-								uploadCount++;
-								log(col("green", "✓ ") + n + col("gray", " → Image ") + col("cyan", imageId));
-							} catch (upErr) {
-								results.push({ name: n, savedPath, error: upErr.message || String(upErr) });
-								continue;
-							}
-						}
-						results.push({ name: n, savedPath, imageId });
+						results.push(await exportPng(png, n, mode, batchExportOptions(sub)));
 					}
 					return json(res, 200, { path: dir, results, count });
 				}
@@ -915,10 +1071,8 @@ function startServer() {
 					return json(res, 400, { error: `Pixel data is ${rgba.length} bytes, expected ${chunkSize}.` });
 				}
 				const dir = sub ? path.join(saveDir(), sub) : saveDir();
-				fs.mkdirSync(dir, { recursive: true });
 				const png = encodePng(rgba, width, height);
-				const outPath = uniquePngPath(dir, safeFileName(rawName));
-				fs.writeFileSync(outPath, png);
+				const outPath = savePng(png, saveDir(), sub, rawName);
 				saveCount++;
 				batchTick("save");
 				log(col("cyan", "↓ ") + rawName + col("gray", " → " + outPath));
@@ -930,7 +1084,7 @@ function startServer() {
 				return json(res, err && err.statusCode ? err.statusCode : 502, { error: msg });
 			}
 		}
-		if (req.method === "POST" && req.url.startsWith("/upload")) {
+		if (req.method === "POST" && req.url === "/upload") {
 			const name = decodeTextHeader(req.headers, "x-pf-name", "Icon");
 			try {
 				if (!canUpload()) return json(res, 400, { error: "Uploading isn't set up. In the Uploader window, choose \"Set up uploading to Roblox\" (press 1)." });
@@ -956,7 +1110,7 @@ function startServer() {
 				return json(res, err && err.statusCode ? err.statusCode : 502, { error: msg });
 			}
 		}
-		if (req.method === "POST" && req.url.startsWith("/batch")) {
+		if (req.method === "POST" && req.url === "/batch") {
 			try {
 				const manifest = JSON.parse(decodeTextHeader(req.headers, "x-pf-manifest", "[]"));
 				const mode = req.headers["x-pf-mode"] || "save";
@@ -970,7 +1124,7 @@ function startServer() {
 				if (manifest.length > MAX_BATCH_ITEMS) {
 					return json(res, 400, { error: "A batch can contain at most " + MAX_BATCH_ITEMS + " images." });
 				}
-				if ((mode === "upload" || mode === "both") && !canUpload()) {
+				if (mode === "upload" && !canUpload()) {
 					return json(res, 400, { error: "Uploading isn't set up." });
 				}
 				let expectedBytes = 0;
@@ -994,33 +1148,14 @@ function startServer() {
 				const results = [];
 				let offset = 0;
 				const dir = sub ? path.join(saveDir(), sub) : saveDir();
-				if (mode === "save" || mode === "both") fs.mkdirSync(dir, { recursive: true });
+
 				for (const item of items) {
 					const { w, h, name } = item;
 					const size = w * h * 4;
 					const rgba = body.slice(offset, offset + size);
 					offset += size;
 					const png = encodePng(rgba, w, h);
-					let savedPath = null;
-					let imageId = null;
-					if (mode === "save" || mode === "both") {
-						const outPath = uniquePngPath(dir, name);
-						fs.writeFileSync(outPath, png);
-						savedPath = outPath;
-						saveCount++;
-						log(col("cyan", "↓ ") + name + col("gray", " → " + outPath));
-					}
-					if (mode === "upload" || mode === "both") {
-						try {
-							imageId = await uploadImage(cfg, name, png);
-							uploadCount++;
-							log(col("green", "✓ ") + name + col("gray", " → Image ") + col("cyan", imageId));
-						} catch (upErr) {
-							results.push({ name, savedPath, error: upErr.message || String(upErr) });
-							continue;
-						}
-					}
-					results.push({ name, savedPath, imageId });
+					results.push(await exportPng(png, name, mode, batchExportOptions(sub)));
 				}
 				return json(res, 200, { results });
 			} catch (err) {
@@ -1030,6 +1165,8 @@ function startServer() {
 		json(res, 404, { error: "Not found" });
 	});
 
+	server.requestTimeout = 30000;
+	server.headersTimeout = 30000;
 	server.listen(PORT, HOST, () => {
 		if (interactive) {
 			renderDashboard();
@@ -1091,6 +1228,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+	exportPng,
+	createUploadJobs,
+	savePng,
+	uploadImage,
 	MAX_BATCH_ITEMS,
 	MAX_IMAGE_DIMENSION,
 	MAX_REQUEST_BYTES,

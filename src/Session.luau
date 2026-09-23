@@ -15,14 +15,13 @@
 --    actionable message. Removal is explicit (filmstrip ✕, with the caller
 --    holding the shot for its undo window; destroyShot() finalizes).
 
-local AssetService = game:GetService("AssetService")
-
 local Session = {}
 
 -- The complete per-shot edit parameter set. Shared with EditorUI/init so
 -- copy-in/copy-out can never drift from the state fields.
 Session.EDIT_KEYS = {
 	"adjustmentsEnabled", "hueShift", "saturation", "brightness", "contrast",
+	"outlineFollows", "effectSpace",
 	"outlineEnabled", "outlineThickness", "outlineColor", "outlineOpacity",
 	"chromaticEnabled", "chromaticAmount",
 	"glowEnabled", "glowRadius", "glowColor", "glowOpacity",
@@ -38,6 +37,8 @@ local THUMB = 64
 
 function Session.create(deps)
 	local CaptureMath = deps.CaptureMath
+	local AssetService = deps.AssetService or game:GetService("AssetService")
+	local detached = {}
 
 	local shots = {} -- ordered oldest → newest
 	local selectedId = nil
@@ -71,15 +72,18 @@ function Session.create(deps)
 	function api.totalBytes(): number
 		local total = 0
 		for _, s in shots do
-			total += buffer.len(s.buffer)
+			total += buffer.len(s.buffer) + (if s.subjectMask then buffer.len(s.subjectMask) else 0)
 		end
+		for shot in detached do total += buffer.len(shot.buffer) + (if shot.subjectMask then buffer.len(shot.subjectMask) else 0) end
 		return total
 	end
 
 	function api.isFull(additionalBytes: number?): boolean
 		local incoming = math.max(0, tonumber(additionalBytes) or 0)
 		local total = api.totalBytes()
-		return #shots >= MAX_SHOTS or total >= MAX_BYTES or total + incoming > MAX_BYTES
+		local retained = #shots
+		for _ in detached do retained += 1 end
+		return retained >= MAX_SHOTS or total >= MAX_BYTES or total + incoming > MAX_BYTES
 	end
 
 	function api.get(id)
@@ -114,6 +118,7 @@ function Session.create(deps)
 	-- shot's own EditableImage built from the preview buffer.
 	function api.pushFromState(state)
 		local incomingBytes = if state.originalBuffer then buffer.len(state.originalBuffer) else 0
+		incomingBytes += if state.subjectMask then buffer.len(state.subjectMask) else 0
 		if api.isFull(incomingBytes) then
 			return nil, "Session is full — remove shots from the filmstrip (or Start over) before capturing more."
 		end
@@ -124,6 +129,7 @@ function Session.create(deps)
 			id = nextId,
 			name = state.capturedName or "Icon",
 			buffer = state.originalBuffer,
+			subjectMask = state.subjectMask,
 			width = state.originalWidth,
 			height = state.originalHeight,
 			hasTransparency = state.capturedHasTransparency == true,
@@ -222,6 +228,7 @@ function Session.create(deps)
 		for i, s in shots do
 			if s.id == id then
 				table.remove(shots, i)
+				detached[s] = true
 				if selectedId == id then
 					local fallback = shots[math.min(i, #shots)]
 					selectedId = if fallback then fallback.id else nil
@@ -234,23 +241,28 @@ function Session.create(deps)
 	end
 
 	function api.restore(shot, index)
+		if not detached[shot] or not shot.buffer then return end
+		detached[shot] = nil
 		table.insert(shots, math.clamp(index or #shots + 1, 1, #shots + 1), shot)
 		selectedId = shot.id
 		notify()
 	end
 
 	function api.destroyShot(shot)
+		detached[shot] = nil
 		if shot.thumb then
 			pcall(function() shot.thumb:Destroy() end)
 			shot.thumb = nil
 		end
 		shot.buffer = nil
+		shot.subjectMask = nil
 	end
 
 	function api.clear()
 		for _, s in shots do
 			api.destroyShot(s)
 		end
+		for shot in detached do api.destroyShot(shot) end
 		table.clear(shots)
 		selectedId = nil
 		notify()

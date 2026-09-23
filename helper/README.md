@@ -149,3 +149,40 @@ Contributors can run the dependency-free test suite with `npm test` from the
 - **Email:** juztripper@hotmail.com
 
 Made for [PixelForge - Icon Tool](https://create.roblox.com).
+
+## 2.6.0 review candidate (protocol 7)
+
+Use this source build with the PixelForge 2.5.0 review candidate:
+
+```sh
+node helper/src.js
+```
+
+This package version is not published yet. The installed npm 2.5.0 helper uses
+protocol 6 and the candidate will ask for an update. After release, use
+`npx pixelforge-uploader@latest`.
+
+Individual Save PNG now accepts the plugin's remembered named folder through
+`x-pf-subdir-b64`. The base location still belongs to this Uploader; change it
+from the dashboard. Saves never automatically open Finder/Explorer, never
+replace existing files, and reject linked destination folders.
+
+Uploads use `POST /upload-jobs` with one validated image and an optional UUID
+`x-pf-job-id` idempotency token. It returns `{jobId}` after receipt. Poll
+`GET /upload-jobs/{id}` for `encoding`, `sending`, `retrying` (wait/reason),
+`processing`, `complete` (imageId), or `failed` (error). There are at most two
+active jobs, 64 records, and ten minutes of terminal record retention; default
+plugin batches remain sequential. Retries reconnect to retained records.
+After a restart or expiry, check Roblox before explicitly starting a new upload.
+Legacy `/upload`, `/save`, and `/batch` remain available; Both-mode save and
+upload outcomes are independent.
+
+Set `PIXELFORGE_DEBUG=1` to log dimensions, encode/POST/retry/poll/total timings,
+encoded byte count, attempt counts, and HTTP status class. These diagnostics
+exclude API keys and raw pixels. Local encoding measurements are not evidence
+of Roblox upload speed. Requests and Roblox operations remain bounded.
+
+Run `npm test --prefix helper` from the repository root. The isolated Studio QA
+helper (`node tests/studio/save-only-server.js`) never loads credentials and
+writes only to `dist/review/exports`; do not run it alongside the normal helper
+on port 34890.

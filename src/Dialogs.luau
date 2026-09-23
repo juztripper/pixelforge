@@ -358,10 +358,18 @@ local function showAbout(plugin, ui, opts: { version: string, onViewChangelog: (
 		size = 12, weight = Enum.FontWeight.SemiBold, role = "subText", autoHeight = true,
 	})
 	supportHead.LayoutOrder = 1
-	local supportBody = ui.makeLabel("Discord DM: @juztripper", supportCard.content, {
+	local supportBody = ui.makeLabel("Join the support server to report a bug. You do not need to send a friend request.", supportCard.content, {
 		size = 12, wrap = true, autoHeight = true,
 	})
 	supportBody.LayoutOrder = 2
+	local supportLink = ui.makeTextBox("https://discord.gg/qeJNEb6VjX", supportCard.content, { fullWidth = true, height = 26 })
+	supportLink.TextEditable = false
+	supportLink.LayoutOrder = 3
+	local fallback = ui.makeTextBox("juztripper@hotmail.com", supportCard.content, { fullWidth = true, height = 26 })
+	fallback.TextEditable = false
+	fallback.LayoutOrder = 5
+	local fallbackLabel = ui.makeLabel("Email support if you cannot use Discord.", supportCard.content, { size = 11, wrap = true, autoHeight = true, role = "subText" })
+	fallbackLabel.LayoutOrder = 4
 
 	-- Credits / attribution card. Flaticon's free license requires visible
 	-- attribution back to flaticon.com; this card is the one place it lives.

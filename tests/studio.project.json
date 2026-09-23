@@ -1,0 +1,16 @@
+{
+  "name": "PixelForge Review",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$className": "Workspace" },
+    "ServerStorage": {
+      "$className": "ServerStorage",
+      "PixelForgeQA": {
+        "$className": "Folder",
+        "Fixture": { "$path": "studio/Fixture.luau" },
+        "CaptureDiagnostics": { "$path": "studio/CaptureDiagnostics.luau" },
+        "Plugin": { "$path": "../src" }
+      }
+    }
+  }
+}

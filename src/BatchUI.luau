@@ -193,6 +193,8 @@ function BatchUI.create(deps)
 	local cnt = nil
 	local setStatus = nil
 	local clearCnt = nil
+	local contextPreview = nil
+	local reviewCleanup = nil
 	local flashBanner = nil
 	local fixedActions = nil
 	local setFixedActions = nil
@@ -310,49 +312,9 @@ function BatchUI.create(deps)
 		return plan
 	end
 
-	-- Preset-values twin of the editor's renderEdits: HSV -> chromatic ->
-	-- silhouette effects (gated on real transparency) -> alpha bleed, in the
-	-- exact same order so batch output matches a manual capture.
-	local function applyGrade(src, w, h, v)
-		local c3f = Presets.color3FromRGB
-		local has = v.adjustmentsEnabled ~= false
-			and (v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0)
-		local wrk = if has then CaptureMath.applyHSV(src, w, h, v.hueShift, v.saturation, v.brightness, v.contrast) else nil
-		if not wrk then wrk = buffer.create(w * h * 4); buffer.copy(wrk, 0, src, 0, w * h * 4) end
-		local needsBleed = false
-		if v.chromaticEnabled and math.abs(v.chromaticAmount or 0) > 0 then
-			wrk = CaptureMath.applyChromaticAberration(wrk, w, h, v.chromaticAmount)
-			needsBleed = true
-		end
-		local canUseSilhouette = CaptureMath.hasTransparency(src, w, h)
-		local r = math.floor((v.outlineThickness or 0) + 0.5)
-		if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
-		if canUseSilhouette and v.innerShadowEnabled and (v.innerShadowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyInnerShadow(
-				wrk, w, h,
-				v.innerShadowOffsetX or 3, v.innerShadowOffsetY or 3,
-				v.innerShadowBlur or 6, c3f(v.innerShadowColor), v.innerShadowOpacity
-			)
-		end
-		if canUseSilhouette and v.outlineEnabled and r > 0 and (v.outlineOpacity or 0) > 0 then
-			wrk = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
-			needsBleed = true
-		end
-		if canUseSilhouette and v.glowEnabled and (v.glowRadius or 0) > 0 and (v.glowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyOuterGlow(
-				wrk, w, h, v.glowRadius, c3f(v.glowColor), v.glowOpacity
-			)
-			needsBleed = true
-		end
-		if canUseSilhouette and v.shadowEnabled and (v.shadowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyDropShadow(
-				wrk, w, h,
-				v.shadowOffsetX, v.shadowOffsetY, v.shadowBlur,
-				c3f(v.shadowColor), v.shadowOpacity
-			)
-			needsBleed = true
-		end
-		return if needsBleed then CaptureMath.bleedAlpha(wrk, w, h) else wrk
+	local pipeline = require(script.Parent.EditPipeline).create(CaptureMath)
+	local function applyGrade(src, w, h, v, mask)
+		return pipeline.render(src, w, h, v, mask)
 	end
 
 	-- Stage builders share the session table; declared up front so each can
@@ -488,6 +450,8 @@ function BatchUI.create(deps)
 		end
 
 		clearCnt = function()
+			if contextPreview then contextPreview.close(); contextPreview = nil end
+			if reviewCleanup then reviewCleanup(); reviewCleanup = nil end
 			pcall(ui.closeMenus)
 			setFixedActions(0)
 			for _, c in cnt:GetChildren() do
@@ -499,6 +463,7 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: setup. Uploader banner -> target queue -> export options -> go.
 	buildSetup = function()
+		s.contextSlot = nil
 		restoreActiveStage()
 		clearCnt()
 		s.cancel = false
@@ -879,6 +844,17 @@ function BatchUI.create(deps)
 		-- Output: destination mode + Library/save folder. (The id table is no
 		-- longer optional — it always shows after an upload.)
 		local outPanel = ui.makePanel(cnt, { title = "After review", order = 3 })
+		local presetHint = ui.makeLabel("For every model at the same angle, save a preset with Auto Fit on. Batch applies that angle and fits each model separately.", expPanel.content,
+			{ size = 11, role = "subText", wrap = true, autoHeight = true })
+		local focusPreset = ui.makeButton("Choose preset", expPanel.content, { size = 11, height = 24, variant = "ghost" })
+		focusPreset.Activated:Connect(function() recipeDrop.open() end)
+		presetHint.LayoutOrder = 9
+		focusPreset.LayoutOrder = 10
+		for _, control in { presetHint, focusPreset } do
+			table.insert(simpleControls, control)
+			control.Visible = s.planMode == "Simple"
+		end
+
 		local outDrop = ui.makeDropdown(outPanel.content, {
 			label = "Save / upload",
 			options = OUTPUT_OPTS,
@@ -987,7 +963,7 @@ function BatchUI.create(deps)
 		for i = 1, visibleJobs do
 			local row = Instance.new("Frame")
 			row.BackgroundTransparency = 1
-			row.Size = UDim2.new(1, 0, 0, 22)
+			row.Size = UDim2.new(1, 0, 0, 40)
 			row.LayoutOrder = i
 			row.Parent = queuePanel.content
 			local name = ui.makeLabel(string.format("%d. %s", i, jobs[i].name), row, { size = 11 })
@@ -1082,17 +1058,19 @@ function BatchUI.create(deps)
 						} else nil,
 					}
 					viewport.setBusy(true)
-					local buf, capErr = captureTarget(target, targetOpts)
+					local buf, capErr, mask = captureTarget(target, targetOpts)
 					if not buf then error(capErr or "Capture failed.") end
 					table.insert(trace, "Capture: pixels received")
-					local graded = applyGrade(buf, job.width, job.height, v)
+					local renderStarted = os.clock()
+					local graded = applyGrade(buf, job.width, job.height, v, mask)
+					local renderMs = (os.clock() - renderStarted) * 1000
 					table.insert(trace, "Effects: final buffer rendered")
 					local presetFrameValues = WorkflowSchema.deepCopy(vModel)
 					table.insert(items, {
 						id = job.id, name = job.name, model = job.source, source = job.source,
 						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
 						presetName = job.presetName, presetValues = v, changes = job.changes,
-						width = job.width, height = job.height, buf = buffer.tostring(graded),
+						width = job.width, height = job.height, buf = buffer.tostring(graded), renderMs = renderMs,
 						ok = true, keep = true, captureStatus = "Ready",
 						frameValues = vModel, presetFrameValues = presetFrameValues,
 						trace = trace,
@@ -1331,10 +1309,12 @@ function BatchUI.create(deps)
 				} else nil,
 			}
 			viewport.setBusy(true)
-			local ok, buf, capErr = pcall(captureTarget, target, opts)
+			local ok, buf, capErr, mask = pcall(captureTarget, target, opts)
 			viewport.setBusy(false)
 			if ok and buf then
-				local graded = applyGrade(buf, item.width, item.height, v)
+				local renderStarted = os.clock()
+				local graded = applyGrade(buf, item.width, item.height, v, mask)
+				item.renderMs = (os.clock() - renderStarted) * 1000
 				item.buf = buffer.tostring(graded)
 				item.frameValues = WorkflowSchema.deepCopy(frameValues)
 				item.ok = true
@@ -1394,6 +1374,32 @@ function BatchUI.create(deps)
 		noneBtn.Size = UDim2.new(0.5, -3, 1, 0)
 		noneBtn.Position = UDim2.new(0.5, 3, 0, 0)
 
+		local selectedItem
+		local readyNames, readyItems = {}, {}
+		for _, candidate in items do
+			if candidate.ok then
+				table.insert(readyNames, tostring(#readyNames + 1) .. ". " .. candidate.name)
+				table.insert(readyItems, candidate)
+			end
+		end
+		selectedItem = readyItems[1]
+		if selectedItem then
+			ui.makeDropdown(reviewPanel.content, {
+				label = "Selected icon", options = readyNames, default = readyNames[1],
+				onChange = function(value)
+					selectedItem = readyItems[table.find(readyNames, value)]
+					if contextPreview then contextPreview.update(selectedItem) end
+				end,
+			})
+			local previewBtn = ui.makeButton("Preview in UI", reviewPanel.content, { height = 26, fullWidth = true })
+			contextPreview = require(script.Parent.ContextPreview).create({
+				ui = ui, Theme = Theme, CaptureMath = CaptureMath, parent = reviewPanel.content,
+				getSlot = function() return s.contextSlot end,
+				setSlot = function(slot) s.contextSlot = slot end,
+			})
+			previewBtn.Activated:Connect(function() contextPreview.show(selectedItem) end)
+		end
+
 		local sourceGrids = {}
 		local sourceOrder = 0
 		local function gridFor(item)
@@ -1426,8 +1432,10 @@ function BatchUI.create(deps)
 		local cardRefreshers = {}
 		local function cleanupReviewImages()
 			for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
-			if checkerImg then pcall(function() checkerImg:Destroy() end) end
+			if checkerImg then pcall(function() checkerImg:Destroy() end); checkerImg = nil end
+			table.clear(thumbImages)
 		end
+		reviewCleanup = cleanupReviewImages
 
 		for idx, it in items do
 			local card = Instance.new("TextButton")
@@ -1653,16 +1661,16 @@ function BatchUI.create(deps)
 			local item = kept[i]
 			local row = Instance.new("Frame")
 			row.BackgroundTransparency = 1
-			row.Size = UDim2.new(1, 0, 0, 22)
+			row.Size = UDim2.new(1, 0, 0, 40)
 			row.LayoutOrder = i
 			row.Parent = queuePanel.content
 			local name = ui.makeLabel(string.format("%d. %s", i, item.name), row, { size = 11 })
-			name.Size = UDim2.new(1, -108, 1, 0)
+			name.Size = UDim2.new(1, 0, 0, 18)
 			name.TextTruncate = Enum.TextTruncate.AtEnd
 			local status = ui.makeLabel("Queued", row, { size = 11, role = "dimText" })
-			status.TextXAlignment = Enum.TextXAlignment.Right
-			status.Position = UDim2.new(1, -104, 0, 0)
-			status.Size = UDim2.new(0, 104, 1, 0)
+			status.TextXAlignment = Enum.TextXAlignment.Left
+			status.Position = UDim2.fromOffset(0, 18)
+			status.Size = UDim2.new(1, 0, 0, 22)
 			publishRows[item.id] = status
 		end
 		if #kept > visibleJobs then
@@ -1748,10 +1756,23 @@ function BatchUI.create(deps)
 				-- Save and Upload are independent promises. In Both mode a disk
 				-- permission failure must never suppress a valid Roblox upload.
 				if doUpload and not it.skipUpload and not s.cancel then
+					it.uploadRecord = it.uploadRecord or {}
+					local record = it.uploadRecord
 					local uok, uid, attempts = runOperation(r, "Uploading", function()
 						return uploader.upload(it.buf, {
 							width = it.width, height = it.height,
-							name = it.name,
+							name = it.name, jobId = record.jobId, requestId = record.requestId,
+							onRequest = function(id) record.requestId = id end,
+							onJob = function(id) record.jobId = id end,
+							onResolved = function() record.jobId = nil; record.requestId = nil end,
+							onProgress = function(stage) setPublishStatus(r, stage, "linkText"); big.Text = it.name .. ": " .. stage end,
+							onMetrics = function(metrics)
+								if metrics then
+									print(string.format("[PixelForge batch timing] %dx%d render=%.0fms transfer=%.0fms encode=%.0fms post=%.0fms retry=%.0fms polling=%.0fms bytes=%d attempts=%d status=%dxx",
+										it.width, it.height, it.renderMs or 0, metrics.transferMs or 0, metrics.encodeMs or 0, metrics.postMs or 0,
+										metrics.retryMs or 0, metrics.pollMs or 0, metrics.encodedBytes or 0, metrics.attemptCount or 0, metrics.httpStatusClass or 0))
+								end
+							end,
 						})
 					end)
 					r.uploadAttempts = attempts
@@ -1762,7 +1783,8 @@ function BatchUI.create(deps)
 						r.uploadError = uid
 					end
 				end
-				r.canceled = s.cancel or r.saveError == "Canceled" or r.uploadError == "Canceled"
+				r.canceled = r.saveError == "Canceled" or r.uploadError == "Canceled"
+					or (s.cancel and ((doSave and not r.saved and not it.skipSave) or (doUpload and not r.uploaded and not it.skipUpload)))
 				r.error = if r.canceled then nil else (r.saveError or r.uploadError)
 				if r.canceled then
 					setPublishStatus(r, "Canceled", "warningText")
@@ -1986,7 +2008,7 @@ function BatchUI.create(deps)
 								table.insert(retryItems, {
 									id = it.id, name = r.name, model = it.model, source = it.source,
 									width = it.width, height = it.height, presetValues = it.presetValues,
-									changes = it.changes, buf = it.buf, ok = true, keep = true,
+									changes = it.changes, buf = it.buf, ok = true, keep = true, uploadRecord = it.uploadRecord,
 									skipSave = r.saveError == nil,
 									skipUpload = r.uploadError == nil,
 								})
@@ -2103,6 +2125,7 @@ function BatchUI.create(deps)
 	end
 
 	function handle.onClose()
+		if contextPreview then contextPreview.close() end
 		-- Closing requests a cancel; a yielded capture still finishes its
 		-- restore cycle (isRunning stays true until then).
 		s.cancel = true

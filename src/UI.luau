@@ -888,7 +888,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 
 	-- Tooltip: appears below the target by default, or above when requested;
 	-- parented to the root to escape clipping; destroyed with its owner.
-	function bound.addTooltip(target: GuiObject, text: string, placement: string?)
+	function bound.addTooltip(target: GuiObject, text: any, placement: string?)
 		local tip: TextLabel? = nil
 		local tipPadding: UIPadding? = nil
 		local hoverToken = 0
@@ -934,7 +934,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 					tipPadding = padding(tip, 8, 6)
 					corner(tip, 3)
 					themedStroke(tip, "border")
-					tip.Text = text
+					tip.Text = if type(text) == "function" then text() else text
 					tip.Parent = root
 					target.Destroying:Connect(function()
 						if tip then
@@ -943,6 +943,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 						end
 					end)
 				end
+				tip.Text = if type(text) == "function" then text() else text
 				local popupScale = relativeVisualScale(target, root)
 				tip.TextSize = 12 * popupScale
 				tip.Size = UDim2.fromOffset(220 * popupScale, 0)
@@ -993,7 +994,11 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			return
 		end
 		local popupScale = relativeVisualScale(anchor, root)
-		local width = (widthPx or 160) * popupScale
+		local rootSize = UI.getLogicalAbsoluteSize(root)
+		local width = math.min((widthPx or 160) * popupScale, math.max(32, rootSize.X - 8))
+		local keyboardRows = {}
+		local keyboardIndex = 0
+		local keyConnection, anchorConnection
 
 		local catcher = Instance.new("TextButton")
 		catcher.Text = ""
@@ -1089,6 +1094,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				end
 			end
 			if not e.disabled then
+				table.insert(keyboardRows, { button = r, action = e.onClick })
 				r.MouseEnter:Connect(function()
 					r.BackgroundTransparency = 0
 					r.BackgroundColor3 = Theme.get().selected
@@ -1096,7 +1102,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				r.MouseLeave:Connect(function()
 					r.BackgroundTransparency = 1
 				end)
-				r.MouseButton1Click:Connect(function()
+				r.Activated:Connect(function()
 					bound.closeMenus()
 					if e.onClick then
 						e.onClick()
@@ -1105,17 +1111,16 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			end
 		end
 
-		local menuH = math.min(count, 12) * rowH + 4
+		local menuH = math.min(math.min(count, 12) * rowH + 4, math.max(24, rootSize.Y - 8))
 		menu.Size = UDim2.fromOffset(width, menuH)
 
 		-- Position under the anchor. Most menus preserve the historical
 		-- right-alignment; individual callers can request centered placement.
 		local aPos = UI.getLogicalPosition(anchor, root)
 		local anchorSize = UI.getLogicalAbsoluteSize(anchor)
-		local rootSize = UI.getLogicalAbsoluteSize(root)
 		local idealX = if alignment == "center"
 			then aPos.X + (anchorSize.X - width) / 2
-			else aPos.X + anchorSize.X - width
+			else if alignment == "left" then aPos.X else aPos.X + anchorSize.X - width
 		local x = math.clamp(idealX, 4, math.max(4, rootSize.X - width - 4))
 		local y = aPos.Y + anchorSize.Y + 2
 		if y + menuH > rootSize.Y - 4 then
@@ -1125,6 +1130,9 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 
 		local scrollConnections = {}
 		local function close()
+			if keyConnection then keyConnection:Disconnect(); keyConnection = nil end
+			if anchorConnection then anchorConnection:Disconnect(); anchorConnection = nil end
+			pcall(function() if anchor.Parent then GuiService.SelectedObject = anchor end end)
 			for _, connection in scrollConnections do connection:Disconnect() end
 			table.clear(scrollConnections)
 			if catcher then
@@ -1136,15 +1144,34 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 		end
 		scrollConnections = closeOnAncestorScroll(anchor, bound.closeMenus)
 		activeMenuClose = close
-		catcher.MouseButton1Click:Connect(function()
+		catcher.Activated:Connect(function()
 			bound.closeMenus()
 		end)
-		anchor.Destroying:Connect(function()
+		anchorConnection = anchor.Destroying:Connect(function()
 			if activeMenuClose == close then
 				activeMenuClose = nil
 			end
 			close()
 		end)
+		keyConnection = UserInputService.InputBegan:Connect(function(input)
+			if input.KeyCode == Enum.KeyCode.Escape then bound.closeMenus(); return end
+			if UserInputService:GetFocusedTextBox() then return end
+			local step = if input.KeyCode == Enum.KeyCode.Down or input.KeyCode == Enum.KeyCode.Tab then 1 else if input.KeyCode == Enum.KeyCode.Up then -1 else 0
+			if step ~= 0 and #keyboardRows > 0 then
+				keyboardIndex = (keyboardIndex - 1 + step) % #keyboardRows + 1
+				for index, entry in keyboardRows do
+					entry.button.BackgroundTransparency = if index == keyboardIndex then 0 else 1
+					entry.button.BackgroundColor3 = Theme.get().selected
+				end
+				local button = keyboardRows[keyboardIndex].button
+				menu.CanvasPosition = Vector2.new(0, math.max(0, button.AbsolutePosition.Y - menu.AbsolutePosition.Y + menu.CanvasPosition.Y - menuH / 2))
+			elseif (input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.Space) and keyboardIndex > 0 then
+				local action = keyboardRows[keyboardIndex].action
+				bound.closeMenus()
+				if action then action() end
+			end
+		end)
+
 	end
 
 	-- Full Studio-native HSV picker. Roblox plugins cannot open the operating
@@ -1529,7 +1556,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				opts.onChange(v)
 			end
 		end
-		btn.MouseButton1Click:Connect(function()
+		local function open()
 			if not enabled then return end
 			local options = if typeof(opts.options) == "function" then opts.options() else opts.options
 			local entries = {}
@@ -1546,7 +1573,8 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 			local localScale = if root then relativeVisualScale(btn, root) else 1
 			local logicalWidth = UI.getLogicalAbsoluteSize(btn).X / localScale
 			bound.openMenu(btn, entries, math.max(logicalWidth, 120))
-		end)
+		end
+		btn.Activated:Connect(open)
 		setEnabled(enabled)
 		return {
 			frame = row,
@@ -1555,6 +1583,7 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 				return value
 			end,
 			button = btn,
+			open = open,
 			setEnabled = setEnabled,
 		}
 	end

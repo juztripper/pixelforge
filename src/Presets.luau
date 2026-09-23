@@ -61,6 +61,8 @@ export type PresetValues = {
 	contrast: number,           -- -1..1
 	outlineThickness: number,   -- pixels, 0..16
 	outlineEnabled: boolean,
+	outlineFollows: string,
+	effectSpace: string,
 	outlineColor: { number },   -- {R, G, B}
 	outlineOpacity: number,     -- 0..1
 	chromaticEnabled: boolean,
@@ -152,6 +154,8 @@ function Presets.fromState(name: string, state: any): Preset
 			contrast = state.contrast,
 			outlineThickness = state.outlineThickness,
 			outlineEnabled = state.outlineEnabled,
+			outlineFollows = state.outlineFollows or "Subject",
+			effectSpace = state.effectSpace or "Auto",
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
 			chromaticEnabled = state.chromaticEnabled,
@@ -249,6 +253,8 @@ function Presets.sanitize(raw: any): Preset?
 			contrast = num(v.contrast, 0),
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
+			outlineFollows = if v.outlineFollows == "Subject" then "Subject" else "Subject + glow",
+			effectSpace = if v.effectSpace == "Auto" then "Auto" else "Keep framing",
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
 			chromaticEnabled = bool(v.chromaticEnabled, false),
@@ -313,6 +319,8 @@ export type ScenePresetValues = {
 	contrast: number,
 	outlineThickness: number,
 	outlineEnabled: boolean,
+	outlineFollows: string,
+	effectSpace: string,
 	outlineColor: { number },
 	outlineOpacity: number,
 	chromaticEnabled: boolean,
@@ -359,6 +367,8 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			contrast = state.contrast,
 			outlineThickness = state.outlineThickness,
 			outlineEnabled = state.outlineEnabled,
+			outlineFollows = state.outlineFollows or "Subject",
+			effectSpace = state.effectSpace or "Auto",
 			outlineColor = rgbFromColor3(state.outlineColor),
 			outlineOpacity = state.outlineOpacity,
 			chromaticEnabled = state.chromaticEnabled,
@@ -427,6 +437,8 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 			contrast = num(v.contrast, 0),
 			outlineThickness = num(v.outlineThickness, 0),
 			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
+			outlineFollows = if v.outlineFollows == "Subject" then "Subject" else "Subject + glow",
+			effectSpace = if v.effectSpace == "Auto" then "Auto" else "Keep framing",
 			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
 			outlineOpacity = num(v.outlineOpacity, 1),
 			chromaticEnabled = bool(v.chromaticEnabled, false),
