@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.2.1"
+Changelog.VERSION = "2.5.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,19 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.5.0",
+		date = "2026-09-25",
+		changes = {
+			"Outline can now follow the subject's shape independently of its glow. Choose Subject for a shape-based outline, or Subject + glow for the previous look; existing presets keep their original choice.",
+			"Effect space: Auto makes room for outline, outer glow, and drop shadow together, so their fades can fit inside the icon. Keep framing preserves the original composition, and extreme settings explain when more room is needed.",
+			"Transparent capture now filters weak background noise separately from the subject shape and visible glow. The same effects renderer is shared by Edit, presets, Batch Export, Capture Workflows, and recapture.",
+			"Save PNG has a Save to menu for named folders, recent destinations, and base-folder setup. Your destination is remembered, duplicate names keep both files, and the saved path is shown without opening Finder or Explorer.",
+			"Batch Review adds Preview in UI: inspect an icon in a selected ImageLabel or ImageButton, or a built-in shop tile or hotbar slot. Actual size and Fit view show a static copy without changing your original GUI.",
+			"Upload shows clearer progress, retry, and recovery messages with the updated PixelForge Uploader. Batch cancellation stops future uploads while an accepted upload finishes, and Save and Upload report independent results in Both mode. Requires PixelForge Uploader 2.6.0.",
+			"Batch preset guidance explains how to reuse an angle with Auto Fit, and About includes the permanent Discord support invite and email fallback.",
+		},
+	},
 	{
 		version = "2.2.1",
 		date = "2026-09-02",
