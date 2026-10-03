@@ -3,6 +3,11 @@
 set -euo pipefail
 
 OUT="PixelForge.rbxmx"
+# `./build.sh itch` builds the itch.io edition: the same raw src/ plus
+# itch/DirectUpload.luau (CreateAssetAsync works only in locally installed
+# plugins, so the Creator Store build never contains it).
+PROJECT="default.project.json"
+if [ "${1:-}" = "itch" ]; then PROJECT="itch.project.json"; fi
 
 # Detect plugin folder + Roblox user data root per OS.
 case "$(uname -s)" in
@@ -41,7 +46,24 @@ done < <(find src -type f -name '._*' -print)
 # tool-processed plugin reads as obscured/untrustworthy code to the Creator
 # Store scanner; transparent human-readable source is what the policy asks for.
 # src/ is kept free of risky API/domain literals in both code AND comments.)
-rojo build default.project.json -o "$OUT"
+echo "Project: $PROJECT"
+rojo build "$PROJECT" -o "$OUT"
+
+# Store-safety gate: refuse to install a Creator Store build that contains an
+# API/pattern the store scanner has disabled PixelForge for (see AGENTS.md).
+if [ "$PROJECT" = "default.project.json" ]; then
+    FORBIDDEN='loadstring|InsertService|LoadAsset|CreateEditableMesh|CreateMeshPart|getfenv|setfenv|LinkedSource|CreateAssetAsync|PromptCreateAsset'
+    if grep -Eq "$FORBIDDEN" "$OUT"; then
+        echo "STORE SAFETY: forbidden API text found in $OUT:" >&2
+        grep -Eo "$FORBIDDEN" "$OUT" | sort | uniq -c >&2
+        exit 1
+    fi
+    if grep -Eo 'https?://[^"< ]+' "$OUT" | grep -Ev '^http://localhost|^https://www\.flaticon\.com' | grep -q .; then
+        echo "STORE SAFETY: a non-localhost URL is in $OUT." >&2
+        exit 1
+    fi
+    echo "Store safety check passed."
+fi
 
 mkdir -p "$PLUGIN_DIR"
 cp "$OUT" "$PLUGIN_DIR/$OUT"

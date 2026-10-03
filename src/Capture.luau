@@ -17,6 +17,7 @@ local RunService = game:GetService("RunService")
 local Presets = require(script.Parent.Presets)
 local CaptureAppearance = require(script.Parent.CaptureAppearance)
 local StudioLight = require(script.Parent.StudioLight)
+local EffectsPipeline = require(script.Parent.EffectsPipeline)
 
 local Capture = {}
 
@@ -841,6 +842,10 @@ function Capture.create(deps)
 	--         particleMode? = "As authored" | "Hidden" | "Upright sprites",
 	--         studioLightEnabled?, studioLightAzimuth?, studioLightElevation?,
 	--         studioLightStrength?, studioFillStrength?, studioLightShadows?,
+	--         keepGlow? (opt-in graded Bloom/Neon glow as alpha),
+	--         fitToSilhouette?, fitPadding? (Auto Fit: refine the crop to the
+	--         real alpha silhouette; the third return value's `silhouette`
+	--         reports the correction so the caller can match the camera),
 	--         cropRect? = {cx, cy, w, h} } — cropRect is the HUD capture frame in
 	-- NORMALIZED viewport fractions (IgnoreGuiInset=false space). Fractions are
 	-- scale-free, so they map straight onto the screenshot even when the OS
@@ -906,6 +911,7 @@ function Capture.create(deps)
 		local fog: FogBackground? = nil
 		local retroRestore: (() -> ())? = nil
 		local capturedBuf: buffer? = nil
+		local silhouetteInfo: any? = nil
 		local geomSnap: GeometrySnapshot? = nil
 		local subjectVisualSnap: GeometrySnapshot? = nil
 		local cropPlan: CropReadPlan? = nil
@@ -1117,7 +1123,8 @@ function Capture.create(deps)
 					region.readSize.X,
 					region.readSize.Y,
 					gradedBackgroundBuf,
-					gradedBuf
+					gradedBuf,
+					opts.keepGlow == true
 				)
 				-- The white/black pair and clean plate are no longer needed after
 				-- compositing. Drop their references before allocating the requested
@@ -1126,7 +1133,24 @@ function Capture.create(deps)
 				blackBuf = nil
 				gradedBackgroundBuf = nil
 				task.wait()
-				capturedBuf = cropToIcon(combined, region)
+				-- Auto Fit only: tighten/centre on the real silhouette (see
+				-- CaptureMath.silhouetteCrop). Manual framing stays WYSIWYG.
+				local fit = if opts.fitToSilhouette
+					then CaptureMath.silhouetteCrop(
+						combined, region.readSize.X, region.readSize.Y,
+						region.cropX, region.cropY, region.cropW, region.cropH,
+						iconWidth, iconHeight, (tonumber(opts.fitPadding) or 0) / 100
+					)
+					else nil
+				if fit then
+					silhouetteInfo = { dx = fit.dx, dy = fit.dy, zoom = fit.zoom, limited = fit.limited }
+					capturedBuf = CaptureMath.resizeAndCrop(
+						combined, region.readSize.X, region.readSize.Y,
+						fit.x, fit.y, fit.w, fit.h, iconWidth, iconHeight, true
+					)
+				else
+					capturedBuf = cropToIcon(combined, region)
+				end
 				-- `combined` aliases gradedBuf. Release both ROI references before the
 				-- distance transform allocates its seed/score work buffers.
 				combined = nil
@@ -1146,7 +1170,7 @@ function Capture.create(deps)
 		if not capturedBuf then
 			return nil, "no pixel buffer produced"
 		end
-		return capturedBuf, nil
+		return capturedBuf, nil, { silhouette = silhouetteInfo }
 	end
 
 	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a fog
@@ -1190,7 +1214,8 @@ function Capture.create(deps)
 		state.iconWidth = clampOutputDimension(state.iconWidth)
 		state.iconHeight = clampOutputDimension(state.iconHeight)
 
-		local capturedBuf, err = captureTarget((model :: any), {
+		local keepGlow = not sceneMode and state.keepGlow == true
+		local captureOpts = {
 			sceneMode = sceneMode,
 			iconWidth = state.iconWidth,
 			iconHeight = state.iconHeight,
@@ -1207,7 +1232,29 @@ function Capture.create(deps)
 			studioLightStrength = state.studioLightStrength,
 			studioFillStrength = state.studioFillStrength,
 			studioLightShadows = state.studioLightShadows,
-		})
+			keepGlow = keepGlow,
+			fitToSilhouette = not sceneMode and state.framingMode == "Auto",
+			fitPadding = state.fitPadding,
+		}
+		local capturedBuf, err, info = captureTarget((model :: any), captureOpts)
+
+		-- Silhouette Fit: teach the live camera what the capture measured so the
+		-- viewport frame matches the icon. When the refinement had to stop short
+		-- to avoid upscaling, re-shoot once from the corrected camera so the
+		-- tight framing is captured at full sharpness.
+		local silhouette = info and info.silhouette
+		if capturedBuf and silhouette and deps.onSilhouetteFit then
+			local moved = deps.onSilhouetteFit(model, silhouette)
+			if moved and silhouette.limited then
+				task.wait(0.05)
+				local retryBuf, _, retryInfo = captureTarget((model :: any), captureOpts)
+				if retryBuf then
+					capturedBuf = retryBuf
+					local again = retryInfo and retryInfo.silhouette
+					if again then deps.onSilhouetteFit(model, again) end
+				end
+			end
+		end
 
 		captureButton.AutoButtonColor = true
 		captureButton.Text = "Capture now"
@@ -1224,6 +1271,7 @@ function Capture.create(deps)
 		state.capturedHasTransparency = CaptureMath.hasTransparency(
 			capturedBuf, state.iconWidth, state.iconHeight
 		)
+		state.capturedKeptGlow = keepGlow
 
 		-- EditableImage display surfaces are capped independently of the exact
 		-- export buffer. A 4K capture stays immutable in originalBuffer/session;
@@ -1280,19 +1328,23 @@ function Capture.create(deps)
 			return
 		end
 
-		previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
+		-- Through swapImage so every consumer of the live surface (dock preview,
+		-- bound game UI) moves to the new shot together.
+		if editor.swapImage then
+			editor.swapImage(state.fullEditableImage)
+		else
+			previewImage.ImageContent = Content.fromObject(state.fullEditableImage)
+		end
 		if editor.refreshPreviewDisplay then editor.refreshPreviewDisplay() end
 
 		editor.section.Visible = true
-		local hasEdits = state.hueShift ~= 0 or state.saturation ~= 0
-			or state.brightness ~= 0 or state.contrast ~= 0
-			or state.outlineThickness > 0
-			or state.chromaticEnabled
-			or state.glowEnabled
-			or state.shadowEnabled
-		if hasEdits then
+		if EffectsPipeline.hasEffects(state, state.capturedHasTransparency) then
 			editor.applyEdits()
-			previewImage.ImageContent = Content.fromObject(state.previewEditableImage)
+			if editor.swapImage then
+				editor.swapImage(state.previewEditableImage)
+			else
+				previewImage.ImageContent = Content.fromObject(state.previewEditableImage)
+			end
 			editor.scheduleFullResRender()
 		end
 

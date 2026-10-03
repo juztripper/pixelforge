@@ -8,6 +8,7 @@
 -- (the UI module or a UI.bind result — dialogs only use unbound components).
 
 local Theme = require(script.Parent.Theme)
+local Uploader = require(script.Parent.Uploader)
 
 local Dialogs = {}
 
@@ -45,9 +46,9 @@ local function openDialogGui(plugin, id: string, info): DockWidgetPluginGui
 end
 
 -- Terminal command that runs the PixelForge Uploader (published to npm;
--- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
--- if you publish under a different npm name. The server's source is in helper/.
-local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
+-- needs Node.js). Shown in the helper dialog for the user to copy. Defined
+-- once in Uploader.luau (RUN_COMMAND). The server's source is in helper/
+local HELPER_RUN_COMMAND = Uploader.RUN_COMMAND
 
 -- Shared dialog shell: floating widget pinned to content size (min == initial
 -- is the closest thing to a resize lock the API offers), themed root frame
@@ -422,7 +423,7 @@ local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStat
 
 	local intro = ui.makeLabel(
 		"Uploading to Roblox and saving icons as PNG files both use a small free tool you run on your own computer with one command. (Capturing and editing don't need it.)"
-			.. "\n\n1. Install Node.js from nodejs.org (one-time)."
+			.. "\n\n1. Install Node.js (LTS) from nodejs.org (one-time), then reopen your terminal."
 			.. "\n2. Open Terminal (Mac) or Command Prompt (Windows), paste the command below, and press Enter."
 			.. "\n3. Choose upload setup, or skip it for Save-only mode with no API key."
 			.. "\n4. Keep that window open, then use Save PNG or Upload to Roblox."
@@ -504,11 +505,185 @@ local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStat
 	closeBtn.MouseButton1Click:Connect(function()
 		w.Enabled = false
 	end)
+	local helpBtn = ui.makeButton("Trouble?", row, { size = 12, width = 90, height = 32 })
+	helpBtn.LayoutOrder = 0
+	helpBtn.MouseButton1Click:Connect(function()
+		Dialogs.showHelp(plugin, ui, {
+			getStatus = opts.getStatus,
+			onConfigureUpload = function() showHelperApp(plugin, ui, opts) end,
+		})
+	end)
 
 	-- Defer the first ping so the dialog appears instantly.
 	task.defer(refreshStatus)
 end
 
+-- Help & quick fixes: the answers to every support question that has the same
+-- fix each time, plus "Run checks", which diagnoses the Uploader connection
+-- (the most common real problem: other plugins starving Studio's shared HTTP
+-- budget). Plain words, symptom first, so users can find their case quickly.
+local QUICK_FIXES = {
+	{
+		"\"npx is not recognized\" (Windows) or \"command not found: npx\" (Mac)",
+		"Node.js isn't installed yet. Install the LTS version from nodejs.org, then CLOSE and reopen Command Prompt / Terminal and run the command again. Type node -v to confirm it's installed.",
+	},
+	{
+		"The Uploader says it's running, but PixelForge can't reach it, or Batch Export is slow / items fail",
+		"Studio shares one HTTP connection budget between ALL your plugins. AI/MCP bridge plugins and other tools that talk to the internet can use it up. Disable them while you export (Plugins > Manage Plugins), start the Uploader first, then Studio. Use Run checks below to confirm.",
+	},
+	{
+		"\"Studio refused the request\"",
+		"Studio asks once whether PixelForge may talk to localhost. If you clicked Deny, open Plugins > Manage Plugins > PixelForge and allow HTTP access to localhost, then try again.",
+	},
+	{
+		"\"API key rejected\" (401/403)",
+		"Your Open Cloud key needs the asset:write permission for the SAME creator you chose (your user or your group), and its IP restriction must allow your IP (0.0.0.0/0 allows any). Fix the key on create.roblox.com, then change it from the Uploader window menu.",
+	},
+	{
+		"\"PixelForge and the Uploader versions don't match\"",
+		"Close the Uploader window and run: " .. Uploader.UPDATE_COMMAND,
+	},
+	{
+		"A round camera widget appears in the corner of my icon",
+		"That's Studio's View Selector. Turn it off in the View tab > View Selector. (Plugins can't hide it.)",
+	},
+	{
+		"Ground or terrain shows up in my icon",
+		"Terrain can't be made invisible by any tool. Move the model above or away from the terrain, or frame it so terrain isn't behind it.",
+	},
+	{
+		"A white glow/halo or grain around my icon",
+		"Fixed in 2.5: captures now use a clean edge by default. If you WANT Neon/Bloom glow kept, turn on Keep glow & bloom in the capture bar's ⚙ menu.",
+	},
+	{
+		"Outline, glow or shadow is cut off at the edge",
+		"Turn on Keep effects inside the image (Effects). PixelForge then shrinks the icon just enough for the effect to fade out.",
+	},
+	{
+		"Capture doesn't work while I'm playtesting",
+		"Roblox blocks screen reading during play. Stop the playtest, drag a copy of the model into Workspace, and capture in the editor.",
+	},
+	{
+		"Where are my saved PNGs?",
+		"In the Uploader's save folder (shown in the Uploader window; press o there to open it). Set a subfolder per project in PixelForge Studio > Name & save folder.",
+	},
+	{
+		"A new upload shows blank in the Library",
+		"Roblox is still moderating it. It appears after a few minutes; the asset ID already works.",
+	},
+}
+
+local function showHelp(plugin, ui, opts: { getStatus: (() -> any)?, onConfigureUpload: (() -> ())? }?)
+	opts = opts or {}
+	local w, bg = dialogShell(plugin, ui, widgetId("PixelForgeHelp"), "PixelForge - Help & quick fixes", 560, 560, 10)
+
+	local title = ui.makeLabel("Help & quick fixes", bg, { size = 16, weight = Enum.FontWeight.Bold, autoHeight = true })
+	title.LayoutOrder = 1
+
+	-- Diagnostics card.
+	local checkCard = ui.makePanel(bg, { pad = 12, gap = 6, order = 2 })
+	local checkIntro = ui.makeLabel(
+		"Run checks tests the Uploader connection five times and checks your Studio settings.",
+		checkCard.content, { size = 12, role = "subText", wrap = true, autoHeight = true }
+	)
+	checkIntro.LayoutOrder = 1
+	local results = ui.makeLabel("", checkCard.content, { size = 12, wrap = true, autoHeight = true })
+	results.LayoutOrder = 3
+	results.TextYAlignment = Enum.TextYAlignment.Top
+	local checkRow = Instance.new("Frame")
+	checkRow.BackgroundTransparency = 1
+	checkRow.Size = UDim2.new(1, 0, 0, 28)
+	checkRow.LayoutOrder = 2
+	checkRow.Parent = checkCard.content
+	local runBtn = ui.makeButton("Run checks", checkRow, { variant = "primary", size = 12, width = 130, height = 28 })
+	local uploaderBtn = ui.makeButton("Uploader setup", checkRow, { size = 12, width = 130, height = 28 })
+	uploaderBtn.Position = UDim2.new(0, 138, 0, 0)
+	uploaderBtn.MouseButton1Click:Connect(function()
+		if opts.onConfigureUpload then opts.onConfigureUpload() end
+	end)
+
+	local running = false
+	runBtn.MouseButton1Click:Connect(function()
+		if running or not opts.getStatus then return end
+		running = true
+		results.Text = "Checking…"
+		task.spawn(function()
+			local lines = {}
+			local okCount, worst, last = 0, 0, nil
+			for _ = 1, 5 do
+				local okCall, status = pcall(opts.getStatus)
+				if okCall and type(status) == "table" then
+					last = status
+					if status.running then
+						okCount += 1
+						worst = math.max(worst, tonumber(status.latencyMs) or 0)
+					end
+				end
+				task.wait(0.15)
+			end
+			if okCount == 5 then
+				table.insert(lines, string.format("✓ Uploader reachable 5/5 (slowest reply %d ms).", worst))
+				if worst > 750 then
+					table.insert(lines, "! Replies are slow. Another plugin is probably busy with HTTP; disable it while exporting.")
+				end
+			elseif okCount > 0 then
+				table.insert(lines, string.format("! Uploader reachable only %d/5 times. Another plugin is likely using Studio's HTTP budget: disable AI/MCP or other HTTP plugins while exporting.", okCount))
+			else
+				table.insert(lines, "✗ Uploader not reachable. " .. tostring(last and last.error or ("Start it with " .. HELPER_RUN_COMMAND .. ", then run checks again.")))
+			end
+			if last and last.running then
+				table.insert(lines, if last.configured
+					then "✓ Uploading to Roblox is set up."
+					else "• Save-only mode (no API key). Saving PNGs works; set up uploading from the Uploader menu.")
+				if not (last.features and last.features["batch-v2"]) then
+					table.insert(lines, "• You are running the old Uploader package. Close it and run " .. Uploader.UPDATE_COMMAND .. " for faster, more reliable uploads and Batch Export.")
+				end
+			end
+			if game:GetService("RunService"):IsRunning() then
+				table.insert(lines, "! A playtest is running. Stop it to capture.")
+			end
+			local okGui, showDev = pcall(function() return game:GetService("StarterGui").ShowDevelopmentGui end)
+			if okGui and showDev == false then
+				table.insert(lines, "• StarterGui.ShowDevelopmentGui is off, so Preview in my UI won't be visible.")
+			end
+			results.Text = table.concat(lines, "\n")
+			running = false
+		end)
+	end)
+
+	-- Scrolling quick-fix list.
+	local list = Instance.new("ScrollingFrame")
+	list.BackgroundTransparency = 1
+	list.BorderSizePixel = 0
+	list.Size = UDim2.new(1, 0, 1, -230)
+	list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	list.CanvasSize = UDim2.new()
+	list.ScrollBarThickness = 6
+	list.LayoutOrder = 3
+	list.Parent = bg
+	ui.vlist(list, 8)
+	for index, fix in QUICK_FIXES do
+		local card = ui.makePanel(list, { pad = 10, gap = 3, order = index })
+		local head = ui.makeLabel(fix[1], card.content, {
+			size = 12, weight = Enum.FontWeight.SemiBold, wrap = true, autoHeight = true,
+		})
+		head.LayoutOrder = 1
+		local body = ui.makeLabel(fix[2], card.content, { size = 12, role = "subText", wrap = true, autoHeight = true })
+		body.LayoutOrder = 2
+	end
+
+	local footer = ui.makeLabel("Still stuck? Discord DM @juztripper with a screenshot of the Run checks result.", bg, {
+		size = 11, role = "dimText", wrap = true, autoHeight = true,
+	})
+	footer.LayoutOrder = 4
+	local row = buttonRow(ui, bg, 5, Enum.HorizontalAlignment.Right)
+	local closeBtn = ui.makeButton("Close", row, { variant = "primary", size = 12, width = 90, height = 32 })
+	closeBtn.MouseButton1Click:Connect(function()
+		w.Enabled = false
+	end)
+end
+
+Dialogs.showHelp = showHelp
 Dialogs.showCaptureWarning = showCaptureWarning
 Dialogs.showPlaytestCapture = showPlaytestCapture
 Dialogs.showWelcome = showWelcome

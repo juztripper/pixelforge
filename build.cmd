@@ -3,6 +3,11 @@ REM Build PixelForge.rbxmx and copy it into the Studio plugins folder.
 
 setlocal
 set OUT=PixelForge.rbxmx
+REM "build.cmd itch" builds the itch.io edition: the same raw src\ plus
+REM itch\DirectUpload.luau (CreateAssetAsync works only in locally installed
+REM plugins, so the Creator Store build never contains it).
+set PROJECT=default.project.json
+if /i "%~1"=="itch" set PROJECT=itch.project.json
 set PLUGIN_DIR=%LOCALAPPDATA%\Roblox\Plugins
 set ROBLOX_USER_ROOT=%LOCALAPPDATA%\Roblox
 
@@ -10,10 +15,22 @@ echo Building %OUT%...
 REM Ship src\ directly: human-readable, fully commented Luau, no tooling
 REM processing (a comment-free, processed plugin reads as obscured code to the
 REM Creator Store scanner). src\ is kept free of risky API/domain literals.
-rojo build default.project.json -o %OUT%
+echo Project: %PROJECT%
+rojo build %PROJECT% -o %OUT%
 if errorlevel 1 (
     echo Build failed.
     exit /b 1
+)
+
+REM Store-safety gate: refuse to install a Creator Store build that contains an
+REM API the store scanner has disabled PixelForge for (see AGENTS.md).
+if /i "%PROJECT%"=="default.project.json" (
+    findstr /C:"loadstring" /C:"InsertService" /C:"LoadAsset" /C:"CreateEditableMesh" /C:"CreateMeshPart" /C:"getfenv" /C:"setfenv" /C:"LinkedSource" /C:"CreateAssetAsync" /C:"PromptCreateAsset" %OUT% >nul
+    if not errorlevel 1 (
+        echo STORE SAFETY: forbidden API text found in %OUT%. Not installing.
+        exit /b 1
+    )
+    echo Store safety check passed.
 )
 
 if not exist "%PLUGIN_DIR%" mkdir "%PLUGIN_DIR%"

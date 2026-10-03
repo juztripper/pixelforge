@@ -1,0 +1,105 @@
+--[[
+PIXELFORGE 2.5.0 · TEST LAB
+===========================
+Every station in Workspace has a sign. The lighting is deliberately "hostile"
+(Future lighting + Bloom + SunRays + Atmosphere + ColorCorrection): it is what
+caused the halo / grain / Neon reports, so if icons are clean here they are
+clean everywhere.
+
+SETUP (once)
+  [ ] Plugins > Manage Plugins: disable the Creator Store copy of PixelForge.
+  [ ] Start the Uploader from the repo (VS Code's Node):
+        $env:ELECTRON_RUN_AS_NODE=1; & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" helper\src.js
+  [ ] Click the PixelForge Capture button. "What's new in 2.5.0" should show once.
+
+1 · BLOOM HALO  (1_WhiteBike_Bloom)
+  [ ] Capture (Keep glow & bloom OFF, default): no white halo around the bike.
+  [ ] ⚙ > Keep glow & bloom ON, capture: soft glow only right around the bike.
+  [ ] Preview backdrop Dark / Light: edges clean on both.
+
+2 · NEON OUTLINE  (2_NeonPet)
+  [ ] Capture, Effects > Outline ON: outline hugs the dark body, not a glow cloud.
+  [ ] With Keep glow ON: glow visible, outline still hugs the body.
+
+3 · GRAIN  (3_CardboardBox)
+  [ ] Capture, preview on Dark: background 100% clean (no speckles).
+
+4 · SILHOUETTE FIT  (4_Rifle_SilhouetteFit)
+  [ ] Auto Fit ON, ⚙ Roll 35: capture -> icon centred & tight, viewport snaps to match.
+  [ ] Capture again unchanged: same framing, faster.
+  [ ] Fit padding 10%: margin appears, still centred.
+  [ ] Size 1024 with a small frame: one automatic re-shoot, result sharp.
+  [ ] Auto Fit OFF: result exactly matches the frame (nothing moves).
+
+5 · VFX  (5_Torch_VFX)
+  [ ] Particles As authored / Hidden behave; Keep glow ON keeps fire glow soft.
+
+STYLES  (any captured shot)
+  [ ] Effects > Style: each style shows only its own controls; preview live.
+  [ ] Sketch: Detail / Line width; Keep model colors OFF = paper look.
+  [ ] Pixel art: hard edges, Pixel size works. Halftone: Dot color only when
+      Use model colors is OFF.
+  [ ] Save PNG matches the preview. Save preset with a style, apply elsewhere.
+
+KEEP EFFECTS INSIDE  (any shot framed edge to edge)
+  [ ] Outline 12 + Glow 24 + Drop shadow: nothing clips; toggle OFF = clips.
+
+PREVIEW IN MY UI  (StarterGui > GameHUD)
+  [ ] Select Hotbar > Slot1 > Icon, Studio dock > Preview in my UI: icon in the
+      hotbar; sliders update it live; switching filmstrip shots changes it.
+  [ ] Select the whole Shop > Items frame: binds the 12 ItemIcons (NOT the faint
+      CardBackground), in reading order.
+  [ ] Stop / close capture / Start over: the PixelForge logo placeholder returns.
+  [ ] Bind, save place, close & reopen Studio: placeholders restored.
+
+6 · BATCH EXPORT  (select the 6_BatchQueue folder)
+  [ ] Preset with Auto Fit + Outline, capture all 12.
+  [ ] Review: thumbnails keep aspect + effects. Select Shop > Items, Preview in
+      my UI: kept icons fill cards in order; skipping a card shifts them.
+  [ ] An icon's ⚙: live result, change Style, Use preset effects, Apply to all
+      icons, Back -> all thumbnails updated. Reframe + Recapture keeps effects.
+  [ ] Export "Both": rows finish in groups of 3; Uploader shows "· 2.1s" timings;
+      ID table + Library folder correct; PNGs in a subfolder named after export.
+  [ ] Cancel mid-export: finished rows stay Complete.
+  [ ] With an AI/MCP plugin enabled: export still succeeds.
+
+7 · EDGE CASES  (select 7_EdgeCases)
+  [ ] Batch both: the very long name exports (shortened), tiny gem stays sharp.
+
+HELP / UPLOADER / SAVE FOLDER
+  [ ] Studio dock ⋯ > Help & quick fixes > Run checks: 5/5 reachable; close the
+      Uploader and re-run: "not reachable".
+  [ ] Upload settings dialog > Trouble? opens Help; its Uploader setup button works.
+  [ ] Name & save folder = "Weapons", Save PNG -> lands in <save folder>\Weapons;
+      restart Studio, still remembered.
+
+EDIT MODE  (new after first test round)
+  [ ] Capture something: PixelForge Studio opens and the capture frame/dim
+      disappears; the viewport and GameHUD are fully visible.
+  [ ] Studio header "Capture" (or the toolbar button) -> dock closes, capture
+      frame returns with the same framing. Closing the dock with X does the same.
+  [ ] Pick UI elements in Explorer while editing, go back to capture: framing
+      of the model is restored, no unwanted refit.
+
+BATCH KEEPS ITS WORK  (new after first test round)
+  [ ] In Batch review, Preview in my UI on the shop, then close Batch Export:
+      shop placeholders come back immediately.
+  [ ] Reopen Batch Export: same review, same keep/skip + per-icon effects.
+  [ ] Close while an icon's ⚙ Adjust is open: reopen shows the review, no
+      leftover clone/camera in the viewport.
+  [ ] Close after exporting, reopen: the Done report + ID table are still there;
+      "New export" starts fresh.
+
+REGRESSION SWEEP
+  [ ] Whole view capture  [ ] 4K capture  [ ] Workflow batch (variants)
+  [ ] Library drag & drop  [ ] Light theme  [ ] UI scale 125% / 150%
+
+ITCH EDITION (Direct upload) — last
+  [ ] File > Beta Features > "CreateAssetAsync Luau API" ON, close Studio.
+  [ ] Copy dist\test\PixelForge-itch.rbxmx over Plugins\PixelForge.rbxmx.
+  [ ] Uploader CLOSED: dock pill "Direct upload"; Upload returns a working Image
+      ID; Batch "Upload to Roblox" ~1 icon/sec; Save PNG still asks for Uploader.
+  [ ] Beta OFF: clear "turn on the beta" message.
+]]
+
+return nil

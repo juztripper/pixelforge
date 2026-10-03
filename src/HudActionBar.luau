@@ -171,7 +171,7 @@ function HudActionBar.build(ctx)
 	end)
 	ui.addTooltip(
 		autoFitBtn,
-		"Keeps every model corner inside the capture frame after model, frame, FOV, view, pivot, pose, preset, or viewport changes. Pan or zoom switches Auto Fit off.",
+		"Keeps the whole model framed after model, frame, FOV, view, pivot, pose, preset, or viewport changes. Each capture then tightens and centres on the real silhouette (any roll angle). Pan or zoom switches Auto Fit off.",
 		"above"
 	)
 
@@ -561,6 +561,22 @@ function HudActionBar.build(ctx)
 		})
 		controls.studioLightShadows.frame.LayoutOrder = 37
 
+		-- Off by default: the clean geometric edge is what icons want. On keeps
+		-- Neon/Bloom glow as soft alpha (outline still hugs the solid model).
+		controls.keepGlow = ui.makeCheckbox(flyout, {
+			label = "Keep glow & bloom",
+			default = state.keepGlow == true,
+			onChange = function(v)
+				state.keepGlow = v == true
+			end,
+		})
+		controls.keepGlow.frame.LayoutOrder = 38
+		ui.addTooltip(
+			controls.keepGlow.frame,
+			"Keeps the soft glow around Neon parts and Bloom as semi-transparent pixels. Leave off for clean, crisp icon edges.",
+			"right"
+		)
+
 		local interfaceTitle = ui.makeLabel("Interface", flyout, {
 			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
 		})
@@ -692,6 +708,7 @@ function HudActionBar.build(ctx)
 		controls.poseTime.frame.Visible = pose ~= nil and pose.isActive()
 		if pose and pose.isActive() then controls.poseTime.setValue(pose.time() * 100) end
 		controls.particleMode.setValue(state.particleMode or "As authored")
+		controls.keepGlow.setValue(state.keepGlow == true)
 		controls.studioLightEnabled.setValue(state.studioLightEnabled == true)
 		for key, slider in controls.studioLight do
 			slider.setValue(state[key])

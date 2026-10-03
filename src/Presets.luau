@@ -81,6 +81,15 @@ export type PresetValues = {
 	innerShadowBlur: number,
 	innerShadowColor: { number },
 	innerShadowOpacity: number,
+	keepGlow: boolean,          -- capture: keep graded Bloom/Neon glow as alpha (opt-in)
+	reserveEffectSpace: boolean,
+	styleMode: string,          -- one of Presets.STYLE_MODES
+	styleColorA: { number },
+	styleColorB: { number },
+	styleAmount: number,
+	styleSize: number,
+	styleDetail: number,
+	styleKeepColors: boolean,
 }
 
 export type Preset = {
@@ -115,8 +124,118 @@ local function sanitizeCrop(raw: any): { number }?
 	}
 end
 
+-- =====================================================================
+-- Post-capture effect fields, shared by model presets, scene presets, Session
+-- shots and Batch. ONE table drives copy-from-state and sanitising so the four
+-- serializers can never drift (they used to repeat this list by hand).
+--   kind "num"  : number, optional clamp, default
+--   kind "bool" : boolean default ("outlineEnabled" derives from thickness)
+--   kind "rgb"  : Color3 in state, {R, G, B} on disk
+--   kind "enum" : string from `options`
+-- =====================================================================
+local STYLE_MODES = { "Original", "Silhouette", "Sketch", "Cel shade", "Pixel art", "Halftone", "Duotone" }
+Presets.STYLE_MODES = STYLE_MODES
+
+Presets.EFFECT_FIELDS = {
+	{ key = "adjustmentsEnabled", kind = "bool", default = false },
+	{ key = "hueShift", kind = "num", default = 0 },
+	{ key = "saturation", kind = "num", default = 0 },
+	{ key = "brightness", kind = "num", default = 0 },
+	{ key = "contrast", kind = "num", default = 0 },
+	{ key = "outlineThickness", kind = "num", default = 4 }, -- visible the moment Outline is switched on
+	{ key = "outlineEnabled", kind = "bool", default = false, fromThickness = true },
+	{ key = "outlineColor", kind = "rgb", default = { 0, 0, 0 } },
+	{ key = "outlineOpacity", kind = "num", default = 1 },
+	{ key = "chromaticEnabled", kind = "bool", default = false },
+	{ key = "chromaticAmount", kind = "num", default = 2 },
+	{ key = "glowEnabled", kind = "bool", default = false },
+	{ key = "glowRadius", kind = "num", default = 8 },
+	{ key = "glowColor", kind = "rgb", default = { 110 / 255, 175 / 255, 1 } },
+	{ key = "glowOpacity", kind = "num", default = 0.75 },
+	{ key = "shadowEnabled", kind = "bool", default = false },
+	{ key = "shadowOffsetX", kind = "num", default = 4 },
+	{ key = "shadowOffsetY", kind = "num", default = 6 },
+	{ key = "shadowBlur", kind = "num", default = 8 },
+	{ key = "shadowColor", kind = "rgb", default = { 0, 0, 0 } },
+	{ key = "shadowOpacity", kind = "num", default = 0.55 },
+	{ key = "innerShadowEnabled", kind = "bool", default = false },
+	{ key = "innerShadowOffsetX", kind = "num", default = 3 },
+	{ key = "innerShadowOffsetY", kind = "num", default = 3 },
+	{ key = "innerShadowBlur", kind = "num", default = 6 },
+	{ key = "innerShadowColor", kind = "rgb", default = { 0, 0, 0 } },
+	{ key = "innerShadowOpacity", kind = "num", default = 0.35 },
+	-- 2.5.0: effects never clip at the canvas edge (content shrinks only as
+	-- much as the active effects need). On by default; a no-op with no effects.
+	{ key = "reserveEffectSpace", kind = "bool", default = true },
+	-- 2.5.0 Stylize (see Stylize.luau for how each mode reads these).
+	{ key = "styleMode", kind = "enum", default = "Original", options = STYLE_MODES },
+	{ key = "styleColorA", kind = "rgb", default = { 0, 0, 0 } },
+	{ key = "styleColorB", kind = "rgb", default = { 1, 1, 1 } },
+	{ key = "styleAmount", kind = "num", default = 0.75, min = 0, max = 1 },
+	{ key = "styleSize", kind = "num", default = 2, min = 1, max = 32 },
+	{ key = "styleDetail", kind = "num", default = 0.6, min = 0, max = 1 },
+	{ key = "styleKeepColors", kind = "bool", default = true },
+}
+
+-- State (Color3) -> disk primitives for every effect field.
+local function writeEffectsFromState(out: any, state: any)
+	for _, f in Presets.EFFECT_FIELDS do
+		local value = state[f.key]
+		if f.kind == "rgb" then
+			out[f.key] = if typeof(value) == "Color3" then rgbFromColor3(value) else f.default
+		else
+			out[f.key] = value
+		end
+	end
+end
+
+-- Untrusted disk table -> clean primitives (defaults for anything missing).
+local function writeSanitizedEffects(out: any, v: any)
+	for _, f in Presets.EFFECT_FIELDS do
+		local x = v[f.key]
+		if f.kind == "num" then
+			local n = if type(x) == "number" and x == x then x else f.default
+			if f.min then n = math.clamp(n, f.min, f.max) end
+			out[f.key] = n
+		elseif f.kind == "bool" then
+			local default = f.default
+			if f.fromThickness then
+				default = type(v.outlineThickness) == "number" and v.outlineThickness > 0
+			end
+			out[f.key] = if type(x) == "boolean" then x else default
+		elseif f.kind == "rgb" then
+			out[f.key] = if isRGB(x) then { x[1], x[2], x[3] } else { f.default[1], f.default[2], f.default[3] }
+		elseif f.kind == "enum" then
+			out[f.key] = if type(x) == "string" and table.find(f.options, x) then x else f.default
+		end
+	end
+end
+
+-- Disk/preset value -> state value (Color3 for colours) for one field spec.
+function Presets.effectStateValue(field: any, value: any): any
+	if field.kind == "rgb" then
+		return if isRGB(value) then Color3.new(value[1], value[2], value[3])
+			else Color3.new(field.default[1], field.default[2], field.default[3])
+	end
+	return value
+end
+
+-- Sanitized preset values -> live state, for every effect field.
+function Presets.applyEffectsToState(state: any, v: any)
+	for _, f in Presets.EFFECT_FIELDS do
+		state[f.key] = Presets.effectStateValue(f, v[f.key])
+	end
+end
+
+-- Default effect state (fresh plugin load and Start over).
+function Presets.resetEffects(state: any)
+	for _, f in Presets.EFFECT_FIELDS do
+		state[f.key] = Presets.effectStateValue(f, f.default)
+	end
+end
+
 function Presets.fromState(name: string, state: any): Preset
-	return {
+	local preset = {
 		name = name,
 		values = {
 			iconWidth = Presets.clampOutputDimension(state.iconWidth, 256),
@@ -145,35 +264,11 @@ function Presets.fromState(name: string, state: any): Preset
 			keyB = rgbFromColor3(state.keyB),
 			solidBg = rgbFromColor3(state.solidBg),
 			cropRect = cropFromState(state),
-			hueShift = state.hueShift,
-			adjustmentsEnabled = state.adjustmentsEnabled,
-			saturation = state.saturation,
-			brightness = state.brightness,
-			contrast = state.contrast,
-			outlineThickness = state.outlineThickness,
-			outlineEnabled = state.outlineEnabled,
-			outlineColor = rgbFromColor3(state.outlineColor),
-			outlineOpacity = state.outlineOpacity,
-			chromaticEnabled = state.chromaticEnabled,
-			chromaticAmount = state.chromaticAmount,
-			glowEnabled = state.glowEnabled,
-			glowRadius = state.glowRadius,
-			glowColor = rgbFromColor3(state.glowColor),
-			glowOpacity = state.glowOpacity,
-			shadowEnabled = state.shadowEnabled,
-			shadowOffsetX = state.shadowOffsetX,
-			shadowOffsetY = state.shadowOffsetY,
-			shadowBlur = state.shadowBlur,
-			shadowColor = rgbFromColor3(state.shadowColor),
-			shadowOpacity = state.shadowOpacity,
-			innerShadowEnabled = state.innerShadowEnabled,
-			innerShadowOffsetX = state.innerShadowOffsetX,
-			innerShadowOffsetY = state.innerShadowOffsetY,
-			innerShadowBlur = state.innerShadowBlur,
-			innerShadowColor = rgbFromColor3(state.innerShadowColor),
-			innerShadowOpacity = state.innerShadowOpacity,
+			keepGlow = state.keepGlow == true,
 		},
 	}
+	writeEffectsFromState(preset.values, state)
+	return preset
 end
 
 -- Validate a raw entry (e.g. read from settings, possibly written by an older
@@ -208,7 +303,7 @@ function Presets.sanitize(raw: any): Preset?
 		return "As authored"
 	end
 
-	return {
+	local clean = {
 		name = raw.name,
 		values = {
 			iconWidth = Presets.clampOutputDimension(v.iconWidth, 256),
@@ -242,35 +337,12 @@ function Presets.sanitize(raw: any): Preset?
 			keyB = rgb(v.keyB, { 0, 1, 0 }),
 			solidBg = rgb(v.solidBg, { 40 / 255, 44 / 255, 52 / 255 }),
 			cropRect = sanitizeCrop(v.cropRect),
-			hueShift = num(v.hueShift, 0),
-			adjustmentsEnabled = bool(v.adjustmentsEnabled, false),
-			saturation = num(v.saturation, 0),
-			brightness = num(v.brightness, 0),
-			contrast = num(v.contrast, 0),
-			outlineThickness = num(v.outlineThickness, 0),
-			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
-			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
-			outlineOpacity = num(v.outlineOpacity, 1),
-			chromaticEnabled = bool(v.chromaticEnabled, false),
-			chromaticAmount = num(v.chromaticAmount, 2),
-			glowEnabled = bool(v.glowEnabled, false),
-			glowRadius = num(v.glowRadius, 8),
-			glowColor = rgb(v.glowColor, { 110 / 255, 175 / 255, 1 }),
-			glowOpacity = num(v.glowOpacity, 0.75),
-			shadowEnabled = bool(v.shadowEnabled, false),
-			shadowOffsetX = num(v.shadowOffsetX, 4),
-			shadowOffsetY = num(v.shadowOffsetY, 6),
-			shadowBlur = num(v.shadowBlur, 8),
-			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
-			shadowOpacity = num(v.shadowOpacity, 0.55),
-			innerShadowEnabled = bool(v.innerShadowEnabled, false),
-			innerShadowOffsetX = num(v.innerShadowOffsetX, 3),
-			innerShadowOffsetY = num(v.innerShadowOffsetY, 3),
-			innerShadowBlur = num(v.innerShadowBlur, 6),
-			innerShadowColor = rgb(v.innerShadowColor, { 0, 0, 0 }),
-			innerShadowOpacity = num(v.innerShadowOpacity, 0.35),
+			-- 2.5.0: graded glow/bloom retention is opt-in (it caused halos/grain).
+			keepGlow = bool(v.keepGlow, false),
 		},
 	}
+	writeSanitizedEffects(clean.values, v)
+	return clean
 end
 
 -- Workflow fallback snapshots and other primitive-only callers may carry only
@@ -333,6 +405,14 @@ export type ScenePresetValues = {
 	innerShadowBlur: number,
 	innerShadowColor: { number },
 	innerShadowOpacity: number,
+	reserveEffectSpace: boolean,
+	styleMode: string,
+	styleColorA: { number },
+	styleColorB: { number },
+	styleAmount: number,
+	styleSize: number,
+	styleDetail: number,
+	styleKeepColors: boolean,
 }
 
 export type ScenePreset = {
@@ -342,7 +422,7 @@ export type ScenePreset = {
 }
 
 function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, camFov: number): ScenePreset
-	return {
+	local preset = {
 		name = name,
 		scene = true,
 		values = {
@@ -352,35 +432,10 @@ function Presets.sceneFromState(name: string, state: any, camCFrame: CFrame, cam
 			fov = camFov,
 			cam = { camCFrame:GetComponents() },
 			cropRect = cropFromState(state),
-			hueShift = state.hueShift,
-			adjustmentsEnabled = state.adjustmentsEnabled,
-			saturation = state.saturation,
-			brightness = state.brightness,
-			contrast = state.contrast,
-			outlineThickness = state.outlineThickness,
-			outlineEnabled = state.outlineEnabled,
-			outlineColor = rgbFromColor3(state.outlineColor),
-			outlineOpacity = state.outlineOpacity,
-			chromaticEnabled = state.chromaticEnabled,
-			chromaticAmount = state.chromaticAmount,
-			glowEnabled = state.glowEnabled,
-			glowRadius = state.glowRadius,
-			glowColor = rgbFromColor3(state.glowColor),
-			glowOpacity = state.glowOpacity,
-			shadowEnabled = state.shadowEnabled,
-			shadowOffsetX = state.shadowOffsetX,
-			shadowOffsetY = state.shadowOffsetY,
-			shadowBlur = state.shadowBlur,
-			shadowColor = rgbFromColor3(state.shadowColor),
-			shadowOpacity = state.shadowOpacity,
-			innerShadowEnabled = state.innerShadowEnabled,
-			innerShadowOffsetX = state.innerShadowOffsetX,
-			innerShadowOffsetY = state.innerShadowOffsetY,
-			innerShadowBlur = state.innerShadowBlur,
-			innerShadowColor = rgbFromColor3(state.innerShadowColor),
-			innerShadowOpacity = state.innerShadowOpacity,
 		},
 	}
+	writeEffectsFromState(preset.values, state)
+	return preset
 end
 
 function Presets.sanitizeScene(raw: any): ScenePreset?
@@ -396,59 +451,20 @@ function Presets.sanitizeScene(raw: any): ScenePreset?
 		cam[i] = v.cam[i]
 	end
 
-	local function num(x: any, default: number): number
-		return if type(x) == "number" then x else default
-	end
-	local function str(x: any, default: string): string
-		return if type(x) == "string" then x else default
-	end
-	local function bool(x: any, default: boolean): boolean
-		return if type(x) == "boolean" then x else default
-	end
-	local function rgb(x: any, default: { number }): { number }
-		if isRGB(x) then return { x[1], x[2], x[3] } end
-		return default
-	end
-
-	return {
+	local clean = {
 		name = raw.name,
 		scene = true,
 		values = {
 			iconWidth = Presets.clampOutputDimension(v.iconWidth, 256),
 			iconHeight = Presets.clampOutputDimension(v.iconHeight, 256),
-			aspectRatio = str(v.aspectRatio, "1:1"),
-			fov = num(v.fov, 70),
+			aspectRatio = if type(v.aspectRatio) == "string" then v.aspectRatio else "1:1",
+			fov = if type(v.fov) == "number" then v.fov else 70,
 			cam = cam,
 			cropRect = sanitizeCrop(v.cropRect),
-			hueShift = num(v.hueShift, 0),
-			adjustmentsEnabled = bool(v.adjustmentsEnabled, false),
-			saturation = num(v.saturation, 0),
-			brightness = num(v.brightness, 0),
-			contrast = num(v.contrast, 0),
-			outlineThickness = num(v.outlineThickness, 0),
-			outlineEnabled = bool(v.outlineEnabled, num(v.outlineThickness, 0) > 0),
-			outlineColor = rgb(v.outlineColor, { 0, 0, 0 }),
-			outlineOpacity = num(v.outlineOpacity, 1),
-			chromaticEnabled = bool(v.chromaticEnabled, false),
-			chromaticAmount = num(v.chromaticAmount, 2),
-			glowEnabled = bool(v.glowEnabled, false),
-			glowRadius = num(v.glowRadius, 8),
-			glowColor = rgb(v.glowColor, { 110 / 255, 175 / 255, 1 }),
-			glowOpacity = num(v.glowOpacity, 0.75),
-			shadowEnabled = bool(v.shadowEnabled, false),
-			shadowOffsetX = num(v.shadowOffsetX, 4),
-			shadowOffsetY = num(v.shadowOffsetY, 6),
-			shadowBlur = num(v.shadowBlur, 8),
-			shadowColor = rgb(v.shadowColor, { 0, 0, 0 }),
-			shadowOpacity = num(v.shadowOpacity, 0.55),
-			innerShadowEnabled = bool(v.innerShadowEnabled, false),
-			innerShadowOffsetX = num(v.innerShadowOffsetX, 3),
-			innerShadowOffsetY = num(v.innerShadowOffsetY, 3),
-			innerShadowBlur = num(v.innerShadowBlur, 6),
-			innerShadowColor = rgb(v.innerShadowColor, { 0, 0, 0 }),
-			innerShadowOpacity = num(v.innerShadowOpacity, 0.35),
 		},
 	}
+	writeSanitizedEffects(clean.values, v)
+	return clean
 end
 
 function Presets.cframeFromComponents(c: { number }): CFrame

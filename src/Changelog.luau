@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.2.1"
+Changelog.VERSION = "2.5.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,24 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.5.0",
+		date = "2026-10-03",
+		changes = {
+			"Cleaner edges: transparent captures now use an exact geometric edge by default. This removes the grain some users saw across the background, the white halo around bright models, and outlines that traced Neon glow instead of the model. Want the glow? Turn on Keep glow & bloom in the capture bar's ⚙ menu (outline, glow and shadow still hug the solid model).",
+			"Silhouette Fit: with Auto Fit on, every capture now centres and tightens on the model's real rendered shape at any roll or angle, and the viewport frame updates to match. Works on every model, including meshes you don't own.",
+			"Preview in my UI: select a hotbar slot, shop card or whole grid in your game UI and see your icons in it, live in the viewport, before you export. Available in PixelForge Studio and in Batch Export review (icons fill the slots in order). Your UI is always restored.",
+			"New Style picker: Silhouette, Sketch (ink lines), Cel shade, Pixel art, Halftone and Duotone, each with just the controls that matter. Styles are saved in presets and work in Batch Export.",
+			"Keep effects inside the image: outline, glow, shadow and sketch lines no longer clip at the edge. The icon shrinks only as much as the effects need.",
+			"Batch Export review: every icon can now have its own effects. Open an icon's ⚙ to see its live result, change its look, Apply to all icons, or reframe and recapture it.",
+			"Faster, sturdier exports: Batch Export sends icons in bundles, so other plugins sharing Studio's connection no longer make items fail. The Uploader checks Roblox much more often, uploads three at a time, and shows how long each upload took.",
+			"The Uploader has a new home: run npx @rippersgames/pixelforge-uploader (the old pixelforge-uploader package keeps working but no longer gets updates). Your saved API key and settings carry over automatically.",
+			"Save PNG into a subfolder: set a save folder in PixelForge Studio (Name & save folder) to keep each project's icons apart.",
+			"Help & quick fixes (⋯ menu): answers to the most common setup questions plus Run checks, which diagnoses the Uploader connection in one click.",
+			"Editing gets the whole viewport: while PixelForge Studio is open the capture frame steps aside, so your game UI and scene are unobstructed. Click Capture (in the Studio header or the toolbar) or close the window to frame the next shot.",
+			"Closing Batch Export no longer loses work: reopening it returns to your review (or your finished export and its ID table), and your game UI is restored as soon as the window closes.",
+		},
+	},
 	{
 		version = "2.2.1",
 		date = "2026-09-02",

@@ -391,13 +391,48 @@ function CameraRig.create(deps)
 		return solution.orbitDistance, solution.panX, solution.panY
 	end
 
+	-- Silhouette Fit bias. Bounding-box Auto Fit is conservative; each Auto
+	-- capture measures the real alpha silhouette (CaptureMath.silhouetteCrop)
+	-- and reports how far off the box fit was. That correction is remembered
+	-- for exactly this framing (target pose, angles, FOV, size, crop, padding,
+	-- pivot) and layered over the live Auto solution, so the viewport frame
+	-- shows what the icon captured. Any change to those inputs simply stops
+	-- matching; the next capture re-measures. Batch/preset callers (v ~= state)
+	-- never see it.
+	local silhouetteBias: any? = nil
+
+	local function biasSignature(target: Instance, v: any): string
+		local pivot = target:GetPivot()
+		local crop = v.cropRect
+		return string.format(
+			"%s|%.3f,%.3f,%.3f|%.2f,%.2f,%.2f,%.2f|%dx%d|%s|%.2f|%s",
+			tostring(v.centerMode),
+			pivot.X, pivot.Y, pivot.Z,
+			tonumber(v.orbitYaw) or 0, tonumber(v.orbitPitch) or 0, tonumber(v.orbitRoll) or 0, tonumber(v.fov) or 0,
+			tonumber(v.iconWidth) or 0, tonumber(v.iconHeight) or 0,
+			if type(crop) == "table"
+				then string.format("%.4f,%.4f,%.4f,%.4f", crop.cx or 0, crop.cy or 0, crop.w or 0, crop.h or 0)
+				else "-",
+			tonumber(v.fitPadding) or 0,
+			table.concat({ pivot:ToOrientation() }, ",")
+		)
+	end
+
+	local function activeBias(target: Instance, v: any): any?
+		local bias = silhouetteBias
+		if not bias or v ~= state or bias.target ~= target then return nil end
+		if bias.signature ~= biasSignature(target, v) then return nil end
+		return bias
+	end
+
 	local function fitStateToTarget(target: Instance, v: any?, vpAR: number?): (boolean, string?, any?)
 		v = v or state
 		local solution, fitError = computeFitSolution(target, v, vpAR)
 		if not solution then return false, fitError, nil end
-		v.orbitDistance = solution.orbitDistance
-		v.panX = solution.panX
-		v.panY = solution.panY
+		local bias = activeBias(target, v)
+		v.orbitDistance = solution.orbitDistance * (if bias then bias.distanceScale else 1)
+		v.panX = solution.panX + (if bias then bias.panX else 0)
+		v.panY = solution.panY + (if bias then bias.panY else 0)
 		return true, nil, solution
 	end
 	-- -----------------------------------------------------------------
@@ -718,6 +753,53 @@ function CameraRig.create(deps)
 		state.fov = math.clamp(fov, FOV_MIN, FOV_MAX)
 		applyOrbit()
 		notify()
+	end
+
+	-- Fold a capture's silhouette measurement ({dx, dy, zoom} in crop
+	-- fractions, see CaptureMath.silhouetteCrop) into the Auto Fit bias and snap
+	-- the live camera to it. Returns true when the camera moved.
+	function rig.applySilhouetteFit(target: Instance?, info: any): boolean
+		if not target or state.framingMode ~= "Auto" or state.captureSource ~= "Selected model" then
+			return false
+		end
+		local cam = Workspace.CurrentCamera
+		if not cam or type(info) ~= "table" then return false end
+		local vp = cam.ViewportSize
+		if vp.X <= 0 or vp.Y <= 0 then return false end
+		local vpAR = vp.X / vp.Y
+		local solution = computeFitSolution(target, state, vpAR)
+		if not solution then return false end
+
+		local prior = activeBias(target, state)
+		local distanceScale = if prior then prior.distanceScale else 1
+		local distance = solution.worldDistance * distanceScale
+		-- Crop size in world units on the plane through the orbit centre.
+		local crop = state.cropRect
+		local cropW = if type(crop) == "table" and type(crop.w) == "number" then crop.w else 1
+		local cropH = if type(crop) == "table" and type(crop.h) == "number" then crop.h else 1
+		local halfHeight = distance * math.tan(math.rad(state.fov) / 2)
+		local worldW = cropW * 2 * halfHeight * vpAR
+		local worldH = cropH * 2 * halfHeight
+		local radius = math.max(solution.radius, 1e-6)
+		local zoom = math.clamp(tonumber(info.zoom) or 1, 0.25, 4)
+
+		silhouetteBias = {
+			target = target,
+			signature = biasSignature(target, state),
+			-- Image y grows downward; camera up is +panY.
+			panX = (if prior then prior.panX else 0) + (tonumber(info.dx) or 0) * worldW / radius,
+			panY = (if prior then prior.panY else 0) - (tonumber(info.dy) or 0) * worldH / radius,
+			distanceScale = distanceScale / zoom,
+		}
+		cancelActiveTween()
+		applyOrbit()
+		notify()
+		return true
+	end
+
+	-- Start over / target change: forget the measured correction.
+	function rig.clearSilhouetteFit()
+		silhouetteBias = nil
 	end
 
 	-- -----------------------------------------------------------------

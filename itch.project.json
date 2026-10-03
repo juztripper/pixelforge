@@ -1,0 +1,9 @@
+{
+  "name": "PixelForge",
+  "tree": {
+    "$path": "src",
+    "DirectUpload": {
+      "$path": "itch/DirectUpload.luau"
+    }
+  }
+}
