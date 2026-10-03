@@ -26,6 +26,9 @@ local Selection = game:GetService("Selection")
 local Workspace = game:GetService("Workspace")
 
 local Theme = require(script.Parent.Theme)
+local EffectsPipeline = require(script.Parent.EffectsPipeline)
+local EffectsInspector = require(script.Parent.EffectsInspector)
+local Colors = require(script.Parent.Colors)
 
 local BatchUI = {}
 
@@ -159,6 +162,7 @@ function BatchUI.create(deps)
 	local workflowStore = deps.workflowStore
 	local workflowEditor = deps.workflowEditor
 	local studioSnapshot = deps.studioSnapshot
+	local uiPreview = deps.uiPreview
 
 	-- Session: shared ctx across the stage builders. Survives rebuilds while
 	-- the widget stays open so reopening keeps the queue + choices.
@@ -310,55 +314,94 @@ function BatchUI.create(deps)
 		return plan
 	end
 
-	-- Preset-values twin of the editor's renderEdits: HSV -> chromatic ->
-	-- silhouette effects (gated on real transparency) -> alpha bleed, in the
-	-- exact same order so batch output matches a manual capture.
-	local function applyGrade(src, w, h, v)
+	-- captureTarget options for one job/icon from its sanitized preset values
+	-- and the live framing snapshot (shared by the capture loop and Recapture).
+	local function captureOptsFor(v, width, height, frameValues)
 		local c3f = Presets.color3FromRGB
-		local has = v.adjustmentsEnabled ~= false
-			and (v.hueShift ~= 0 or v.saturation ~= 0 or v.brightness ~= 0 or v.contrast ~= 0)
-		local wrk = if has then CaptureMath.applyHSV(src, w, h, v.hueShift, v.saturation, v.brightness, v.contrast) else nil
-		if not wrk then wrk = buffer.create(w * h * 4); buffer.copy(wrk, 0, src, 0, w * h * 4) end
-		local needsBleed = false
-		if v.chromaticEnabled and math.abs(v.chromaticAmount or 0) > 0 then
-			wrk = CaptureMath.applyChromaticAberration(wrk, w, h, v.chromaticAmount)
-			needsBleed = true
+		local crop = frameValues and frameValues.cropRect
+		return {
+			iconWidth = width, iconHeight = height,
+			backgroundMode = v.backgroundMode,
+			keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
+			particleMode = v.particleMode,
+			studioLightEnabled = v.studioLightEnabled,
+			studioLightAzimuth = v.studioLightAzimuth,
+			studioLightElevation = v.studioLightElevation,
+			studioLightStrength = v.studioLightStrength,
+			studioFillStrength = v.studioFillStrength,
+			studioLightShadows = v.studioLightShadows,
+			keepGlow = v.keepGlow == true,
+			-- Auto-fitted icons get the same silhouette refinement as a manual
+			-- Auto capture: centred and tight on the real rendered shape.
+			fitToSilhouette = (frameValues or v).framingMode == "Auto",
+			fitPadding = (frameValues or v).fitPadding,
+			frameValues = frameValues,
+			cropRect = if crop then { cx = crop[1], cy = crop[2], w = crop[3], h = crop[4] } else nil,
+		}
+	end
+
+	-- Icons keep their UNGRADED capture (`raw`) plus their own effect values
+	-- (`effects`, state-shaped), so review can change one icon's look without
+	-- re-shooting it. Every render goes through the same EffectsPipeline as
+	-- PixelForge Studio, so a batch icon matches the same preset applied by hand.
+	local function effectsFromPreset(v)
+		local effects = {}
+		Presets.applyEffectsToState(effects, v)
+		return effects
+	end
+
+	local function renderItem(item, width: number?, height: number?)
+		local raw = buffer.fromstring(item.raw)
+		local w, h = width or item.width, height or item.height
+		local src = raw
+		if w ~= item.width or h ~= item.height then
+			src = CaptureMath.resizeAndCrop(raw, item.width, item.height, 0, 0, item.width, item.height, w, h)
 		end
-		local canUseSilhouette = CaptureMath.hasTransparency(src, w, h)
-		local r = math.floor((v.outlineThickness or 0) + 0.5)
-		if (v.outlineThickness or 0) > 0 and r < 1 then r = 1 end
-		if canUseSilhouette and v.innerShadowEnabled and (v.innerShadowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyInnerShadow(
-				wrk, w, h,
-				v.innerShadowOffsetX or 3, v.innerShadowOffsetY or 3,
-				v.innerShadowBlur or 6, c3f(v.innerShadowColor), v.innerShadowOpacity
-			)
+		return EffectsPipeline.render(src, w, h, item.effects, {
+			scale = w / item.width,
+			keptGlow = item.keptGlow == true,
+			hasTransparency = item.hasTransparency == true,
+		}), w, h
+	end
+
+	-- Aspect-preserving thumbnail size inside a `maxSide` square.
+	local function fitSize(width, height, maxSide)
+		local s = maxSide / math.max(width, height)
+		return math.max(1, math.floor(width * s + 0.5)), math.max(1, math.floor(height * s + 0.5))
+	end
+
+	-- One thumbnail EditableImage per icon, kept for the whole review session:
+	-- review rebuilds re-render into it, and a bound game-UI grid (UIPreview)
+	-- keeps pointing at the same image through Adjust, so it stays live.
+	local THUMB_SIDE = 96
+	local function refreshThumb(item)
+		if not item.ok or not item.raw then return nil end
+		local tw, th = fitSize(item.width, item.height, THUMB_SIDE)
+		if not item.thumb then
+			local ok, image = pcall(function()
+				return AssetService:CreateEditableImage({ Size = Vector2.new(tw, th) })
+			end)
+			if not ok then return nil end
+			item.thumb = image
 		end
-		if canUseSilhouette and v.outlineEnabled and r > 0 and (v.outlineOpacity or 0) > 0 then
-			wrk = CaptureMath.applyOutline(wrk, w, h, r, c3f(v.outlineColor), v.outlineOpacity)
-			needsBleed = true
+		local small = renderItem(item, tw, th)
+		pcall(function() item.thumb:WritePixelsBuffer(Vector2.zero, Vector2.new(tw, th), small) end)
+		return item.thumb
+	end
+
+	local function releaseThumbs(items)
+		for _, item in items or {} do
+			if item.thumb then
+				pcall(function() item.thumb:Destroy() end)
+				item.thumb = nil
+			end
 		end
-		if canUseSilhouette and v.glowEnabled and (v.glowRadius or 0) > 0 and (v.glowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyOuterGlow(
-				wrk, w, h, v.glowRadius, c3f(v.glowColor), v.glowOpacity
-			)
-			needsBleed = true
-		end
-		if canUseSilhouette and v.shadowEnabled and (v.shadowOpacity or 0) > 0 then
-			wrk = CaptureMath.applyDropShadow(
-				wrk, w, h,
-				v.shadowOffsetX, v.shadowOffsetY, v.shadowBlur,
-				c3f(v.shadowColor), v.shadowOpacity
-			)
-			needsBleed = true
-		end
-		return if needsBleed then CaptureMath.bleedAlpha(wrk, w, h) else wrk
 	end
 
 	-- Stage builders share the session table; declared up front so each can
 	-- dispatch to the others. Split into separate functions (not one giant
 	-- body) to stay clear of Luau's per-function register limit.
-	local buildSetup, runBatch, buildReview, buildAdjust, buildDone
+	local buildSetup, runBatch, buildReview, buildAdjust, buildDone, buildItemEffects
 
 	local function restoreActiveStage()
 		if s.viewportActive then
@@ -499,6 +542,7 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: setup. Uploader banner -> target queue -> export options -> go.
 	buildSetup = function()
+		s.stage = "setup"
 		restoreActiveStage()
 		clearCnt()
 		s.cancel = false
@@ -528,6 +572,14 @@ function BatchUI.create(deps)
 				helperPanel.frame.Visible = true
 				pill.setState("info", "Save-only")
 				helperLabel.Text = "The Uploader is running in Save-only mode. Local PNG batches are ready; set up uploading before choosing Upload or Both."
+				helperSetup.Visible = true
+				helperRetry.Visible = true
+			elseif helper.direct and helper.compatible ~= false then
+				-- itch build: uploading works straight from Studio; only saving
+				-- PNG files needs the Uploader.
+				helperPanel.frame.Visible = true
+				pill.setState("success", "Direct upload")
+				helperLabel.Text = "Upload to Roblox works directly from Studio. Start the PixelForge Uploader only if you also want to save PNG files."
 				helperSetup.Visible = true
 				helperRetry.Visible = true
 			else
@@ -1063,36 +1115,18 @@ function BatchUI.create(deps)
 					s.viewportActive = true
 					task.wait(0.05)
 					local vModel = viewport.snapshot()
-					local c3f = Presets.color3FromRGB
-					local targetOpts = {
-						iconWidth = job.width, iconHeight = job.height,
-						backgroundMode = v.backgroundMode,
-						keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
-						particleMode = v.particleMode,
-						studioLightEnabled = v.studioLightEnabled,
-						studioLightAzimuth = v.studioLightAzimuth,
-						studioLightElevation = v.studioLightElevation,
-						studioLightStrength = v.studioLightStrength,
-						studioFillStrength = v.studioFillStrength,
-						studioLightShadows = v.studioLightShadows,
-						frameValues = vModel,
-						cropRect = if vModel.cropRect then {
-							cx = vModel.cropRect[1], cy = vModel.cropRect[2],
-							w = vModel.cropRect[3], h = vModel.cropRect[4],
-						} else nil,
-					}
 					viewport.setBusy(true)
-					local buf, capErr = captureTarget(target, targetOpts)
+					local buf, capErr = captureTarget(target, captureOptsFor(v, job.width, job.height, vModel))
 					if not buf then error(capErr or "Capture failed.") end
 					table.insert(trace, "Capture: pixels received")
-					local graded = applyGrade(buf, job.width, job.height, v)
-					table.insert(trace, "Effects: final buffer rendered")
 					local presetFrameValues = WorkflowSchema.deepCopy(vModel)
 					table.insert(items, {
 						id = job.id, name = job.name, model = job.source, source = job.source,
 						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
 						presetName = job.presetName, presetValues = v, changes = job.changes,
-						width = job.width, height = job.height, buf = buffer.tostring(graded),
+						width = job.width, height = job.height, raw = buffer.tostring(buf),
+						effects = effectsFromPreset(v), keptGlow = v.keepGlow == true,
+						hasTransparency = CaptureMath.hasTransparency(buf, job.width, job.height),
 						ok = true, keep = true, captureStatus = "Ready",
 						frameValues = vModel, presetFrameValues = presetFrameValues,
 						trace = trace,
@@ -1149,7 +1183,116 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: individual framing. Recreate the exact job clone + mutation recipe;
 	-- the item keeps its own preset/size/effects while only camera values change.
+	-- Per-icon look inside the Adjust stage: a live result preview (and the
+	-- bound game UI, if any) plus the shared EffectsInspector on this icon's
+	-- own effect values. Effect edits never need a recapture. Returns cleanup.
+	local RESULT_PREVIEW = 176
+	function buildItemEffects(items, item, previewParent)
+		local pw, ph = fitSize(item.width, item.height, RESULT_PREVIEW)
+		local stage = Instance.new("Frame")
+		stage.BorderSizePixel = 0
+		stage.Size = UDim2.new(1, 0, 0, RESULT_PREVIEW + 12)
+		stage.LayoutOrder = 2
+		stage.ClipsDescendants = true
+		Theme.mark(stage, "sunkenBg")
+		ui.corner(stage, 3)
+		stage.Parent = previewParent
+		local checker = makeChecker()
+		if checker then
+			local ck = Instance.new("ImageLabel")
+			ck.BackgroundTransparency = 1
+			ck.ScaleType = Enum.ScaleType.Tile
+			ck.TileSize = UDim2.fromOffset(16, 16)
+			ck.ImageContent = Content.fromObject(checker)
+			ck.Size = UDim2.fromScale(1, 1)
+			ck.Parent = stage
+		end
+		local okImage, resultImage = pcall(function()
+			return AssetService:CreateEditableImage({ Size = Vector2.new(pw, ph) })
+		end)
+		if not okImage then resultImage = nil end
+		local resultLabel = Instance.new("ImageLabel")
+		resultLabel.BackgroundTransparency = 1
+		resultLabel.ScaleType = Enum.ScaleType.Fit
+		resultLabel.AnchorPoint = Vector2.new(0.5, 0.5)
+		resultLabel.Position = UDim2.fromScale(0.5, 0.5)
+		resultLabel.Size = UDim2.new(1, -12, 1, -12)
+		if resultImage then resultLabel.ImageContent = Content.fromObject(resultImage) end
+		resultLabel.Parent = stage
+
+		-- Coalesced live render: slider storms become one render per frame.
+		local pending = false
+		local alive = true
+		local function render()
+			if not resultImage or not item.raw then return end
+			local out = renderItem(item, pw, ph)
+			pcall(function() resultImage:WritePixelsBuffer(Vector2.zero, Vector2.new(pw, ph), out) end)
+			-- One bound slot follows the icon being edited; a bound grid keeps
+			-- showing the whole batch (refreshed on return to review).
+			if uiPreview and uiPreview.count() == 1 then
+				uiPreview.show({ resultImage })
+			elseif uiPreview and uiPreview.isActive() and item.thumb then
+				refreshThumb(item)
+			end
+		end
+		local function requestRender()
+			if pending then return end
+			pending = true
+			task.defer(function()
+				pending = false
+				if alive then render() end
+			end)
+		end
+		render()
+
+		local effectsPanel = ui.makePanel(cnt, { title = "Effects for this icon", order = 3, gap = 4 })
+		local inspector = EffectsInspector.build({
+			ui = ui,
+			Colors = Colors,
+			parent = effectsPanel.content,
+			values = item.effects,
+			onChanged = requestRender,
+			hasTransparency = function()
+				return item.hasTransparency == true
+			end,
+		})
+
+		local row = Instance.new("Frame")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 26)
+		row.Parent = effectsPanel.content
+		local usePreset = ui.makeButton("Use preset effects", row, { height = 26, size = 12 })
+		usePreset.Size = UDim2.new(0.5, -3, 1, 0)
+		ui.addTooltip(usePreset, "Discard this icon's effect changes and go back to the batch preset's effects.")
+		usePreset.MouseButton1Click:Connect(function()
+			item.effects = effectsFromPreset(item.presetValues)
+			inspector.setValues(item.effects)
+			requestRender()
+		end)
+		local applyAll = ui.makeButton("Apply to all icons", row, { height = 26, size = 12 })
+		applyAll.Position = UDim2.new(0.5, 3, 0, 0)
+		applyAll.Size = UDim2.new(0.5, -3, 1, 0)
+		ui.addTooltip(applyAll, "Copy these effects to every captured icon in this batch.")
+		applyAll.MouseButton1Click:Connect(function()
+			local n = 0
+			for _, other in items do
+				if other.ok and other ~= item then
+					other.effects = table.clone(item.effects)
+					n += 1
+				end
+			end
+			setStatus(string.format("Applied these effects to %d other icon%s.", n, if n == 1 then "" else "s"))
+		end)
+
+		return function()
+			alive = false
+			if resultImage then pcall(function() resultImage:Destroy() end) end
+			if checker then pcall(function() checker:Destroy() end) end
+		end
+	end
+
 	buildAdjust = function(items, item, doSave, doUpload, reviewCanvasPosition)
+		s.stage = "adjust"
 		clearCnt()
 		restoreActiveStage()
 		local v = item.presetValues
@@ -1200,15 +1343,24 @@ function BatchUI.create(deps)
 		viewport.begin(target, frameValues)
 		s.viewportActive = true
 
-		local function leaveAdjust()
-			restoreActiveStage()
-		end
+		local leaveAdjust -- set once the effects panel exists (it owns images)
 
 		local previewPanel = ui.makePanel(cnt, { title = "Frame " .. item.name, order = 1 })
 		local tip = ui.makeLabel(
 			"The Studio viewport is the live preview. Auto Fit uses this model's complete bounds and the real capture frame; zoom or pan switches only this icon to Manual.",
 			previewPanel.content, { size = 12, role = "subText", wrap = true, autoHeight = true })
 		tip.LayoutOrder = 1
+		local cleanupEffects = buildItemEffects(items, item, previewPanel.content)
+		leaveAdjust = function()
+			cleanupEffects()
+			restoreActiveStage()
+		end
+		-- Closing the dock mid-Adjust returns to review (the staged clone and
+		-- borrowed camera must not outlive the visible stage).
+		s.leaveToReview = function()
+			leaveAdjust()
+			buildReview(items, doSave, doUpload, reviewCanvasPosition)
+		end
 		local live = ui.makePill(previewPanel.titleRow)
 		live.label.AnchorPoint = Vector2.new(1, 0.5)
 		live.label.Position = UDim2.new(1, 0, 0.5, 0)
@@ -1312,30 +1464,13 @@ function BatchUI.create(deps)
 			s.running = true
 			recapture.Text = "Capturing…"
 			frameValues = viewport.snapshot()
-			local c3f = Presets.color3FromRGB
-			local opts = {
-				iconWidth = item.width, iconHeight = item.height,
-				backgroundMode = v.backgroundMode,
-				keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
-				particleMode = v.particleMode,
-				studioLightEnabled = v.studioLightEnabled,
-				studioLightAzimuth = v.studioLightAzimuth,
-				studioLightElevation = v.studioLightElevation,
-				studioLightStrength = v.studioLightStrength,
-				studioFillStrength = v.studioFillStrength,
-				studioLightShadows = v.studioLightShadows,
-				frameValues = frameValues,
-				cropRect = if frameValues.cropRect then {
-					cx = frameValues.cropRect[1], cy = frameValues.cropRect[2],
-					w = frameValues.cropRect[3], h = frameValues.cropRect[4],
-				} else nil,
-			}
 			viewport.setBusy(true)
-			local ok, buf, capErr = pcall(captureTarget, target, opts)
+			local ok, buf, capErr = pcall(captureTarget, target, captureOptsFor(v, item.width, item.height, frameValues))
 			viewport.setBusy(false)
 			if ok and buf then
-				local graded = applyGrade(buf, item.width, item.height, v)
-				item.buf = buffer.tostring(graded)
+				-- Effects stay as edited for this icon; only the pixels are new.
+				item.raw = buffer.tostring(buf)
+				item.hasTransparency = CaptureMath.hasTransparency(buf, item.width, item.height)
 				item.frameValues = WorkflowSchema.deepCopy(frameValues)
 				item.ok = true
 				item.keep = true
@@ -1364,6 +1499,7 @@ function BatchUI.create(deps)
 	-- ------------------------------------------------------------------
 	-- Stage: review. Keep/skip grid of thumbnails; export or back.
 	buildReview = function(items, doSave, doUpload, restoreCanvasPosition)
+		s.stage = "review"
 		clearCnt()
 		local THUMB = 96
 
@@ -1394,6 +1530,53 @@ function BatchUI.create(deps)
 		noneBtn.Size = UDim2.new(0.5, -3, 1, 0)
 		noneBtn.Position = UDim2.new(0.5, 3, 0, 0)
 
+		local thumbImages = {}
+
+		-- "Preview in my UI": kept icons fill the selected game UI slots in
+		-- screen reading order (icon 1 -> first slot), live in the viewport.
+		local function showKeptInUi()
+			if not uiPreview or not uiPreview.isActive() then return end
+			local images = {}
+			for idx, it in items do
+				if it.ok and it.keep and thumbImages[idx] then table.insert(images, thumbImages[idx]) end
+			end
+			if #images > 0 then uiPreview.show(images) end
+		end
+		if uiPreview then
+			local uiRow = Instance.new("Frame")
+			uiRow.BackgroundTransparency = 1
+			uiRow.Size = UDim2.new(1, 0, 0, 26)
+			uiRow.Parent = reviewPanel.content
+			local bindBtn = ui.makeButton("Preview in my UI", uiRow, { height = 26, size = 12 })
+			bindBtn.Size = UDim2.new(0.5, -3, 1, 0)
+			ui.addTooltip(
+				bindBtn,
+				"Select your hotbar, shop grid, or individual ImageLabels in Explorer, then click: the kept icons appear in them, in order, live in the viewport. Your UI is restored on Stop or when Batch Export closes.",
+				"above"
+			)
+			local stopBtn = ui.makeButton("Stop UI preview", uiRow, { height = 26, size = 12 })
+			stopBtn.Position = UDim2.new(0.5, 3, 0, 0)
+			stopBtn.Size = UDim2.new(0.5, -3, 1, 0)
+			local function paintUiRow() stopBtn.Visible = uiPreview.isActive() end
+			-- Stays truthful when the preview stops elsewhere (dock closed, Stop).
+			local unsubscribeUi = uiPreview.onChanged(paintUiRow)
+			uiRow.Destroying:Connect(unsubscribeUi)
+			bindBtn.MouseButton1Click:Connect(function()
+				local count, problem = uiPreview.bindSelection()
+				if count == 0 then setStatus(problem or "Select a UI image first.", true); return end
+				showKeptInUi()
+				setStatus(if problem
+					then "Bound " .. uiPreview.describe() .. ", but " .. problem .. "."
+					else string.format("Showing kept icons in %d UI image%s.", count, if count == 1 then "" else "s"), problem ~= nil)
+				paintUiRow()
+			end)
+			stopBtn.MouseButton1Click:Connect(function()
+				uiPreview.stop()
+				paintUiRow()
+			end)
+			paintUiRow()
+		end
+
 		local sourceGrids = {}
 		local sourceOrder = 0
 		local function gridFor(item)
@@ -1422,11 +1605,18 @@ function BatchUI.create(deps)
 		end
 
 		local checkerImg = makeChecker()
-		local thumbImages = {}
 		local cardRefreshers = {}
+		s.reviewItems = items
+		-- Per-review images only; icon thumbnails live on the items until the
+		-- review session ends (leaveReview).
 		local function cleanupReviewImages()
-			for _, ei in thumbImages do pcall(function() ei:Destroy() end) end
 			if checkerImg then pcall(function() checkerImg:Destroy() end) end
+		end
+		local function leaveReview()
+			cleanupReviewImages()
+			if uiPreview then uiPreview.stop() end
+			releaseThumbs(items)
+			s.reviewItems = nil
 		end
 
 		for idx, it in items do
@@ -1450,18 +1640,12 @@ function BatchUI.create(deps)
 			thumbHolder.Parent = card
 
 			local thumbImg = nil
-			if it.ok and it.buf then
+			if it.ok and it.raw then
 				-- pcall degrade: a failed EditableImage leaves an empty holder,
-				-- never a broken grid.
-				local ok2, ei = pcall(function()
-					return AssetService:CreateEditableImage({ Size = Vector2.new(THUMB, THUMB) })
-				end)
-				if ok2 and ei then
-					local small = CaptureMath.resizeAndCrop(
-						buffer.fromstring(it.buf), it.width, it.height,
-						0, 0, it.width, it.height, THUMB, THUMB
-					)
-					pcall(function() ei:WritePixelsBuffer(Vector2.zero, Vector2.new(THUMB, THUMB), small) end)
+				-- never a broken grid. Thumbnails render this icon's own effects
+				-- at thumbnail scale, aspect preserved.
+				local ei = refreshThumb(it)
+				if ei then
 					thumbImages[idx] = ei
 					if checkerImg then
 						local ck = Instance.new("ImageLabel")
@@ -1556,7 +1740,7 @@ function BatchUI.create(deps)
 			card.MouseButton1Click:Connect(function()
 				if not it.ok then return end
 				it.keep = not it.keep
-				refresh(); refreshIntro()
+				refresh(); refreshIntro(); showKeptInUi()
 			end)
 		end
 
@@ -1564,11 +1748,13 @@ function BatchUI.create(deps)
 			for _, it in items do if it.ok then it.keep = true end end
 			for _, r in cardRefreshers do r() end
 			refreshIntro()
+			showKeptInUi()
 		end)
 		noneBtn.MouseButton1Click:Connect(function()
 			for _, it in items do it.keep = false end
 			for _, r in cardRefreshers do r() end
 			refreshIntro()
+			showKeptInUi()
 		end)
 
 		-- Keep the commit action above the potentially very long thumbnail grid.
@@ -1587,7 +1773,7 @@ function BatchUI.create(deps)
 				if it.keep and it.ok then table.insert(kept, it) end
 			end
 			if #kept == 0 then setStatus("Nothing kept.", true); return end
-			cleanupReviewImages()
+			leaveReview()
 			buildDone(kept, items, doSave, doUpload)
 		end)
 
@@ -1595,7 +1781,7 @@ function BatchUI.create(deps)
 		backBtn.Size = UDim2.new(0.34, -3, 1, 0)
 		ui.addButtonIcon(backBtn, "chevronLeft", { size = 11 })
 		backBtn.MouseButton1Click:Connect(function()
-			cleanupReviewImages()
+			leaveReview()
 			buildSetup()
 		end)
 
@@ -1615,6 +1801,9 @@ function BatchUI.create(deps)
 			end)
 		end
 
+		-- Re-point a bound game UI at the (re-rendered) thumbnails, e.g. after
+		-- returning from Adjust, whose live result image is gone.
+		showKeptInUi()
 		setStatus(string.format("%d / %d kept. Reframe any icon that needs attention, then Export.", countKept(), #items))
 	end
 
@@ -1622,12 +1811,17 @@ function BatchUI.create(deps)
 	-- Stage: publish + done report. /save with subdir grouping and/or /upload
 	-- + Library folder recording, bracketed by batch-start/end signals.
 	buildDone = function(kept, allItems, doSave, doUpload)
+		s.stage = "done"
 		s.running = true
 		s.cancel = false
 		setStatus("Checking the PixelForge Uploader…")
 		local helper = uploader.getStatus()
 		s.helperState = helper
-		if not helper.running or (doUpload and not helper.configured) then
+		-- Saving always needs the Uploader (plugins can't write files). Uploading
+		-- needs it too, except in the itch build's Direct upload.
+		local canSave = helper.running
+		local canUpload = helper.direct or (helper.running and helper.configured)
+		if (doSave and not canSave) or (doUpload and not canUpload) then
 			s.running = false
 			buildReview(allItems, doSave, doUpload)
 			setStatus(
@@ -1723,46 +1917,17 @@ function BatchUI.create(deps)
 			end
 
 			local pubT0 = os.clock()
-			for i, it in kept do
-				if s.cancel then break end
-				big.Text = string.format("Publishing %d / %d:  %s", i, #kept, it.name)
-				if i > 1 then
-					local rem = (os.clock() - pubT0) / (i - 1) * (#kept - i + 1)
-					eta.Text = string.format("About %ds left", math.ceil(rem))
-				end
-				local r = {
+			local doneCount = 0
+			local function newResult(it)
+				return {
 					id = it.id, name = it.name, model = it.model, saved = false, uploaded = false, imageId = nil,
 					saveError = nil, uploadError = nil, saveAttempts = 0, uploadAttempts = 0,
 				}
-				if doSave and not it.skipSave then
-					local sok, sp, attempts = runOperation(r, "Saving", function()
-						return uploader.save(it.buf, {
-							width = it.width, height = it.height,
-							name = it.name, subdir = destName,
-						})
-					end)
-					r.saveAttempts = attempts
-					if sok then r.saved = true; r.path = sp
-					else r.saveError = sp end
-				end
-				-- Save and Upload are independent promises. In Both mode a disk
-				-- permission failure must never suppress a valid Roblox upload.
-				if doUpload and not it.skipUpload and not s.cancel then
-					local uok, uid, attempts = runOperation(r, "Uploading", function()
-						return uploader.upload(it.buf, {
-							width = it.width, height = it.height,
-							name = it.name,
-						})
-					end)
-					r.uploadAttempts = attempts
-					if uok then
-						r.uploaded = true; r.imageId = uid
-						pcall(function() library.addItem(uid, it.name, folderId) end)
-					else
-						r.uploadError = uid
-					end
-				end
-				r.canceled = s.cancel or r.saveError == "Canceled" or r.uploadError == "Canceled"
+			end
+			-- `settled`: the result came back from the Uploader (chunk path), so a
+			-- Cancel clicked meanwhile must not relabel finished or failed work.
+			local function finishResult(r, settled)
+				r.canceled = (not settled and s.cancel) or r.saveError == "Canceled" or r.uploadError == "Canceled"
 				r.error = if r.canceled then nil else (r.saveError or r.uploadError)
 				if r.canceled then
 					setPublishStatus(r, "Canceled", "warningText")
@@ -1771,9 +1936,116 @@ function BatchUI.create(deps)
 				else
 					setPublishStatus(r, "Complete", "successText")
 				end
+				if r.imageId then
+					pcall(function() library.addItem(r.imageId, r.name, folderId) end)
+				end
 				table.insert(results, r)
-				-- Gentle spacing so a big batch never hammers the Uploader.
-				task.wait(0.15)
+				doneCount += 1
+				if doneCount < #kept then
+					local rem = (os.clock() - pubT0) / doneCount * (#kept - doneCount)
+					eta.Text = string.format("About %ds left", math.ceil(rem))
+				end
+			end
+			-- Final pixels: this icon's own effects at exact export size.
+			local function finalPixelsFor(it)
+				return buffer.tostring((renderItem(it)))
+			end
+
+			-- Direct upload (itch build) goes per icon through Uploader.upload.
+			if helper.running and not helper.direct and helper.features and helper.features["batch-v2"] then
+				-- Chunked: several icons per localhost request (see Uploader.batch).
+				-- Uploads stay in small chunks so progress keeps moving and one
+				-- Studio HTTP timeout can never cover a long Roblox wait.
+				-- Upload chunks match the Uploader's 3 concurrent Roblox slots, so one
+				-- request never waits on queued uploads and stays well inside Studio's
+				-- HTTP timeout (a timed-out chunk could otherwise be retried into
+				-- duplicate assets). Saves are local and fast.
+				local CHUNK_ENTRIES = if doUpload then 3 else 32
+				local CHUNK_BYTES = 32 * 1024 * 1024
+				local index = 1
+				while index <= #kept and not s.cancel do
+					local chunk, entries, bytes = {}, {}, 0
+					while index <= #kept and #chunk < CHUNK_ENTRIES do
+						local it = kept[index]
+						local size = it.width * it.height * 4
+						if #chunk > 0 and bytes + size > CHUNK_BYTES then break end
+						local itemSave = doSave and not it.skipSave
+						local itemUpload = doUpload and not it.skipUpload
+						table.insert(chunk, it)
+						table.insert(entries, {
+							rgba = finalPixelsFor(it), width = it.width, height = it.height, name = it.name,
+							mode = if itemSave and itemUpload then "both" elseif itemUpload then "upload" else "save",
+						})
+						setPublishStatus(it, if doUpload then "Uploading" else "Saving", "linkText")
+						bytes += size
+						-- Full-resolution renders are heavy; yield so Studio stays responsive.
+						task.wait()
+						index += 1
+					end
+					big.Text = string.format("Publishing %d–%d / %d", index - #chunk, index - 1, #kept)
+					local ok, outcome = uploader.batch(entries, {
+						mode = if doSave and doUpload then "both" elseif doUpload then "upload" else "save",
+						subdir = destName,
+					})
+					for i, it in chunk do
+						local r = newResult(it)
+						local entry = entries[i]
+						local wantsSave = entry.mode ~= "upload"
+						local wantsUpload = entry.mode ~= "save"
+						if not ok then
+							if wantsSave then r.saveError = tostring(outcome) end
+							if wantsUpload then r.uploadError = tostring(outcome) end
+						else
+							local res = outcome[i]
+							if wantsSave then
+								r.saveAttempts = 1
+								if res.savedPath then r.saved = true; r.path = res.savedPath
+								else r.saveError = res.saveError or res.error or "Save failed." end
+							end
+							if wantsUpload then
+								r.uploadAttempts = 1
+								if res.imageId then r.uploaded = true; r.imageId = res.imageId
+								else r.uploadError = res.uploadError or res.error or "Upload failed." end
+							end
+						end
+						finishResult(r, ok)
+					end
+				end
+			else
+				-- Older Uploader: one request per operation.
+				for i, it in kept do
+					if s.cancel then break end
+					big.Text = string.format("Publishing %d / %d:  %s", i, #kept, it.name)
+					local r = newResult(it)
+					local finalPixels = finalPixelsFor(it)
+					if doSave and not it.skipSave then
+						local sok, sp, attempts = runOperation(r, "Saving", function()
+							return uploader.save(finalPixels, {
+								width = it.width, height = it.height,
+								name = it.name, subdir = destName,
+							})
+						end)
+						r.saveAttempts = attempts
+						if sok then r.saved = true; r.path = sp
+						else r.saveError = sp end
+					end
+					-- Save and Upload are independent promises. In Both mode a disk
+					-- permission failure must never suppress a valid Roblox upload.
+					if doUpload and not it.skipUpload and not s.cancel then
+						local uok, uid, attempts = runOperation(r, "Uploading", function()
+							return uploader.upload(finalPixels, {
+								width = it.width, height = it.height,
+								name = it.name,
+							})
+						end)
+						r.uploadAttempts = attempts
+						if uok then r.uploaded = true; r.imageId = uid
+						else r.uploadError = uid end
+					end
+					finishResult(r)
+					-- Gentle spacing so a big batch never hammers the Uploader.
+					task.wait(0.15)
+				end
 			end
 			eta.Text = ""
 			batchSignal("/batch-end")
@@ -1929,9 +2201,14 @@ function BatchUI.create(deps)
 						end)
 					end
 				end
-				ui.makeLabel("Check the Uploader terminal for details.", fPanel.content, {
+				ui.makeLabel("The Uploader window shows details for each failure. Most failures have a one-click diagnosis:", fPanel.content, {
 					size = 11, role = "dimText", wrap = true, autoHeight = true,
 				})
+				if dialogs.showHelp then
+					local helpBtn = ui.makeButton("Run checks & quick fixes", fPanel.content, { height = 26, size = 12 })
+					ui.addButtonIcon(helpBtn, "info", { size = 12 })
+					helpBtn.MouseButton1Click:Connect(function() dialogs.showHelp() end)
+				end
 			end
 
 			if #ruleSkipped > 0 then
@@ -1982,11 +2259,12 @@ function BatchUI.create(deps)
 					local retryItems = {}
 					for _, r in failedItems do
 						for _, it in allItems do
-							if it.id == r.id and it.buf then
+							if it.id == r.id and it.raw then
 								table.insert(retryItems, {
 									id = it.id, name = r.name, model = it.model, source = it.source,
 									width = it.width, height = it.height, presetValues = it.presetValues,
-									changes = it.changes, buf = it.buf, ok = true, keep = true,
+									changes = it.changes, raw = it.raw, effects = it.effects,
+									keptGlow = it.keptGlow, hasTransparency = it.hasTransparency, ok = true, keep = true,
 									skipSave = r.saveError == nil,
 									skipUpload = r.uploadError == nil,
 								})
@@ -2056,10 +2334,30 @@ function BatchUI.create(deps)
 	-- (Re)build the setup stage. Safe to call repeatedly: the chrome is built
 	-- once, and while a batch runs the progress surface is left alone so a
 	-- dock reopen cannot wipe a live capture/publish loop.
+	-- Reopening the dock keeps the work: a review (every capture, keep/skip
+	-- choice and per-icon effect) or a finished export's report and ID table
+	-- is still there. Only an idle setup rebuilds, to pick up the current
+	-- Explorer selection.
 	function handle.build()
 		ensureChrome()
 		if s.running then return end
+		if s.stage == "review" or s.stage == "done" then
+			if s.stage == "review" then
+				setStatus("Restored your batch review. Back starts a new setup.")
+			end
+			return
+		end
 		buildSetup()
+	end
+
+	-- Dock hidden (X, toolbar toggle): hand the user's game UI back right away,
+	-- and leave Adjust for review so no staged clone or camera stays borrowed.
+	function handle.onHidden()
+		if uiPreview then pcall(uiPreview.stop) end
+		if s.stage == "adjust" and not s.running and s.leaveToReview then
+			pcall(s.leaveToReview)
+		end
+		if ui then pcall(ui.closeMenus) end
 	end
 
 	function handle.isRunning()
@@ -2107,6 +2405,12 @@ function BatchUI.create(deps)
 		-- restore cycle (isRunning stays true until then).
 		s.cancel = true
 		if not s.running then restoreActiveStage() end
+		-- Hand the user's game UI back and free review images.
+		if uiPreview then pcall(uiPreview.stop) end
+		if s.reviewItems then
+			releaseThumbs(s.reviewItems)
+			s.reviewItems = nil
+		end
 		if ui then pcall(ui.closeMenus) end
 	end
 

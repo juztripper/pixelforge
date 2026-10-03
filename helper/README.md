@@ -107,6 +107,14 @@ When uploading is set up:
 In save-only mode the menu is just `1` set up uploading, `2` change the save
 folder, `o` open the save folder, and `q` quit.
 
+Every upload in the recent-activity list shows how long Roblox took (for
+example `Uploaded Sword · 2.1s`), and the Session line shows the average. If
+those numbers climb, the slowdown is on Roblox's side, not your machine.
+
+During a Batch Export the dashboard switches to a progress bar. Uploads run up
+to three at a time and automatically slow down if Roblox rate-limits, so one
+failed icon never stops the rest of the batch.
+
 ---
 
 ## Saving PNGs

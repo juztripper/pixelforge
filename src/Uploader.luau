@@ -21,6 +21,19 @@ local HttpService = game:GetService("HttpService")
 
 local Uploader = {}
 
+-- itch.io build only: a sibling "DirectUpload" ModuleScript (itch/DirectUpload.luau,
+-- added by itch.project.json) uploads straight from Studio with no Node.js.
+-- The Creator Store build does not contain it, so this stays nil there.
+do
+	local module = script.Parent:FindFirstChild("DirectUpload")
+	if module and module:IsA("ModuleScript") then
+		local ok, loaded = pcall(require, module)
+		if ok and type(loaded) == "table" and type(loaded.upload) == "function" then
+			Uploader.direct = loaded
+		end
+	end
+end
+
 -- Must match the default PORT in helper/src.js.
 local BASE_URL = "http://localhost:34890"
 local EXPECTED_PROTOCOL_VERSION = "6"
@@ -85,14 +98,42 @@ local function translateNetworkError(raw: any): string
 	return "Upload helper error: " .. s
 end
 
+-- True when the request provably never reached the Uploader (refused/failed
+-- connection). Studio shares ONE HTTP budget across every installed plugin,
+-- and a busy neighbour (MCP bridges were the real-world case) makes localhost
+-- connections fail intermittently. Those are always safe to retry; a timeout
+-- is NOT, because an upload may already be creating the asset.
+local function neverReached(raw: any): boolean
+	local s = tostring(raw)
+	return string.find(s, "ConnectFail", 1, true) ~= nil
+		or string.find(s, "ConnectionRefused", 1, true) ~= nil
+		or string.find(s, "Connection refused", 1, true) ~= nil
+end
+
+local RETRY_DELAYS = { 0.4, 1.0, 2.0 }
+
+-- RequestAsync with bounded retries for connections that never landed.
+local function requestWithRetry(request: any): (boolean, any)
+	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	for _, delay in RETRY_DELAYS do
+		if ok or not neverReached(resp) then break end
+		task.wait(delay)
+		ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	end
+	return ok, resp
+end
+
 -- Returns the Uploader's full readiness state. `/ping` deliberately exposes
 -- only non-sensitive local information: whether uploading is configured, the
 -- save folder, and the helper protocol version. Keeping this structured lets
 -- the UI distinguish "offline" from the perfectly valid save-only mode.
-function Uploader.getStatus(): any
+-- `latencyMs` and `features` feed diagnostics and the chunked batch path.
+local function helperStatus(): any
+	local started = os.clock()
 	local ok, resp = pcall(function()
 		return HttpService:RequestAsync({ Url = BASE_URL .. "/ping", Method = "GET" })
 	end)
+	local latencyMs = math.floor((os.clock() - started) * 1000 + 0.5)
 	if not ok or not resp.Success then
 		return {
 			running = false,
@@ -117,6 +158,12 @@ function Uploader.getStatus(): any
 			error = "PixelForge and the Uploader versions don't match. Close the Uploader, run npx pixelforge-uploader@latest, then try again.",
 		}
 	end
+	local features = {}
+	if type(dec.features) == "table" then
+		for _, name in dec.features do
+			if type(name) == "string" then features[name] = true end
+		end
+	end
 	return {
 		running = true,
 		configured = dec.configured == true,
@@ -125,13 +172,22 @@ function Uploader.getStatus(): any
 		version = protocolVersion,
 		protocolVersion = protocolVersion,
 		packageVersion = if type(dec.packageVersion) == "string" then dec.packageVersion else nil,
+		features = features,
+		latencyMs = latencyMs,
 	}
+end
+
+-- Readiness plus `direct` (itch build: uploading works without the Uploader).
+function Uploader.getStatus(): any
+	local status = helperStatus()
+	status.direct = Uploader.direct ~= nil
+	return status
 end
 
 -- Sends raw RGBA pixels to the Uploader, which encodes the PNG and uploads it.
 -- Returns (true, imageId, nil) on success or (false, errorMessage). The nil
 -- third value keeps the (imageId, decalId) shape some callers destructure.
-function Uploader.upload(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string, string?)
+local function helperUpload(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string, string?)
 	local headers = {
 		["Content-Type"] = "application/octet-stream",
 		["x-pf-width"] = tostring(opts.width),
@@ -144,7 +200,7 @@ function Uploader.upload(rgba: string, opts: { width: number, height: number, na
 		Headers = headers,
 		Body = rgba,
 	}
-	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	local ok, resp = requestWithRetry(request)
 	if not ok then
 		return false, translateNetworkError(resp)
 	end
@@ -159,6 +215,21 @@ function Uploader.upload(rgba: string, opts: { width: number, height: number, na
 		return false, "Unexpected response from the PixelForge Uploader."
 	end
 	return true, tostring(dec.imageId), nil
+end
+
+-- Upload one icon. In the itch build, Direct upload goes first (no Node.js
+-- needed); if it can't (beta off, icon too large) the local Uploader is tried,
+-- and if that is not running either the Direct error is returned since it is
+-- the actionable one. The Store build always uses the Uploader.
+function Uploader.upload(rgba: string, opts: { width: number, height: number, name: string? }): (boolean, string, string?)
+	if Uploader.direct then
+		local ok, idOrError = Uploader.direct.upload(rgba, opts)
+		if ok then return true, idOrError, nil end
+		local helperOk, helperId = helperUpload(rgba, opts)
+		if helperOk then return true, helperId, nil end
+		return false, idOrError
+	end
+	return helperUpload(rgba, opts)
 end
 
 -- Sends the same raw RGBA pixels to the Uploader, which encodes the PNG and
@@ -182,7 +253,7 @@ function Uploader.save(rgba: string, opts: { width: number, height: number, name
 		Headers = headers,
 		Body = rgba,
 	}
-	local ok, resp = pcall(function() return HttpService:RequestAsync(request) end)
+	local ok, resp = requestWithRetry(request)
 	if not ok then
 		return false, translateNetworkError(resp)
 	end
@@ -197,6 +268,69 @@ function Uploader.save(rgba: string, opts: { width: number, height: number, name
 		return false, "Unexpected response from the PixelForge Uploader."
 	end
 	return true, tostring(dec.path)
+end
+
+-- Several icons in ONE localhost request (Uploader feature "batch-v2"). Batch
+-- Export uses it so a 100-icon export is ~15 Studio HTTP calls instead of 200:
+-- that is what keeps batches reliable while other plugins share Studio's HTTP
+-- budget. The Uploader saves/uploads each entry independently (bounded
+-- concurrency, Roblox 429/5xx backoff) and reports per-entry results.
+--   entries: { { rgba = string, width, height, name, mode? } } (per-entry
+--            mode lets Retry redo only the half that failed)
+--   opts:    { mode = "save" | "upload" | "both", subdir? }
+-- Returns (true, results) with results[i] = { ok, savedPath?, imageId?,
+-- saveError?, uploadError?, error? } in entry order, or (false, message) when
+-- the request itself failed.
+Uploader.BATCH_MAX_ENTRIES = 256
+
+function Uploader.batch(entries: { any }, opts: { mode: string, subdir: string? }): (boolean, any)
+	local manifest = table.create(#entries)
+	local bodies = table.create(#entries)
+	for i, entry in entries do
+		manifest[i] = { w = entry.width, h = entry.height, name = entry.name or "Icon", mode = entry.mode }
+		bodies[i] = entry.rgba
+	end
+	local headers = {
+		["Content-Type"] = "application/octet-stream",
+		["x-pf-mode"] = opts.mode,
+		["x-pf-manifest-b64"] = base64Encode(HttpService:JSONEncode(manifest)),
+	}
+	if opts.subdir and opts.subdir ~= "" then
+		Uploader.addTextHeader(headers, "x-pf-subdir", opts.subdir)
+	end
+	local ok, resp = requestWithRetry({
+		Url = BASE_URL .. "/batch",
+		Method = "POST",
+		Headers = headers,
+		Body = table.concat(bodies),
+	})
+	if not ok then
+		return false, translateNetworkError(resp)
+	end
+	local okDec, dec = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+	if not resp.Success then
+		if okDec and type(dec) == "table" and type(dec.error) == "string" then
+			return false, dec.error
+		end
+		return false, "Batch request failed (HTTP " .. tostring(resp.StatusCode) .. ")."
+	end
+	if not okDec or type(dec) ~= "table" or type(dec.results) ~= "table" or #dec.results ~= #entries then
+		return false, "Unexpected response from the PixelForge Uploader."
+	end
+	local results = table.create(#entries)
+	for i, r in dec.results do
+		results[i] = {
+			ok = r.ok == true,
+			savedPath = if type(r.savedPath) == "string" then r.savedPath
+				elseif type(r.path) == "string" then r.path else nil,
+			-- JSON null decodes to nil, so a missing id is simply absent.
+			imageId = if r.imageId ~= nil then tostring(r.imageId) else nil,
+			saveError = if type(r.saveError) == "string" then r.saveError else nil,
+			uploadError = if type(r.uploadError) == "string" then r.uploadError else nil,
+			error = if type(r.error) == "string" then r.error else nil,
+		}
+	end
+	return true, results
 end
 
 return Uploader

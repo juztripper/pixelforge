@@ -15,6 +15,11 @@ local CaptureMath = {}
 -- and ring the silhouette with a dark halo. Alpha itself is plain bilinear, so
 -- for fully-opaque images (Solid mode, all alpha = 255) the result is identical
 -- to the old straight interpolation.
+--
+-- `transparentOutside` treats taps beyond the source as fully transparent
+-- instead of clamping to the edge. Silhouette Fit and effect-space fitting use
+-- it when the new crop extends past the captured region, which is background
+-- by construction there.
 function CaptureMath.resizeAndCrop(
 	srcBuf: buffer,
 	srcW: number,
@@ -24,20 +29,27 @@ function CaptureMath.resizeAndCrop(
 	cropW: number,
 	cropH: number,
 	targetW: number,
-	targetH: number
+	targetH: number,
+	transparentOutside: boolean?
 ): buffer
 	local out = buffer.create(targetW * targetH * 4)
+	local outside = transparentOutside == true
 	for y = 0, targetH - 1 do
 		local fy = cropY + ((y + 0.5) / targetH) * cropH - 0.5
 		local y0 = math.floor(fy)
-		local y1 = math.min(y0 + 1, srcH - 1)
 		local ty = fy - y0
+		-- Out-of-range rows contribute zero alpha (and therefore no colour).
+		local rowIn0 = if outside then (y0 >= 0 and y0 < srcH) else true
+		local rowIn1 = if outside then (y0 + 1 >= 0 and y0 + 1 < srcH) else true
+		local y1 = math.max(0, math.min(y0 + 1, srcH - 1))
 		y0 = math.max(0, math.min(y0, srcH - 1))
 		for x = 0, targetW - 1 do
 			local fx = cropX + ((x + 0.5) / targetW) * cropW - 0.5
 			local x0 = math.floor(fx)
-			local x1 = math.min(x0 + 1, srcW - 1)
 			local tx = fx - x0
+			local colIn0 = if outside then (x0 >= 0 and x0 < srcW) else true
+			local colIn1 = if outside then (x0 + 1 >= 0 and x0 + 1 < srcW) else true
+			local x1 = math.max(0, math.min(x0 + 1, srcW - 1))
 			x0 = math.max(0, math.min(x0, srcW - 1))
 
 			local i00 = (y0 * srcW + x0) * 4
@@ -46,10 +58,10 @@ function CaptureMath.resizeAndCrop(
 			local i11 = (y1 * srcW + x1) * 4
 
 			-- Spatial bilinear weights for the four taps.
-			local w00 = (1 - tx) * (1 - ty)
-			local w01 = tx * (1 - ty)
-			local w10 = (1 - tx) * ty
-			local w11 = tx * ty
+			local w00 = if rowIn0 and colIn0 then (1 - tx) * (1 - ty) else 0
+			local w01 = if rowIn0 and colIn1 then tx * (1 - ty) else 0
+			local w10 = if rowIn1 and colIn0 then (1 - tx) * ty else 0
+			local w11 = if rowIn1 and colIn1 then tx * ty else 0
 
 			local a00 = buffer.readu8(srcBuf, i00 + 3)
 			local a01 = buffer.readu8(srcBuf, i01 + 3)
@@ -125,18 +137,62 @@ end
 -- plate is supplied (legacy/pure callers), the old four-corner average remains
 -- as a conservative fallback.
 --
--- The clean plate also lets us retain graded post effects which extend beyond
--- the linear subject silhouette (Bloom, blur, sun rays). Hiding a large bright
--- subject can, however, move the renderer's adaptive exposure between the
--- subject and clean-plate frames. Before comparing them, we learn a per-channel
--- clean-plate -> subject-frame mapping from pixels the linear matte proves are
--- background. This removes coherent whole-frame exposure drift without erasing
--- localized effects. We then union the Retro matte with the smallest residual
--- graded-difference alpha available from 8-bit RGB:
--- max(abs(colour - exposureMatchedBackground)) / 255. Differences of two bytes
--- or less are treated as capture noise. A wholly outside glow pixel then
--- survives with enough alpha to encode its graded difference; legacy callers
--- without a clean plate keep the original Retro-only alpha behaviour.
+-- Hiding a large bright subject can move the renderer's adaptive exposure
+-- between the subject and clean-plate frames. Before comparing them, we learn a
+-- per-channel clean-plate -> subject-frame mapping from pixels the linear matte
+-- proves are background, removing coherent whole-frame drift.
+--
+-- `keepEffects` (opt-in, "Keep glow & bloom") additionally keeps graded post
+-- effects which extend beyond the linear silhouette (Bloom, Neon glow, sun
+-- rays) by unioning the matte with the graded difference
+-- max(abs(colour - exposureMatchedBackground)) / 255. In 2.1-2.2 this union was
+-- always on with a 2-byte floor, and it was the root cause of three reports:
+-- frame-to-frame render noise became grain across the whole background, bright
+-- subjects grew a white Bloom halo, and outlines traced the halo around Neon
+-- parts instead of the model. So it is now opt-in and gated twice: the
+-- difference must survive a 3x3 mean above EFFECT_NOISE_FLOOR (isolated noise
+-- spikes average away, smooth glow does not), and it may only appear within a
+-- band around the real silhouette (glow belongs to the subject; a speck far
+-- away cannot). Without it the alpha is the exact geometric Retro matte.
+local EFFECT_NOISE_FLOOR = 6
+local EFFECT_BAND_FRACTION = 0.06
+
+-- Pixels of `mask` (one byte per pixel, nonzero = set) within a Chebyshev
+-- `radius`, as a 0/1 byte buffer. Separable running counts keep it O(W*H)
+-- regardless of radius.
+local function dilateBinary(mask: buffer, width: number, height: number, radius: number): buffer
+	local readu8, writeu8 = buffer.readu8, buffer.writeu8
+	local horizontal = buffer.create(width * height)
+	for y = 0, height - 1 do
+		local row = y * width
+		local count = 0
+		for x = 0, math.min(width - 1, radius) do
+			if readu8(mask, row + x) ~= 0 then count += 1 end
+		end
+		for x = 0, width - 1 do
+			writeu8(horizontal, row + x, if count > 0 then 1 else 0)
+			local leaving = x - radius
+			local entering = x + radius + 1
+			if leaving >= 0 and readu8(mask, row + leaving) ~= 0 then count -= 1 end
+			if entering < width and readu8(mask, row + entering) ~= 0 then count += 1 end
+		end
+	end
+	local out = buffer.create(width * height)
+	for x = 0, width - 1 do
+		local count = 0
+		for y = 0, math.min(height - 1, radius) do
+			count += readu8(horizontal, y * width + x)
+		end
+		for y = 0, height - 1 do
+			writeu8(out, y * width + x, if count > 0 then 1 else 0)
+			local leaving = y - radius
+			local entering = y + radius + 1
+			if leaving >= 0 then count -= readu8(horizontal, leaving * width + x) end
+			if entering < height then count += readu8(horizontal, entering * width + x) end
+		end
+	end
+	return out
+end
 --
 -- `outBuf` is optional and may alias `colorBuf`; exposure matching finishes its
 -- read-only calibration pass before output begins, and each compositing source
@@ -189,7 +245,8 @@ function CaptureMath.reverseBlend(
 	width: number,
 	height: number,
 	backgroundBuf: buffer?,
-	outBuf: buffer?
+	outBuf: buffer?,
+	keepEffects: boolean?
 ): buffer
 	local n = width * height
 	local out = outBuf or buffer.create(n * 4)
@@ -283,6 +340,65 @@ function CaptureMath.reverseBlend(
 	local pedG = if bgN > 0 then bgG / bgN else 0
 	local pedB = if bgN > 0 then bgB / bgN else 0
 
+	-- Opt-in effect retention: decide up front, per pixel, where a graded
+	-- difference may become alpha (see the EFFECT_* notes above).
+	local effectGate: buffer? = nil
+	if keepEffects == true and backgroundBuf then
+		local readu8, writeu8 = buffer.readu8, buffer.writeu8
+		local difference = buffer.create(n)
+		local matteMask = buffer.create(n)
+		for i = 0, n - 1 do
+			local o = i * 4
+			local matteAlpha = math.max(
+				1 - (readu8(whiteBuf, o + 0) - readu8(blackBuf, o + 0)) / 255,
+				1 - (readu8(whiteBuf, o + 1) - readu8(blackBuf, o + 1)) / 255,
+				1 - (readu8(whiteBuf, o + 2) - readu8(blackBuf, o + 2)) / 255
+			)
+			if matteAlpha > SNAP_LO then writeu8(matteMask, i, 1) end
+			local bgR = readu8(backgroundBuf, o + 0)
+			local bgG = readu8(backgroundBuf, o + 1)
+			local bgB = readu8(backgroundBuf, o + 2)
+			if plateMaps then
+				bgR = plateMaps[1][bgR + 1]
+				bgG = plateMaps[2][bgG + 1]
+				bgB = plateMaps[3][bgB + 1]
+			end
+			writeu8(difference, i, math.min(255, math.max(
+				math.abs(readu8(colorBuf, o + 0) - bgR),
+				math.abs(readu8(colorBuf, o + 1) - bgG),
+				math.abs(readu8(colorBuf, o + 2) - bgB)
+			)))
+		end
+		local bandRadius = math.max(4, math.floor(math.max(width, height) * EFFECT_BAND_FRACTION + 0.5))
+		local gate = dilateBinary(matteMask, width, height, bandRadius)
+		-- 3x3 mean over in-bounds BACKGROUND neighbours only: the subject's own
+		-- pixels differ hugely from the clean plate and would otherwise wave
+		-- through every noise spike along the silhouette. Subject pixels need no
+		-- gate (their matte already wins). Reuses the band buffer in place: each
+		-- pixel only clears its own entry.
+		for y = 0, height - 1 do
+			for x = 0, width - 1 do
+				local i = y * width + x
+				if readu8(gate, i) ~= 0 and readu8(matteMask, i) == 0 then
+					local sum, count = 0, 0
+					for yy = math.max(0, y - 1), math.min(height - 1, y + 1) do
+						local row = yy * width
+						for xx = math.max(0, x - 1), math.min(width - 1, x + 1) do
+							if readu8(matteMask, row + xx) == 0 then
+								sum += readu8(difference, row + xx)
+								count += 1
+							end
+						end
+					end
+					if sum <= EFFECT_NOISE_FLOOR * count then
+						writeu8(gate, i, 0)
+					end
+				end
+			end
+		end
+		effectGate = gate
+	end
+
 	-- Below SNAP_LO -> fully transparent, above SNAP_HI -> fully opaque. A gentle
 	-- snap only (the linear/fog setup yields clean mattes) so genuine
 	-- anti-aliased edges survive; it just kills sensor-noise speckle that would
@@ -326,13 +442,12 @@ function CaptureMath.reverseBlend(
 			colorR = buffer.readu8(colorBuf, o + 0)
 			colorG = buffer.readu8(colorBuf, o + 1)
 			colorB = buffer.readu8(colorBuf, o + 2)
-			local maxDifference = math.max(
-				math.abs((colorR :: number) - localBgR),
-				math.abs((colorG :: number) - localBgG),
-				math.abs((colorB :: number) - localBgB)
-			)
-			if maxDifference > 2 then
-				effectAlpha = maxDifference / 255
+			if effectGate and buffer.readu8(effectGate, i) ~= 0 then
+				effectAlpha = math.max(
+					math.abs((colorR :: number) - localBgR),
+					math.abs((colorG :: number) - localBgG),
+					math.abs((colorB :: number) - localBgB)
+				) / 255
 			end
 		end
 		local alpha = math.max(matteAlpha, effectAlpha)
@@ -681,13 +796,19 @@ end
 --   radius : pixels of stroke width outward from the silhouette (0 = no-op)
 --   color  : stroke color
 --   opacity: 0..1 scaling on the stroke alpha
+--   alphaSrc: optional buffer whose alpha defines the silhouette (see
+--             coreAlphaSource); the stroke still composites under srcBuf
+--   skipInset: the caller already reserved room (fitWithMargin), so do not
+--             shrink the content again
 function CaptureMath.applyOutline(
 	srcBuf: buffer,
 	width: number,
 	height: number,
 	radius: number,
 	color: Color3,
-	opacity: number
+	opacity: number,
+	alphaSrc: buffer?,
+	skipInset: boolean?
 ): buffer
 	local total = width * height
 	local out = buffer.create(total * 4)
@@ -695,8 +816,10 @@ function CaptureMath.applyOutline(
 		buffer.copy(out, 0, srcBuf, 0, total * 4)
 		return out
 	end
-	local inset = insetForOutline(srcBuf, width, height, radius)
-	local dilated = dilateAlpha(inset, width, height, radius)
+	local pad = if skipInset then 0 else radius
+	local inset = insetForOutline(srcBuf, width, height, pad)
+	local shape = if alphaSrc then insetForOutline(alphaSrc, width, height, pad) else inset
+	local dilated = dilateAlpha(shape, width, height, radius)
 	local sr = color.R * 255
 	local sg = color.G * 255
 	local sb = color.B * 255
@@ -704,7 +827,9 @@ function CaptureMath.applyOutline(
 		local off = i * 4
 		local origA = buffer.readu8(inset, off + 3)
 		local dA = buffer.readu8(dilated, i)
-		local addA = math.max(0, dA - origA) * opacity
+		-- The stroke fills where the dilated silhouette exceeds the silhouette
+		-- itself; with a core shape that includes under a kept glow halo.
+		local addA = math.max(0, dA - buffer.readu8(shape, off + 3)) * opacity
 
 		local srcAf = origA / 255
 		local outAf = addA / 255
@@ -895,7 +1020,8 @@ function CaptureMath.applyDropShadow(
 	offsetY: number,
 	blurRadius: number,
 	color: Color3,
-	opacity: number
+	opacity: number,
+	alphaSrc: buffer?
 ): buffer
 	local total = width * height
 	if total == 0 or opacity <= 0 then
@@ -904,11 +1030,12 @@ function CaptureMath.applyDropShadow(
 		return out
 	end
 
+	local shapeBuf = alphaSrc or srcBuf
 	local shiftedAlpha = buffer.create(total)
 	for y = 0, height - 1 do
 		for x = 0, width - 1 do
 			-- output(x,y) = source(x-offset), which moves the silhouette by offset.
-			local a = sampleAlpha(srcBuf, width, height, x - offsetX, y - offsetY)
+			local a = sampleAlpha(shapeBuf, width, height, x - offsetX, y - offsetY)
 			buffer.writeu8(shiftedAlpha, y * width + x, math.clamp(math.floor(a + 0.5), 0, 255))
 		end
 	end
@@ -971,7 +1098,8 @@ function CaptureMath.applyOuterGlow(
 	height: number,
 	radius: number,
 	color: Color3,
-	opacity: number
+	opacity: number,
+	alphaSrc: buffer?
 ): buffer
 	local total = width * height
 	local roundedRadius = math.max(0, math.floor(radius + 0.5))
@@ -981,9 +1109,10 @@ function CaptureMath.applyOuterGlow(
 		return out
 	end
 
+	local shapeBuf = alphaSrc or srcBuf
 	local sourceAlpha = buffer.create(total)
 	for i = 0, total - 1 do
-		buffer.writeu8(sourceAlpha, i, buffer.readu8(srcBuf, i * 4 + 3))
+		buffer.writeu8(sourceAlpha, i, buffer.readu8(shapeBuf, i * 4 + 3))
 	end
 	local glowAlpha = softenAlpha(sourceAlpha, width, height, roundedRadius)
 	return compositeTintUnder(srcBuf, glowAlpha, width, height, color, opacity)
@@ -1068,6 +1197,171 @@ end
 
 -- Compute the centered crop rect (in source pixels) that fits the target
 -- aspect ratio inside a source image. Returns (cropX, cropY, cropW, cropH).
+-- Inclusive bounding box of pixels with alpha above `threshold` (0..255,
+-- default 2: alpha-quantisation dust must not define the silhouette). Returns
+-- nil for an empty image.
+function CaptureMath.alphaBounds(
+	buf: buffer,
+	width: number,
+	height: number,
+	threshold: number?
+): (number?, number?, number?, number?)
+	local cut = threshold or 2
+	local readu8 = buffer.readu8
+	local minX, minY, maxX, maxY = width, height, -1, -1
+	for y = 0, height - 1 do
+		local row = y * width
+		local first = -1
+		for x = 0, width - 1 do
+			if readu8(buf, (row + x) * 4 + 3) > cut then
+				first = x
+				break
+			end
+		end
+		if first >= 0 then
+			if y < minY then minY = y end
+			maxY = y
+			if first < minX then minX = first end
+			-- Scan back from the right edge only as far as the current maximum.
+			for x = width - 1, math.max(first, maxX + 1), -1 do
+				if readu8(buf, (row + x) * 4 + 3) > cut then
+					maxX = x
+					break
+				end
+			end
+		end
+	end
+	if maxY < 0 then return nil, nil, nil, nil end
+	if maxX < minX then maxX = minX end
+	return minX, minY, maxX, maxY
+end
+
+-- Effect-safe fit ("Reserve space for effects"): guarantee `margin` px of
+-- transparent border around the visible content so outlines, glows, shadows
+-- and sketch strokes fade out instead of clipping at the canvas edge. Content
+-- that already has room is returned untouched (same buffer, false); otherwise
+-- it is scaled down only as much as needed and nudged the minimum distance,
+-- so a centred icon stays centred and an off-centre layout is respected.
+function CaptureMath.fitWithMargin(src: buffer, width: number, height: number, margin: number): (buffer, boolean)
+	local m = math.max(0, margin)
+	if m <= 0 then return src, false end
+	local minX, minY, maxX, maxY = CaptureMath.alphaBounds(src, width, height)
+	if not minX then return src, false end
+	local x0, y0, x1, y1 = minX :: number, minY :: number, (maxX :: number) + 1, (maxY :: number) + 1
+	if x0 >= m and y0 >= m and width - x1 >= m and height - y1 >= m then
+		return src, false
+	end
+	local bw, bh = x1 - x0, y1 - y0
+	local s = math.min(1, (width - 2 * m) / bw, (height - 2 * m) / bh)
+	s = math.max(s, 0.05)
+	local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+	local halfW, halfH = bw * s / 2, bh * s / 2
+	local function place(center: number, half: number, size: number): number
+		local lo, hi = m + half, size - m - half
+		if lo > hi then return size / 2 end
+		return math.clamp(center, lo, hi)
+	end
+	local tx = place(cx, halfW, width)
+	local ty = place(cy, halfH, height)
+	-- Output pixel x samples source cx + (x - tx) / s.
+	local out = CaptureMath.resizeAndCrop(
+		src, width, height,
+		cx - tx / s, cy - ty / s, width / s, height / s,
+		width, height, true
+	)
+	return out, true
+end
+
+-- Silhouette Fit: refine an Auto Fit crop to the subject's ACTUAL rendered
+-- silhouette. Auto Fit solves against part bounding boxes (the only geometry a
+-- store plugin can read without the mesh APIs that trip the Creator Store
+-- scanner), which is loose and off-centre on rolled or irregular models. The
+-- capture already has the exact alpha, so: centre the crop on the alpha bounds
+-- and size it so the limiting axis fills the frame minus `padding` (fraction
+-- per edge, 0..0.2).
+--
+-- Never zooms past one source pixel per output pixel (`limited` reports that,
+-- so the caller can move the camera and re-shoot at full sharpness). Returns
+-- nil when there is nothing to improve or the subject touches the frame (a
+-- clipped silhouette has unknown true bounds, so WYSIWYG wins). The returned
+-- crop may extend past the buffer: sample it with transparentOutside.
+--   dx, dy      : silhouette-centre offset from the crop centre, crop fractions
+--   zoom        : crop width / width the framing needs (> 1 = camera should
+--                 move closer); this drives the camera correction
+--   appliedZoom : what the returned crop itself applied (<= zoom)
+function CaptureMath.silhouetteCrop(
+	buf: buffer,
+	bufW: number,
+	bufH: number,
+	cropX: number,
+	cropY: number,
+	cropW: number,
+	cropH: number,
+	outW: number,
+	outH: number,
+	padding: number
+): any?
+	local minX, minY, maxX, maxY = CaptureMath.alphaBounds(buf, bufW, bufH, 8)
+	if not minX then return nil end
+	local x0, y0 = minX :: number, minY :: number
+	local x1, y1 = (maxX :: number) + 1, (maxY :: number) + 1
+	-- The buffer is only the crop plus a 1 px read gutter, so a silhouette the
+	-- frame cut simply ends AT the crop edge. Treat edge contact as cut: its
+	-- true bounds are unknown, and refitting would move the camera on a guess.
+	local slack = 0.5
+	if x0 <= cropX + slack or y0 <= cropY + slack
+		or x1 >= cropX + cropW - slack or y1 >= cropY + cropH - slack then
+		return nil
+	end
+	local bw, bh = math.max(1, x1 - x0), math.max(1, y1 - y0)
+	local aspect = outW / outH
+	local inner = 1 - 2 * math.clamp(padding, 0, 0.2)
+	local needW = math.max(bw, bh * aspect) / inner
+	local minW = math.min(cropW, outW)
+	local w = math.max(needW, minW)
+	local h = w / aspect
+	local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+	local dx = (cx - (cropX + cropW / 2)) / cropW
+	local dy = (cy - (cropY + cropH / 2)) / cropH
+	-- What the framing NEEDS (for the camera) vs what this crop could apply
+	-- without upscaling. When the frame is already about output-sized (the
+	-- Device Simulator supersamples to exactly that), the crop can only
+	-- re-centre, and the camera must do the zooming.
+	local desiredZoom = cropW / needW
+	if math.abs(dx) < 0.002 and math.abs(dy) < 0.002 and math.abs(desiredZoom - 1) < 0.004 then
+		return nil
+	end
+	return {
+		x = cx - w / 2,
+		y = cy - h / 2,
+		w = w,
+		h = h,
+		dx = dx,
+		dy = dy,
+		zoom = desiredZoom,
+		appliedZoom = cropW / w,
+		limited = needW < minW - 0.5,
+	}
+end
+
+-- Alpha source for silhouette effects on a capture that kept glow/bloom: the
+-- soft halo (low alpha) is remapped away so Outline / Outer glow / Drop shadow
+-- hug the solid model instead of tracing the glow around Neon parts. RGB is
+-- copied but irrelevant; callers pass this only as the effects' alpha source.
+function CaptureMath.coreAlphaSource(src: buffer, width: number, height: number): buffer
+	local total = width * height
+	local out = buffer.create(total * 4)
+	buffer.copy(out, 0, src, 0, total * 4)
+	local LO, HI = 0.35 * 255, 0.65 * 255
+	for i = 0, total - 1 do
+		local o = i * 4 + 3
+		local a = buffer.readu8(src, o)
+		local t = math.clamp((a - LO) / (HI - LO), 0, 1)
+		buffer.writeu8(out, o, math.floor(t * t * (3 - 2 * t) * 255 + 0.5))
+	end
+	return out
+end
+
 function CaptureMath.computeCrop(srcW: number, srcH: number, iconW: number, iconH: number): (number, number, number, number)
 	local iconAR = iconW / iconH
 	local vpAR = srcW / srcH

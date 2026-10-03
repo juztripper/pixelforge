@@ -105,4 +105,59 @@ do
 	assert(values.orbitPitch == 0)
 end
 
+-- 2.5.0 fields: pre-2.5 presets gain safe defaults (no style, effects kept
+-- inside the canvas, clean matte without kept glow); hostile values degrade.
+do
+	local values = Presets.sanitizeValues(legacyValues())
+	assert(values ~= nil)
+	assert(values.styleMode == "Original", "legacy presets have no style")
+	assert(values.reserveEffectSpace == true, "effects stay inside the image by default")
+	assert(values.keepGlow == false, "glow retention is opt-in")
+	assert(values.styleAmount == 0.75 and values.styleSize == 2, "style defaults")
+	assert(values.styleColorA[1] == 0 and values.styleColorB[1] == 1, "style colours are {R,G,B}")
+
+	local raw = legacyValues()
+	raw.styleMode = "Watercolor"
+	raw.styleAmount = 9
+	raw.styleSize = 0 / 0
+	raw.styleColorA = "red"
+	raw.keepGlow = "yes"
+	local hostile = Presets.sanitizeValues(raw)
+	assert(hostile ~= nil)
+	assert(hostile.styleMode == "Original", "unknown style falls back")
+	assert(hostile.styleAmount == 1, "amount clamps to 0..1")
+	assert(hostile.styleSize == 2, "NaN size falls back to the default")
+	assert(hostile.styleColorA[1] == 0, "bad colour falls back")
+	assert(hostile.keepGlow == false, "non-boolean keepGlow falls back")
+
+	local styled = legacyValues()
+	styled.styleMode = "Pixel art"
+	styled.styleSize = 12
+	styled.keepGlow = true
+	local kept = Presets.sanitizeValues(styled)
+	assert(kept ~= nil and kept.styleMode == "Pixel art" and kept.styleSize == 12 and kept.keepGlow == true)
+end
+
+-- The one effect field spec drives every serializer: each field survives a
+-- sanitize round trip, and outlineEnabled still derives from thickness.
+do
+	local raw = legacyValues()
+	raw.outlineThickness = 6
+	local values = Presets.sanitizeValues(raw)
+	assert(values ~= nil)
+	for _, field in Presets.EFFECT_FIELDS do
+		assert(values[field.key] ~= nil, "missing effect field " .. field.key)
+	end
+	assert(values.outlineEnabled == true, "legacy thickness implies an enabled outline")
+	local again = Presets.sanitizeValues(values)
+	assert(again ~= nil)
+	for _, field in Presets.EFFECT_FIELDS do
+		if field.kind == "rgb" then
+			assert(again[field.key][1] == values[field.key][1], "colour round trip " .. field.key)
+		else
+			assert(again[field.key] == values[field.key], "round trip " .. field.key)
+		end
+	end
+end
+
 print("Preset migration regressions passed")

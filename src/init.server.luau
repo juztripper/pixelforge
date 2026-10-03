@@ -34,6 +34,7 @@ local CaptureModule = require(script:WaitForChild("Capture"))
 local CaptureHUD = require(script:WaitForChild("CaptureHUD"))
 local CameraRig = require(script:WaitForChild("CameraRig"))
 local SessionModule = require(script:WaitForChild("Session"))
+local UIPreviewModule = require(script:WaitForChild("UIPreview"))
 local AnimationPoseModule = require(script:WaitForChild("AnimationPose"))
 local EditorUI = require(script:WaitForChild("EditorUI"))
 local Dialogs = require(script:WaitForChild("Dialogs"))
@@ -61,7 +62,7 @@ local DEFAULT_SOLID_BG = Color3.fromRGB(40, 44, 52)
 
 -- Accessibility preferences are global UI choices, not capture styling. They
 -- persist independently of presets and deliberately survive Start over.
-local preferences = { version = 1, uiScale = 1.0 }
+local preferences = { version = 1, uiScale = 1.0, saveFolder = "" }
 do
 	local ok, raw = pcall(function()
 		return plugin:GetSetting(SETTING_PREFIX .. "preferences_v1")
@@ -75,6 +76,11 @@ do
 				if distance < bestDistance then best, bestDistance = allowed, distance end
 			end
 			preferences.uiScale = best
+		end
+		-- Optional subfolder of the Uploader save folder for Save PNG (the Uploader
+		-- sanitizes it again, so it can never escape the save folder).
+		if type(raw.saveFolder) == "string" then
+			preferences.saveFolder = string.sub(raw.saveFolder, 1, 80)
 		end
 	end
 	UIModule.setUserScale(preferences.uiScale)
@@ -116,33 +122,10 @@ local state = {
 	cropRect = nil,
 	lastCaptureSourceSize = nil, -- Vector2 of the last screenshot (OS-scale probe)
 	-- Edit params (mirror of the ACTIVE shot; Session owns per-shot copies)
-	hueShift = 0,
-	adjustmentsEnabled = false,
-	saturation = 0,
-	brightness = 0,
-	contrast = 0,
-	outlineThickness = 0,
-	outlineEnabled = false,
-	outlineColor = Color3.fromRGB(0, 0, 0),
-	outlineOpacity = 1.0,
-	chromaticEnabled = false,
-	chromaticAmount = 2,
-	glowEnabled = false,
-	glowRadius = 8,
-	glowColor = Color3.fromRGB(110, 175, 255),
-	glowOpacity = 0.75,
-	shadowEnabled = false,
-	shadowOffsetX = 4,
-	shadowOffsetY = 6,
-	shadowBlur = 8,
-	shadowColor = Color3.fromRGB(0, 0, 0),
-	shadowOpacity = 0.55,
-	innerShadowEnabled = false,
-	innerShadowOffsetX = 3,
-	innerShadowOffsetY = 3,
-	innerShadowBlur = 6,
-	innerShadowColor = Color3.fromRGB(0, 0, 0),
-	innerShadowOpacity = 0.35,
+	-- are seeded from Presets.EFFECT_FIELDS right after this table.
+	keepGlow = false, -- capture: keep graded Bloom/Neon glow as alpha (opt-in)
+	capturedKeptGlow = false, -- the active shot was captured with keepGlow
+	captureSuspended = false, -- session open but HUD set aside while PixelForge Studio is open
 	-- Active capture surface (rebuilt by Capture.run / shot select; never
 	-- aliased with Session shots)
 	capturedName = "",
@@ -160,6 +143,7 @@ local state = {
 	fullEditableImage = nil,
 	lastFitTarget = nil,
 }
+Presets.resetEffects(state)
 
 -- =====================================================================
 -- Preset persistence (model + whole-view lists; separate keys, never mixed)
@@ -276,6 +260,10 @@ local rig = CameraRig.create({
 })
 
 local session = SessionModule.create({ CaptureMath = CaptureMath })
+-- Live "Preview in my UI". Restore anything a crashed session left borrowed
+-- before any UI can bind new elements.
+UIPreviewModule.recover()
+local uiPreview = UIPreviewModule.create()
 local animationPose = AnimationPoseModule.create({ getSelectedModel = rig.getSelectedModel })
 
 -- Late-bound hook tables (filled in the flow/preset blocks below; the UIs read
@@ -301,6 +289,7 @@ editorUI = EditorUI.create({
 	version = Changelog.VERSION,
 	callbacks = editorCallbacks,
 	presetHooks = presetHooks,
+	uiPreview = uiPreview,
 })
 
 hud = CaptureHUD.create(hudDeps)
@@ -367,6 +356,11 @@ local captureCtl = CaptureModule.create({
 	readKeyA = function() return state.keyA end,
 	readKeyB = function() return state.keyB end,
 	readSolid = function() return state.solidBg end,
+	-- Silhouette Fit: Auto captures report how far the box fit was off; the
+	-- rig folds that into the live camera so the viewport matches the icon.
+	onSilhouetteFit = function(target, info)
+		return rig.applySilhouetteFit(target, info)
+	end,
 	onPlaytestBlocked = function()
 		Dialogs.showPlaytestCapture(plugin, UIModule)
 	end,
@@ -411,8 +405,39 @@ do
 		programmaticWidgetChange = false
 	end
 
+	-- The session is open while the capture HUD is up OR while it is set aside
+	-- for editing (PixelForge Studio open). Both keep the camera snapshot,
+	-- framing and shots alive; only the overlay differs.
+	local function sessionOpen(): boolean
+		return hud.isActive() or state.captureSuspended == true
+	end
+
+	-- Edit mode: while PixelForge Studio is open the capture overlay steps
+	-- aside (hidden, no input, no light preview) so the viewport and the
+	-- user's own game UI are fully visible for editing and Preview in my UI.
+	-- Closing the dock (or its Capture button) brings the overlay straight back.
+	local function setEditing(editing: boolean)
+		if editing then
+			if not hud.isActive() or hud.isBusy() then return end
+			state.captureSuspended = true
+			lightPreview.close()
+			hud.setActive(false)
+		elseif state.captureSuspended then
+			state.captureSuspended = false
+			if RunService:IsRunning() or massExportActive() then return end
+			hud.setActive(true)
+			hud.refreshFromState()
+			-- Reapply the framing in case the selection moved while editing
+			-- (e.g. picking UI elements for Preview in my UI).
+			task.defer(function()
+				rig.resumeCamera()
+				lightPreview.refresh()
+			end)
+		end
+	end
+
 	setSessionActive = function(active: boolean)
-		if active == hud.isActive() then
+		if active == sessionOpen() then
 			-- The dock is optional while a session is active. Only repair the
 			-- inactive case so stale Studio layout state cannot leave it open.
 			if not active and widget.Enabled then
@@ -436,8 +461,12 @@ do
 			if widget.Enabled then setWidgetEnabled(false) end
 			editorUI.refreshUploaderReadiness()
 		else
+			-- Clear edit mode first: closing the dock below must not bring the
+			-- overlay back.
+			state.captureSuspended = false
 			lightPreview.close()
 			animationPose.clear()
+			uiPreview.stop()
 			hud.setActive(false)
 			rig.rememberCamera()
 			studio.restore()
@@ -470,9 +499,19 @@ do
 			notifyMassBusy()
 			return
 		end
-		-- Closing the dock hides only the post-capture editor. The toolbar button
-		-- is the sole owner of starting/stopping the capture session.
+		-- Opening the dock sets the capture overlay aside; closing it brings the
+		-- overlay back. The toolbar button alone starts/stops the session.
+		setEditing(widget.Enabled)
 	end)
+
+	-- Dock header "Capture" button: back to the viewport capture overlay.
+	editorCallbacks.backToCapture = function()
+		if not sessionOpen() then
+			setSessionActive(true)
+		else
+			setWidgetEnabled(false)
+		end
+	end
 
 	-- Pane prime: left-docked widgets that start closed often render nothing on
 	-- their first real enable ("click 3 times" bug); a hidden enable/disable at
@@ -493,8 +532,11 @@ do
 			notifyMassBusy()
 			return
 		end
-		if not hud.isActive() then
+		if not sessionOpen() then
 			setSessionActive(true)
+		elseif state.captureSuspended then
+			-- Editing: the Capture button means "capture again", not "quit".
+			setWidgetEnabled(false)
 		else
 			setSessionActive(false)
 		end
@@ -572,7 +614,8 @@ do
 			end
 			local readiness = uploader.getStatus()
 			editorUI.applyUploaderState(readiness)
-			if not readiness.running or not readiness.configured then
+			-- The itch build uploads directly from Studio; the Uploader is optional there.
+			if not readiness.direct and (not readiness.running or not readiness.configured) then
 				finish()
 				setStatus(if not readiness.running
 					then readiness.error or "Uploader offline. Open Upload settings, run the command, then try again."
@@ -642,6 +685,7 @@ do
 				width = fullW,
 				height = fullH,
 				name = assetName,
+				subdir = if preferences.saveFolder ~= "" then preferences.saveFolder else nil,
 			})
 			editorUI.refreshActionStates()
 			if not ok then
@@ -669,6 +713,12 @@ openConfigureUpload = function()
 end
 
 editorCallbacks.openUploadSettings = function() openConfigureUpload() end
+editorCallbacks.openHelp = function()
+	Dialogs.showHelp(plugin, UIModule, {
+		getStatus = uploader.getStatus,
+		onConfigureUpload = openConfigureUpload,
+	})
+end
 editorCallbacks.openAbout = function()
 	Dialogs.showAbout(plugin, UIModule, {
 		version = Changelog.VERSION,
@@ -904,6 +954,17 @@ do
 	end
 	editorCallbacks.setUiScale = hudDeps.setUiScale
 	editorCallbacks.getUiScale = function() return state.uiScale end
+	-- Save PNG subfolder (Alex: "it all saves to one folder"). Persisted with the
+	-- other global preferences; empty = the Uploader save folder itself.
+	editorCallbacks.getSaveFolder = function() return preferences.saveFolder end
+	if editorUI.syncSaveFolder then editorUI.syncSaveFolder() end
+	editorCallbacks.setSaveFolder = function(name: string)
+		preferences.saveFolder = string.sub(string.gsub(name or "", "^%s+", ""), 1, 80)
+		preferences.saveFolder = (string.gsub(preferences.saveFolder, "%s+$", ""))
+		pcall(function()
+			plugin:SetSetting(SETTING_PREFIX .. "preferences_v1", preferences)
+		end)
+	end
 	hudDeps.getPresetNames = function()
 		local list = if state.captureSource == "Whole view" then scenePresets else presets
 		local names = {}
@@ -999,33 +1060,8 @@ do
 		state.keyA = Presets.color3FromRGB(v.keyA)
 		state.keyB = Presets.color3FromRGB(v.keyB)
 		state.solidBg = Presets.color3FromRGB(v.solidBg)
-		state.hueShift = v.hueShift
-		state.adjustmentsEnabled = v.adjustmentsEnabled
-		state.saturation = v.saturation
-		state.brightness = v.brightness
-		state.contrast = v.contrast
-		state.outlineThickness = v.outlineThickness
-		state.outlineEnabled = v.outlineEnabled
-		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
-		state.outlineOpacity = v.outlineOpacity
-		state.chromaticEnabled = v.chromaticEnabled
-		state.chromaticAmount = v.chromaticAmount
-		state.glowEnabled = v.glowEnabled
-		state.glowRadius = v.glowRadius
-		state.glowColor = Presets.color3FromRGB(v.glowColor)
-		state.glowOpacity = v.glowOpacity
-		state.shadowEnabled = v.shadowEnabled
-		state.shadowOffsetX = v.shadowOffsetX
-		state.shadowOffsetY = v.shadowOffsetY
-		state.shadowBlur = v.shadowBlur
-		state.shadowColor = Presets.color3FromRGB(v.shadowColor)
-		state.shadowOpacity = v.shadowOpacity
-		state.innerShadowEnabled = v.innerShadowEnabled
-		state.innerShadowOffsetX = v.innerShadowOffsetX
-		state.innerShadowOffsetY = v.innerShadowOffsetY
-		state.innerShadowBlur = v.innerShadowBlur
-		state.innerShadowColor = Presets.color3FromRGB(v.innerShadowColor)
-		state.innerShadowOpacity = v.innerShadowOpacity
+		Presets.applyEffectsToState(state, v)
+		state.keepGlow = v.keepGlow == true
 		hud.applyCropRect(v.cropRect)
 		broadcastApplied()
 		local moved = rig.applyOrbitTweened()
@@ -1043,33 +1079,7 @@ do
 		state.iconHeight = Presets.clampOutputDimension(v.iconHeight, DEFAULT_ICON_SIZE)
 		state.aspectRatio = v.aspectRatio
 		state.fov = v.fov
-		state.hueShift = v.hueShift
-		state.adjustmentsEnabled = v.adjustmentsEnabled
-		state.saturation = v.saturation
-		state.brightness = v.brightness
-		state.contrast = v.contrast
-		state.outlineThickness = v.outlineThickness
-		state.outlineEnabled = v.outlineEnabled
-		state.outlineColor = Presets.color3FromRGB(v.outlineColor)
-		state.outlineOpacity = v.outlineOpacity
-		state.chromaticEnabled = v.chromaticEnabled
-		state.chromaticAmount = v.chromaticAmount
-		state.glowEnabled = v.glowEnabled
-		state.glowRadius = v.glowRadius
-		state.glowColor = Presets.color3FromRGB(v.glowColor)
-		state.glowOpacity = v.glowOpacity
-		state.shadowEnabled = v.shadowEnabled
-		state.shadowOffsetX = v.shadowOffsetX
-		state.shadowOffsetY = v.shadowOffsetY
-		state.shadowBlur = v.shadowBlur
-		state.shadowColor = Presets.color3FromRGB(v.shadowColor)
-		state.shadowOpacity = v.shadowOpacity
-		state.innerShadowEnabled = v.innerShadowEnabled
-		state.innerShadowOffsetX = v.innerShadowOffsetX
-		state.innerShadowOffsetY = v.innerShadowOffsetY
-		state.innerShadowBlur = v.innerShadowBlur
-		state.innerShadowColor = Presets.color3FromRGB(v.innerShadowColor)
-		state.innerShadowOpacity = v.innerShadowOpacity
+		Presets.applyEffectsToState(state, v)
 		hud.applyCropRect(v.cropRect)
 		broadcastApplied()
 		rig.tweenCameraTo(Presets.cframeFromComponents(v.cam))
@@ -1342,8 +1352,10 @@ do
 		studioSnapshot = batchStudioSnapshot,
 		uploader = uploader,
 		library = library,
+		uiPreview = uiPreview,
 		dialogs = {
 			showHelperApp = function() openConfigureUpload() end,
+			showHelp = function() editorCallbacks.openHelp() end,
 		},
 	})
 
@@ -1413,6 +1425,10 @@ do
 			elseif not handle.isRunning() then
 				handle.build()
 			end
+		elseif built then
+			-- Closed: give the user's game UI back now (not at unload), and
+			-- leave Adjust; the review itself is kept for reopening.
+			pcall(handle.onHidden)
 		end
 	end)
 
@@ -1469,6 +1485,7 @@ end
 
 editorCallbacks.startOver = function()
 	lightPreview.close()
+	uiPreview.stop()
 	local RESET_SETTING_KEYS = {
 		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch", "orbitRoll",
 		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
@@ -1518,33 +1535,10 @@ editorCallbacks.startOver = function()
 	state.keyA = Color3.fromRGB(255, 0, 255)
 	state.keyB = Color3.fromRGB(0, 255, 0)
 	state.solidBg = DEFAULT_SOLID_BG
-	state.hueShift = 0
-	state.adjustmentsEnabled = false
-	state.saturation = 0
-	state.brightness = 0
-	state.contrast = 0
-	state.outlineThickness = 0
-	state.outlineEnabled = false
-	state.outlineColor = Color3.fromRGB(0, 0, 0)
-	state.outlineOpacity = 1.0
-	state.chromaticEnabled = false
-	state.chromaticAmount = 2
-	state.glowEnabled = false
-	state.glowRadius = 8
-	state.glowColor = Color3.fromRGB(110, 175, 255)
-	state.glowOpacity = 0.75
-	state.shadowEnabled = false
-	state.shadowOffsetX = 4
-	state.shadowOffsetY = 6
-	state.shadowBlur = 8
-	state.shadowColor = Color3.fromRGB(0, 0, 0)
-	state.shadowOpacity = 0.55
-	state.innerShadowEnabled = false
-	state.innerShadowOffsetX = 3
-	state.innerShadowOffsetY = 3
-	state.innerShadowBlur = 6
-	state.innerShadowColor = Color3.fromRGB(0, 0, 0)
-	state.innerShadowOpacity = 0.35
+	Presets.resetEffects(state)
+	state.keepGlow = false
+	state.capturedKeptGlow = false
+	rig.clearSilhouetteFit()
 	state.capturedName = ""
 	state.capturedHasTransparency = false
 	state.captureSource = "Selected model"
@@ -1575,6 +1569,7 @@ end
 
 plugin.Unloading:Connect(function()
 	pcall(lightPreview.close)
+	pcall(uiPreview.stop)
 	pcall(studio.restore)
 	pcall(function() hud.destroy() end)
 	pcall(function() rig.destroy() end)

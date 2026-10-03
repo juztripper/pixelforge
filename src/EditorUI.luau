@@ -22,6 +22,8 @@ local AssetService = game:GetService("AssetService")
 
 local Theme = require(script.Parent.Theme)
 local Session = require(script.Parent.Session)
+local EffectsPipeline = require(script.Parent.EffectsPipeline)
+local EffectsInspector = require(script.Parent.EffectsInspector)
 
 local EditorUI = {}
 
@@ -39,6 +41,7 @@ local DISPLAY_PREVIEW_MAX = 1024
 -- Builders are split out of create() so no single function approaches Luau's
 -- 200-register limit; declared up front, defined below create().
 local buildHeader, buildFilmstrip, buildPreview, buildIdentity, buildEffects, buildPresetActions, buildFooter
+
 
 function EditorUI.create(deps)
 	local widget = deps.widget
@@ -169,71 +172,11 @@ function EditorUI.create(deps)
 	local pendingEditRender = false
 
 	local function renderEdits(src: buffer, w: number, h: number, outlineScale: number): buffer
-		local hasGrade = state.adjustmentsEnabled ~= false
-			and (state.hueShift ~= 0 or state.saturation ~= 0 or state.brightness ~= 0 or state.contrast ~= 0)
-		local working: buffer
-		if hasGrade then
-			working =
-				CaptureMath.applyHSV(src, w, h, state.hueShift, state.saturation, state.brightness, state.contrast)
-		else
-			working = buffer.create(w * h * 4)
-			buffer.copy(working, 0, src, 0, w * h * 4)
-		end
-
-		local needsBleed = false
-		if state.chromaticEnabled and math.abs(state.chromaticAmount) > 0 then
-			working = CaptureMath.applyChromaticAberration(working, w, h, state.chromaticAmount * outlineScale)
-			needsBleed = true
-		end
-
-		local scaledRadius = math.floor(state.outlineThickness * outlineScale + 0.5)
-		if state.outlineThickness > 0 and scaledRadius < 1 then
-			scaledRadius = 1
-		end
-		local canUseSilhouette = state.capturedHasTransparency == true
-		if canUseSilhouette and state.innerShadowEnabled and state.innerShadowOpacity > 0 then
-			local innerBlur = math.floor(state.innerShadowBlur * outlineScale + 0.5)
-			if state.innerShadowBlur > 0 and innerBlur < 1 then innerBlur = 1 end
-			working = CaptureMath.applyInnerShadow(
-				working, w, h,
-				state.innerShadowOffsetX * outlineScale,
-				state.innerShadowOffsetY * outlineScale,
-				innerBlur, state.innerShadowColor, state.innerShadowOpacity
-			)
-		end
-		if canUseSilhouette and state.outlineEnabled and scaledRadius > 0 and state.outlineOpacity > 0 then
-			working = CaptureMath.applyOutline(working, w, h, scaledRadius, state.outlineColor, state.outlineOpacity)
-			needsBleed = true
-		end
-		if canUseSilhouette and state.glowEnabled and state.glowRadius > 0 and state.glowOpacity > 0 then
-			local glowRadius = math.floor(state.glowRadius * outlineScale + 0.5)
-			if glowRadius < 1 then
-				glowRadius = 1
-			end
-			working = CaptureMath.applyOuterGlow(working, w, h, glowRadius, state.glowColor, state.glowOpacity)
-			needsBleed = true
-		end
-		if canUseSilhouette and state.shadowEnabled and state.shadowOpacity > 0 then
-			local shadowBlur = math.floor(state.shadowBlur * outlineScale + 0.5)
-			if state.shadowBlur > 0 and shadowBlur < 1 then
-				shadowBlur = 1
-			end
-			working = CaptureMath.applyDropShadow(
-				working,
-				w,
-				h,
-				state.shadowOffsetX * outlineScale,
-				state.shadowOffsetY * outlineScale,
-				shadowBlur,
-				state.shadowColor,
-				state.shadowOpacity
-			)
-			needsBleed = true
-		end
-
-		-- Alpha-producing effects write into formerly-transparent pixels; re-run
-		-- the full bleed so render-time mipmaps never ring the silhouette.
-		return if needsBleed then CaptureMath.bleedAlpha(working, w, h) else working
+		return EffectsPipeline.render(src, w, h, state, {
+			scale = outlineScale,
+			hasTransparency = state.capturedHasTransparency == true,
+			keptGlow = state.capturedKeptGlow == true,
+		})
 	end
 
 	local function applyEdits()
@@ -397,6 +340,7 @@ function EditorUI.create(deps)
 		state.originalWidth, state.originalHeight = shot.width, shot.height
 		state.capturedName = shot.name
 		state.capturedHasTransparency = shot.hasTransparency
+		state.capturedKeptGlow = shot.keptGlow == true
 		for _, k in Session.EDIT_KEYS do
 			state[k] = shot.edits[k]
 		end
@@ -501,6 +445,12 @@ function buildHeader(ctx)
 	menuBtn.MouseButton1Click:Connect(function()
 		ui.openMenu(menuBtn, {
 			{
+				label = "Help & quick fixes",
+				onClick = function()
+					deps.callbacks.openHelp()
+				end,
+			},
+			{
 				label = "About PixelForge",
 				onClick = function()
 					deps.callbacks.openAbout()
@@ -529,6 +479,18 @@ function buildHeader(ctx)
 		}, 190)
 	end)
 
+	-- Back to the viewport capture overlay (which steps aside while this dock
+	-- is open so the viewport and the game UI stay unobstructed).
+	local captureBtn = ui.makeButton("Capture", header, { variant = "primary", height = 22, size = 12 })
+	ui.addButtonIcon(captureBtn, "camera", { size = 12, role = "imageAccentText" })
+	captureBtn.AnchorPoint = Vector2.new(1, 0.5)
+	captureBtn.Position = UDim2.new(1, -156, 0.5, 0)
+	captureBtn.Size = UDim2.fromOffset(88, 22)
+	ui.addTooltip(captureBtn, "Back to the capture frame in the viewport. Your shots stay here.")
+	captureBtn.MouseButton1Click:Connect(function()
+		if deps.callbacks.backToCapture then deps.callbacks.backToCapture() end
+	end)
+
 	local pillWrap = Instance.new("Frame")
 	pillWrap.BackgroundTransparency = 1
 	pillWrap.AnchorPoint = Vector2.new(1, 0.5)
@@ -554,6 +516,9 @@ function buildHeader(ctx)
 			pill.setState("info", "Save-only mode")
 		elseif helper and helper.compatible == false then
 			pill.setState("warning", "Update uploader")
+		elseif helper and helper.direct then
+			-- itch build: Upload works straight from Studio; only Save PNG needs the Uploader.
+			pill.setState("success", "Direct upload")
 		else
 			pill.setState("warning", "Uploader offline")
 		end
@@ -754,10 +719,14 @@ function buildPreview(ctx)
 	previewImage.Parent = stage
 	editor.previewImage = previewImage
 
+	local uiPreview = ctx.deps.uiPreview
 	editor.swapImage = function(img)
 		if img then
 			previewImage.ImageContent = Content.fromObject(img)
 			meta.Text = string.format("%d × %d", state.originalWidth, state.originalHeight)
+			-- The bound game UI follows the exact same surface as the dock, so
+			-- it updates live while sliders move and sharpens on settle.
+			if uiPreview and uiPreview.isActive() then uiPreview.show({ img }) end
 		end
 	end
 
@@ -803,6 +772,55 @@ function buildPreview(ctx)
 	})
 	sizeSeg.frame.Size = UDim2.fromScale(1, 1)
 
+	-- "Preview in my UI": the selected game ImageLabel(s) show this icon live.
+	if uiPreview then
+		local uiRow = Instance.new("Frame")
+		uiRow.BackgroundTransparency = 1
+		uiRow.Size = UDim2.new(1, 0, 0, 24)
+		uiRow.Parent = panel.content
+		local bindBtn = ui.makeButton("Preview in my UI", uiRow, { height = 24, size = 12 })
+		bindBtn.Size = UDim2.new(0, 132, 1, 0)
+		local stopBtn = ui.makeButton("Stop", uiRow, { height = 24, size = 12 })
+		stopBtn.AnchorPoint = Vector2.new(1, 0)
+		stopBtn.Position = UDim2.new(1, 0, 0, 0)
+		stopBtn.Size = UDim2.new(0, 52, 1, 0)
+		local where = ui.makeLabel("", uiRow, { size = 11, role = "dimText" })
+		where.Position = UDim2.new(0, 140, 0, 0)
+		where.Size = UDim2.new(1, -200, 1, 0)
+		where.TextTruncate = Enum.TextTruncate.AtEnd
+		ui.addTooltip(
+			bindBtn,
+			"Select an ImageLabel/ImageButton in your game UI (a hotbar slot, a shop card), or a frame holding several, then click. It shows this icon live in the viewport. Your UI is restored when you click Stop or close PixelForge.",
+			"above"
+		)
+
+		local function paintUiRow()
+			local active = uiPreview.isActive()
+			stopBtn.Visible = active
+			where.Text = if active then "Live in " .. uiPreview.describe() else "See it in your hotbar or shop"
+		end
+		bindBtn.MouseButton1Click:Connect(function()
+			local count, problem = uiPreview.bindSelection()
+			if count == 0 then
+				ctx.editor.setDockStatus(problem or "Select a UI image first.", true)
+				return
+			end
+			local img = if state.fullEditableImage then state.fullEditableImage else state.previewEditableImage
+			if img then uiPreview.show({ img }) end
+			if problem then
+				ctx.editor.setDockStatus("Bound, but " .. problem .. ".", true)
+			else
+				ctx.editor.setDockStatus(string.format("Showing this icon in %d UI image%s.", count, if count == 1 then "" else "s"))
+			end
+		end)
+		stopBtn.MouseButton1Click:Connect(function()
+			uiPreview.stop()
+		end)
+		local unsubscribe = uiPreview.onChanged(paintUiRow)
+		uiRow.Destroying:Connect(unsubscribe)
+		paintUiRow()
+	end
+
 	editor.refreshPreviewDisplay = function()
 		local bg = bgSeg.getValue()
 		checkerBg.Visible = bg == "Checker"
@@ -830,7 +848,7 @@ function buildIdentity(ctx)
 	local state = ctx.state
 	local session = ctx.session
 
-	local panel = ui.makePanel(ctx.scroll, { title = "Name", order = 3, gap = 4 })
+	local panel = ui.makePanel(ctx.scroll, { title = "Name & save folder", order = 3, gap = 4 })
 	local nameBox = ui.makeTextBox(
 		"",
 		panel.content,
@@ -852,265 +870,49 @@ function buildIdentity(ctx)
 	function ctx.syncNameBox()
 		nameBox.Text = state.capturedName or ""
 	end
+
+	-- Save PNG destination subfolder (inside the Uploader's save folder). One
+	-- remembered value: set it once per project (one folder name, e.g. "Weapons").
+	local callbacks = ctx.deps.callbacks
+	local folderBox = ui.makeTextBox(
+		if callbacks.getSaveFolder then callbacks.getSaveFolder() else "",
+		panel.content,
+		{ fullWidth = true, mono = false, placeholder = "Save PNG into a subfolder (optional), e.g. Weapons" }
+	)
+	folderBox.FocusLost:Connect(function()
+		if callbacks.setSaveFolder then
+			callbacks.setSaveFolder(folderBox.Text)
+			folderBox.Text = callbacks.getSaveFolder()
+		end
+	end)
+	-- init fills the callbacks after construction; it calls this once wired.
+	function ctx.editor.syncSaveFolder()
+		folderBox.Text = if callbacks.getSaveFolder then callbacks.getSaveFolder() else ""
+	end
 end
 
 -- ---------------------------------------------------------------------------
--- Effects (editor.section)
+-- Effects (editor.section): the shared EffectsInspector bound to live state.
 
 function buildEffects(ctx)
 	local ui = ctx.ui
 	local state = ctx.state
 	local editor = ctx.editor
-	local Colors = ctx.deps.Colors
 
 	local panel = ui.makePanel(ctx.scroll, { title = "Effects", order = 4, gap = 4 })
 	editor.section = panel.frame
 	panel.frame.Visible = false
 
-	local content = panel.content
-	local controls = {}
-	ctx.controls.effects = controls
-
-	local function resetEffects()
-		state.adjustmentsEnabled = false
-		state.hueShift = 0
-		state.saturation = 0
-		state.brightness = 0
-		state.contrast = 0
-		state.outlineEnabled = false
-		state.outlineThickness = 4
-		state.outlineColor = Color3.fromRGB(0, 0, 0)
-		state.outlineOpacity = 1
-		state.chromaticEnabled = false
-		state.chromaticAmount = 2
-		state.glowEnabled = false
-		state.glowRadius = 8
-		state.glowColor = Color3.fromRGB(110, 175, 255)
-		state.glowOpacity = 0.75
-		state.shadowEnabled = false
-		state.shadowOffsetX = 4
-		state.shadowOffsetY = 6
-		state.shadowBlur = 8
-		state.shadowColor = Color3.fromRGB(0, 0, 0)
-		state.shadowOpacity = 0.55
-		state.innerShadowEnabled = false
-		state.innerShadowOffsetX = 3
-		state.innerShadowOffsetY = 3
-		state.innerShadowBlur = 6
-		state.innerShadowColor = Color3.fromRGB(0, 0, 0)
-		state.innerShadowOpacity = 0.35
-		editor.refreshEffectControls()
-		ctx.onEditChanged()
-	end
-	local help = ui.makeLabel("Enable only the effects you want. The captured result stays visible beside these controls.", content, {
-		size = 11, role = "subText", wrap = true, autoHeight = true,
+	local inspector = EffectsInspector.build({
+		ui = ui,
+		Colors = ctx.deps.Colors,
+		parent = panel.content,
+		values = state,
+		onChanged = function() ctx.onEditChanged() end,
+		hasTransparency = function() return state.capturedHasTransparency == true end,
 	})
-	help.LayoutOrder = 0
-
-	-- Compact color row: label + swatch (palette popover) + hex box.
-	local function colorRow(parent, label, getColor, setColor)
-		local rowF = Instance.new("Frame")
-		rowF.BackgroundTransparency = 1
-		rowF.Size = UDim2.new(1, 0, 0, 24)
-		rowF.Parent = parent
-		local l = ui.makeLabel(label, rowF, { size = 12, role = "subText" })
-		l.Size = UDim2.new(0.42, -4, 1, 0)
-		local swatch = Instance.new("TextButton")
-		swatch.Text = ""
-		swatch.AutoButtonColor = true
-		swatch.Position = UDim2.new(0.42, 0, 0.5, -10)
-		swatch.Size = UDim2.fromOffset(20, 20)
-		swatch.BorderSizePixel = 0
-		ui.corner(swatch, 2)
-		ui.themedStroke(swatch, "inputBorder")
-		swatch.Parent = rowF
-		local hex = ui.makeTextBox("", rowF, { width = 74, height = 20 })
-		hex.AnchorPoint = Vector2.new(1, 0.5)
-		hex.Position = UDim2.new(1, 0, 0.5, 0)
-		local function paint()
-			swatch.BackgroundColor3 = getColor()
-			hex.Text = Colors.toHex(getColor())
-		end
-		paint()
-		swatch.MouseButton1Click:Connect(function()
-			ui.openColorPicker(swatch, getColor(), function(c)
-				setColor(c)
-				paint()
-				ctx.onEditChanged()
-			end)
-		end)
-		hex.FocusLost:Connect(function()
-			local c = Colors.parseHex(hex.Text)
-			if c then
-				setColor(c)
-				ctx.onEditChanged()
-			end
-			paint()
-		end)
-		return { frame = rowF, refresh = paint }
-	end
-
-	local function slider(parent, label, key, min, max, step)
-		local s = ui.makeSlider(parent, {
-			label = label,
-			min = min,
-			max = max,
-			default = state[key],
-			step = step,
-			onChange = function(v)
-				state[key] = v
-				ctx.onEditChanged()
-			end,
-		})
-		controls[key] = s
-		return s
-	end
-	local function toggle(parent, label, key)
-		local c = ui.makeCheckbox(parent, {
-			label = label,
-			default = state[key],
-			onChange = function(v)
-				state[key] = v
-				editor.refreshEffectVisibility()
-				ctx.onEditChanged()
-			end,
-		})
-		controls[key] = c
-		return c
-	end
-
-	-- Each effect owns an explicit switch. Its detailed controls exist only
-	-- while enabled, so the inspector reads as a short list instead of a wall.
-	toggle(content, "Color adjustments", "adjustmentsEnabled")
-	local adjustmentsGroup = Instance.new("Frame")
-	adjustmentsGroup.BackgroundTransparency = 1
-	adjustmentsGroup.AutomaticSize = Enum.AutomaticSize.Y
-	adjustmentsGroup.Size = UDim2.new(1, 0, 0, 0)
-	adjustmentsGroup.Parent = content
-	ui.vlist(adjustmentsGroup, 4)
-	ctx.adjustmentsGroup = adjustmentsGroup
-	slider(adjustmentsGroup, "Hue", "hueShift", -180, 180, 1)
-	slider(adjustmentsGroup, "Saturation", "saturation", -1, 1, 0.01)
-	slider(adjustmentsGroup, "Brightness", "brightness", -1, 1, 0.01)
-	slider(adjustmentsGroup, "Contrast", "contrast", -1, 1, 0.01)
-
-	-- Silhouette groups (hidden for opaque captures)
-	local silhouette = Instance.new("Frame")
-	silhouette.BackgroundTransparency = 1
-	silhouette.AutomaticSize = Enum.AutomaticSize.Y
-	silhouette.Size = UDim2.new(1, 0, 0, 0)
-	silhouette.Parent = content
-	ui.vlist(silhouette, 4)
-	ctx.silhouetteGroup = silhouette
-
-	ui.makeDivider(silhouette)
-	toggle(silhouette, "Outline", "outlineEnabled")
-	local outlineGroup = Instance.new("Frame")
-	outlineGroup.BackgroundTransparency = 1
-	outlineGroup.AutomaticSize = Enum.AutomaticSize.Y
-	outlineGroup.Size = UDim2.new(1, 0, 0, 0)
-	outlineGroup.Parent = silhouette
-	ui.vlist(outlineGroup, 4)
-	ctx.outlineGroup = outlineGroup
-	slider(outlineGroup, "Thickness", "outlineThickness", 1, 16, 1)
-	controls.outlineColor = colorRow(outlineGroup, "Outline color", function()
-		return state.outlineColor
-	end, function(c)
-		state.outlineColor = c
-	end)
-	slider(outlineGroup, "Outline opacity", "outlineOpacity", 0, 1, 0.01)
-
-	ui.makeDivider(silhouette)
-	toggle(silhouette, "Inner shadow", "innerShadowEnabled")
-	local innerGroup = Instance.new("Frame")
-	innerGroup.BackgroundTransparency = 1
-	innerGroup.AutomaticSize = Enum.AutomaticSize.Y
-	innerGroup.Size = UDim2.new(1, 0, 0, 0)
-	innerGroup.Parent = silhouette
-	ui.vlist(innerGroup, 4)
-	ctx.innerShadowGroup = innerGroup
-	slider(innerGroup, "Offset X", "innerShadowOffsetX", -24, 24, 1)
-	slider(innerGroup, "Offset Y", "innerShadowOffsetY", -24, 24, 1)
-	slider(innerGroup, "Softness", "innerShadowBlur", 0, 32, 1)
-	controls.innerShadowColor = colorRow(innerGroup, "Color", function() return state.innerShadowColor end, function(c)
-		state.innerShadowColor = c
-	end)
-	slider(innerGroup, "Opacity", "innerShadowOpacity", 0, 1, 0.01)
-
-	ui.makeDivider(silhouette)
-	toggle(silhouette, "Outer glow", "glowEnabled")
-	local glowGroup = Instance.new("Frame")
-	glowGroup.BackgroundTransparency = 1
-	glowGroup.AutomaticSize = Enum.AutomaticSize.Y
-	glowGroup.Size = UDim2.new(1, 0, 0, 0)
-	glowGroup.Parent = silhouette
-	ui.vlist(glowGroup, 4)
-	ctx.glowGroup = glowGroup
-	slider(glowGroup, "Glow radius", "glowRadius", 1, 32, 1)
-	controls.glowColor = colorRow(glowGroup, "Glow color", function()
-		return state.glowColor
-	end, function(c)
-		state.glowColor = c
-	end)
-	slider(glowGroup, "Glow opacity", "glowOpacity", 0, 1, 0.01)
-
-	ui.makeDivider(silhouette)
-	toggle(silhouette, "Drop shadow", "shadowEnabled")
-	local shadowGroup = Instance.new("Frame")
-	shadowGroup.BackgroundTransparency = 1
-	shadowGroup.AutomaticSize = Enum.AutomaticSize.Y
-	shadowGroup.Size = UDim2.new(1, 0, 0, 0)
-	shadowGroup.Parent = silhouette
-	ui.vlist(shadowGroup, 4)
-	ctx.shadowGroup = shadowGroup
-	slider(shadowGroup, "Offset X", "shadowOffsetX", -24, 24, 1)
-	slider(shadowGroup, "Offset Y", "shadowOffsetY", -24, 24, 1)
-	slider(shadowGroup, "Shadow blur", "shadowBlur", 0, 32, 1)
-	controls.shadowColor = colorRow(shadowGroup, "Shadow color", function()
-		return state.shadowColor
-	end, function(c)
-		state.shadowColor = c
-	end)
-	slider(shadowGroup, "Shadow opacity", "shadowOpacity", 0, 1, 0.01)
-
-	ui.makeDivider(content)
-	toggle(content, "Chromatic aberration", "chromaticEnabled")
-	local chromaGroup = Instance.new("Frame")
-	chromaGroup.BackgroundTransparency = 1
-	chromaGroup.AutomaticSize = Enum.AutomaticSize.Y
-	chromaGroup.Size = UDim2.new(1, 0, 0, 0)
-	chromaGroup.Parent = content
-	ui.vlist(chromaGroup, 4)
-	ctx.chromaGroup = chromaGroup
-	slider(chromaGroup, "Split (px)", "chromaticAmount", -12, 12, 0.5)
-
-	local resetBtn = ui.makeButton("Reset effects", content, { height = 24, size = 12 })
-	ui.addButtonIcon(resetBtn, "reset", { size = 12 })
-	resetBtn.MouseButton1Click:Connect(function()
-		resetEffects()
-	end)
-
-	editor.refreshEffectVisibility = function()
-		local silhouetteOk = ctx.state.capturedHasTransparency == true
-		ctx.silhouetteGroup.Visible = silhouetteOk
-		ctx.adjustmentsGroup.Visible = state.adjustmentsEnabled ~= false
-		ctx.outlineGroup.Visible = state.outlineEnabled == true
-		ctx.innerShadowGroup.Visible = silhouetteOk and state.innerShadowEnabled == true
-		ctx.glowGroup.Visible = state.glowEnabled == true
-		ctx.shadowGroup.Visible = state.shadowEnabled == true
-		ctx.chromaGroup.Visible = state.chromaticEnabled == true
-	end
-
-	editor.refreshEffectControls = function()
-		for key, c in controls do
-			if typeof(c) == "table" and c.setValue then
-				c.setValue(state[key])
-			elseif typeof(c) == "table" and c.refresh then
-				c.refresh()
-			end
-		end
-		editor.refreshEffectVisibility()
-	end
+	editor.refreshEffectVisibility = inspector.refreshVisibility
+	editor.refreshEffectControls = inspector.refresh
 end
 
 -- ---------------------------------------------------------------------------
@@ -1262,7 +1064,8 @@ function buildFooter(ctx)
 		local hasCapture = ctx.state.originalBuffer ~= nil
 		local helper = editor.uploaderState
 		local canSave = hasCapture and helper and helper.running
-		local canUpload = canSave and helper.configured
+		-- itch build: Direct upload needs no Uploader.
+		local canUpload = (canSave and helper.configured) or (hasCapture and helper and helper.direct)
 		saveBtn.AutoButtonColor = canSave and true or false
 		saveBtn.TextTransparency = if canSave then 0 else 0.5
 		uploadBtn.AutoButtonColor = canUpload and true or false

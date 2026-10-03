@@ -16,21 +16,16 @@
 --    holding the shot for its undo window; destroyShot() finalizes).
 
 local AssetService = game:GetService("AssetService")
+local Presets = require(script.Parent.Presets)
 
 local Session = {}
 
--- The complete per-shot edit parameter set. Shared with EditorUI/init so
--- copy-in/copy-out can never drift from the state fields.
-Session.EDIT_KEYS = {
-	"adjustmentsEnabled", "hueShift", "saturation", "brightness", "contrast",
-	"outlineEnabled", "outlineThickness", "outlineColor", "outlineOpacity",
-	"chromaticEnabled", "chromaticAmount",
-	"glowEnabled", "glowRadius", "glowColor", "glowOpacity",
-	"shadowEnabled", "shadowOffsetX", "shadowOffsetY", "shadowBlur",
-	"shadowColor", "shadowOpacity",
-	"innerShadowEnabled", "innerShadowOffsetX", "innerShadowOffsetY", "innerShadowBlur",
-	"innerShadowColor", "innerShadowOpacity",
-}
+-- The complete per-shot edit parameter set, derived from the one effect field
+-- spec in Presets so copy-in/copy-out can never drift from presets or state.
+Session.EDIT_KEYS = {}
+for _, field in Presets.EFFECT_FIELDS do
+	table.insert(Session.EDIT_KEYS, field.key)
+end
 
 local MAX_SHOTS = 12
 local MAX_BYTES = 128 * 1024 * 1024
@@ -127,6 +122,9 @@ function Session.create(deps)
 			width = state.originalWidth,
 			height = state.originalHeight,
 			hasTransparency = state.capturedHasTransparency == true,
+			-- Captured with "Keep glow & bloom": silhouette effects must follow
+			-- the solid core, not the soft halo (EffectsPipeline keptGlow).
+			keptGlow = state.capturedKeptGlow == true,
 			edits = copyEdits(state, {}),
 			uploadedId = nil,
 			savedPath = nil,
