@@ -6,7 +6,7 @@
 -- pixels to localhost. The local helper holds the key, encodes the PNG, and
 -- performs the Open Cloud upload from the user's own machine. The plugin offloads
 -- the upload to that helper (an npm tool the user runs with
--- `npx pixelforge-uploader`); the plugin only ever talks to localhost.
+-- `npx @rippersgames/pixelforge-uploader`); the plugin only ever talks to localhost.
 --
 --   POST http://localhost:34890/upload
 --     headers: x-pf-width, x-pf-height, x-pf-name (ASCII fallback),
@@ -33,6 +33,13 @@ do
 		end
 	end
 end
+
+-- The command users run to start the Uploader (npm package @rippersgames/pixelforge-uploader).
+-- The ONLY place it is spelled out: every dialog, error and hint reads it from
+-- here. (2.5.0 moved off the old unscoped "pixelforge-uploader" package, which
+-- stays frozen at 2.5.0 and still works, minus the newer features.)
+Uploader.RUN_COMMAND = "npx @rippersgames/pixelforge-uploader"
+Uploader.UPDATE_COMMAND = "npx @rippersgames/pixelforge-uploader@latest"
 
 -- Must match the default PORT in helper/src.js.
 local BASE_URL = "http://localhost:34890"
@@ -155,7 +162,7 @@ local function helperStatus(): any
 			compatible = false,
 			packageVersion = if type(dec.packageVersion) == "string" then dec.packageVersion else nil,
 			protocolVersion = protocolVersion,
-			error = "PixelForge and the Uploader versions don't match. Close the Uploader, run npx pixelforge-uploader@latest, then try again.",
+			error = "PixelForge and the Uploader versions don't match. Close the Uploader, run " .. Uploader.UPDATE_COMMAND .. ", then try again.",
 		}
 	end
 	local features = {}

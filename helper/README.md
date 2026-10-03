@@ -1,8 +1,8 @@
 # PixelForge Uploader
 
-![npm version](https://img.shields.io/npm/v/pixelforge-uploader.svg)
-![node](https://img.shields.io/node/v/pixelforge-uploader.svg)
-![license](https://img.shields.io/npm/l/pixelforge-uploader.svg)
+![npm version](https://img.shields.io/npm/v/@rippersgames/pixelforge-uploader.svg)
+![node](https://img.shields.io/node/v/@rippersgames/pixelforge-uploader.svg)
+![license](https://img.shields.io/npm/l/@rippersgames/pixelforge-uploader.svg)
 ![dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
 
 The companion uploader for the **PixelForge** Roblox Studio plugin. It takes the
@@ -12,8 +12,12 @@ or saves them as transparent PNG files on your computer.
 It runs on your own machine, with one command:
 
 ```
-npx pixelforge-uploader
+npx @rippersgames/pixelforge-uploader
 ```
+
+> **Moved:** this package used to be published as `pixelforge-uploader`. That
+> package still works but no longer receives updates. Switching is just the new
+> command above: your saved API key, creator and save folder carry over.
 
 That's it. No install, no account, no sign-up. Same command on Windows and macOS.
 
@@ -63,7 +67,7 @@ and saving / uploading them in one go.
 ## Quick start
 
 1. Install [Node.js](https://nodejs.org) 18 or newer (one time, free).
-2. In a terminal, run `npx pixelforge-uploader`.
+2. In a terminal, run `npx @rippersgames/pixelforge-uploader`.
 3. Follow the short first-run setup (or skip it to just save PNGs).
 4. Leave the window open, then capture and upload from PixelForge in Studio.
 
@@ -133,14 +137,14 @@ malformed or unexpectedly large requests instead of consuming unbounded memory.
 ## Keeping it current
 
 PixelForge checks the Uploader protocol when it connects. If the installed
-helper is incompatible, close it and run `npx pixelforge-uploader@latest` once.
+helper is incompatible, close it and run `npx @rippersgames/pixelforge-uploader@latest` once.
 The dashboard shows both the package version and protocol version.
 
 ---
 
 ## Options for power users
 
-- `npx pixelforge-uploader reconfigure` re-runs the setup wizard.
+- `npx @rippersgames/pixelforge-uploader reconfigure` re-runs the setup wizard.
 - Environment variables (handy for scripts, these skip the dashboard):
   `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE` (`user` / `group`),
   `PIXELFORGE_CREATOR_ID`, `PIXELFORGE_SAVE_DIR`, `PIXELFORGE_PORT`

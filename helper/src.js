@@ -13,7 +13,9 @@
 //
 // Zero dependencies: plain Node http/https/zlib (+ readline/child_process for
 // the friendly terminal UI). The UI is hand-rolled ANSI so there's nothing to
-// npm-install: `npx pixelforge-uploader` just runs.
+// npm-install: `npx @rippersgames/pixelforge-uploader` just runs. (Published as the unscoped
+// "pixelforge-uploader" up to 2.5.0; the config folder below keeps that name
+// on purpose so users who switch packages keep their saved key and settings.)
 //
 // Config (API key + creator) is collected once, interactively, and saved to
 //   ~/.pixelforge-uploader/config.json
@@ -49,6 +51,7 @@ const os = require("os");
 const path = require("path");
 const readline = require("readline");
 const PACKAGE_VERSION = require("./package.json").version;
+const PACKAGE_NAME = require("./package.json").name;
 
 const PORT = Number(process.env.PIXELFORGE_PORT || process.argv[3] || 34890);
 const HOST = "127.0.0.1";
@@ -1132,6 +1135,7 @@ function pingInfo() {
 		version: PROTOCOL_VERSION, // backward-compatible protocol field
 		protocolVersion: PROTOCOL_VERSION,
 		packageVersion: PACKAGE_VERSION,
+		packageName: PACKAGE_NAME,
 		configured: canUpload(),
 		saveDir: saveDir(),
 		features: FEATURES.slice(),

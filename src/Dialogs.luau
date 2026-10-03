@@ -8,6 +8,7 @@
 -- (the UI module or a UI.bind result — dialogs only use unbound components).
 
 local Theme = require(script.Parent.Theme)
+local Uploader = require(script.Parent.Uploader)
 
 local Dialogs = {}
 
@@ -45,9 +46,9 @@ local function openDialogGui(plugin, id: string, info): DockWidgetPluginGui
 end
 
 -- Terminal command that runs the PixelForge Uploader (published to npm;
--- needs Node.js). Shown in the helper dialog for the user to copy. EDIT THIS
--- if you publish under a different npm name. The server's source is in helper/.
-local HELPER_RUN_COMMAND = "npx pixelforge-uploader"
+-- needs Node.js). Shown in the helper dialog for the user to copy. Defined
+-- once in Uploader.luau (RUN_COMMAND). The server's source is in helper/
+local HELPER_RUN_COMMAND = Uploader.RUN_COMMAND
 
 -- Shared dialog shell: floating widget pinned to content size (min == initial
 -- is the closest thing to a resize lock the API offers), themed root frame
@@ -540,7 +541,7 @@ local QUICK_FIXES = {
 	},
 	{
 		"\"PixelForge and the Uploader versions don't match\"",
-		"Close the Uploader window and run: npx pixelforge-uploader@latest",
+		"Close the Uploader window and run: " .. Uploader.UPDATE_COMMAND,
 	},
 	{
 		"A round camera widget appears in the corner of my icon",
@@ -628,14 +629,14 @@ local function showHelp(plugin, ui, opts: { getStatus: (() -> any)?, onConfigure
 			elseif okCount > 0 then
 				table.insert(lines, string.format("! Uploader reachable only %d/5 times. Another plugin is likely using Studio's HTTP budget: disable AI/MCP or other HTTP plugins while exporting.", okCount))
 			else
-				table.insert(lines, "✗ Uploader not reachable. " .. tostring(last and last.error or "Start it with npx pixelforge-uploader, then run checks again."))
+				table.insert(lines, "✗ Uploader not reachable. " .. tostring(last and last.error or ("Start it with " .. HELPER_RUN_COMMAND .. ", then run checks again.")))
 			end
 			if last and last.running then
 				table.insert(lines, if last.configured
 					then "✓ Uploading to Roblox is set up."
 					else "• Save-only mode (no API key). Saving PNGs works; set up uploading from the Uploader menu.")
 				if not (last.features and last.features["batch-v2"]) then
-					table.insert(lines, "• Your Uploader is an older version. Run npx pixelforge-uploader@latest for faster, more reliable Batch Export.")
+					table.insert(lines, "• You are running the old Uploader package. Close it and run " .. Uploader.UPDATE_COMMAND .. " for faster, more reliable uploads and Batch Export.")
 				end
 			end
 			if game:GetService("RunService"):IsRunning() then

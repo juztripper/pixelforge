@@ -565,7 +565,15 @@ function BatchUI.create(deps)
 		helperRetry.Visible = false
 		local function showHelper(helper)
 			s.helperState = helper
-			if helper.running and helper.configured then
+			if helper.running and helper.configured and not (helper.features and helper.features["batch-v2"]) then
+				-- Works, but it is the old npm package: one request per icon.
+				helperPanel.frame.Visible = true
+				pill.setState("info", "Ready · old version")
+				helperLabel.Text = "Ready. You're running the old Uploader package; for faster, more reliable batches close it and run "
+					.. uploader.UPDATE_COMMAND .. " (your API key carries over)."
+				helperSetup.Visible = false
+				helperRetry.Visible = true
+			elseif helper.running and helper.configured then
 				pill.setState("success", "Ready")
 				helperPanel.frame.Visible = false
 			elseif helper.running then
