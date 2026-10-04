@@ -2,6 +2,7 @@
 -- Run with: luau tests/Presets.spec.luau
 
 local Presets = require("../src/Presets")
+local Stylize = require("../src/Stylize")
 
 local function legacyValues()
 	return {
@@ -113,7 +114,8 @@ do
 	assert(values.styleMode == "Original", "legacy presets have no style")
 	assert(values.reserveEffectSpace == true, "effects stay inside the image by default")
 	assert(values.keepGlow == false, "glow retention is opt-in")
-	assert(values.styleAmount == 0.75 and values.styleSize == 2, "style defaults")
+	assert(values.styleAmount == 0.75 and values.styleSize == 2.5 and values.styleBands == 3, "style defaults")
+	assert(values.styleLastMode == "Original", "no style was set up")
 	assert(values.styleColorA[1] == 0 and values.styleColorB[1] == 1, "style colours are {R,G,B}")
 
 	local raw = legacyValues()
@@ -126,7 +128,7 @@ do
 	assert(hostile ~= nil)
 	assert(hostile.styleMode == "Original", "unknown style falls back")
 	assert(hostile.styleAmount == 1, "amount clamps to 0..1")
-	assert(hostile.styleSize == 2, "NaN size falls back to the default")
+	assert(hostile.styleSize == 2.5, "NaN size falls back to the default")
 	assert(hostile.styleColorA[1] == 0, "bad colour falls back")
 	assert(hostile.keepGlow == false, "non-boolean keepGlow falls back")
 
@@ -135,7 +137,140 @@ do
 	styled.styleSize = 12
 	styled.keepGlow = true
 	local kept = Presets.sanitizeValues(styled)
-	assert(kept ~= nil and kept.styleMode == "Pixel art" and kept.styleSize == 12 and kept.keepGlow == true)
+	assert(kept ~= nil and kept.styleMode == "Pixel art" and kept.keepGlow == true)
+	assert(kept.styleSize == 12 / 512 * 100, "12px on a 512px preset becomes a percent")
+end
+
+-- 2.5.0 presets stored styleSize in export pixels (and Cel shade's bands in it).
+-- They migrate to the relative size that reproduces the saved look at the
+-- preset's own output size, using the pixel clamps 2.5.0 rendered with.
+do
+	local function legacyStyle(mode: string, size: any, w: number?, h: number?)
+		local raw = legacyValues()
+		raw.iconWidth, raw.iconHeight = w or 512, h or 512
+		raw.styleMode = mode
+		raw.styleSize = size
+		raw.styleAmount = 0.75
+		raw.styleDetail = 0.6
+		raw.styleKeepColors = true
+		raw.styleColorA = { 0, 0, 0 }
+		raw.styleColorB = { 1, 1, 1 }
+		return Presets.sanitizeValues(raw)
+	end
+
+	-- The migrated preset renders the exact 2.5.0 grid at its own size.
+	local pixel = legacyStyle("Pixel art", 12)
+	local w = 512
+	local opaque = buffer.create(w * 4)
+	for x = 0, w - 1 do
+		buffer.writeu32(opaque, x * 4, 0xFF000000 + ((x * 2654435761) % 0xFFFFFF))
+	end
+	local values = table.clone(pixel)
+	values.styleColorA = { R = 0, G = 0, B = 0 }
+	values.styleColorB = { R = 1, G = 1, B = 1 }
+	local out = Stylize.apply(opaque, w, 1, values)
+	local run = 1
+	while buffer.readu32(out, (256 + run) * 4) == buffer.readu32(out, 256 * 4) do
+		run += 1
+	end
+	assert(run == 12, "12px pixel art blocks survive migration")
+
+	-- Sketch on a wide 256x128 icon: the long side is the reference.
+	local sketch = legacyStyle("Sketch", 3, 256, 128)
+	assert(sketch.styleSize == 3 / 256 * 100 and sketch.styleBands == 3)
+	assert(math.abs(Stylize.paddingPx(sketch, 256) - 3) < 1e-9, "3px sketch line at its own size")
+	-- 2.5.0 clamped the line to 8px and Halftone dots to at least 3px.
+	assert(legacyStyle("Sketch", 20).styleSize == 8 / 512 * 100)
+	assert(legacyStyle("Halftone", 2).styleSize == 3 / 512 * 100, "the 2px default rendered 3px dots")
+	assert(legacyStyle("Pixel art", 0 / 0).styleSize == 2 / 512 * 100, "NaN rendered as the 2px default")
+
+	-- Cel shade kept its band count in styleSize.
+	local cel = legacyStyle("Cel shade", 5)
+	assert(cel.styleBands == 5 and cel.styleSize == 2.5, "cel bands move to styleBands")
+	assert(legacyStyle("Cel shade", 30).styleBands == 8, "bands clamp like 2.5.0")
+
+	-- Styles that never read a size get plain defaults.
+	for _, mode in { "Original", "Silhouette", "Duotone" } do
+		local v = legacyStyle(mode, 7)
+		assert(v.styleSize == 2.5 and v.styleBands == 3, mode .. " drops the meaningless pixel size")
+	end
+
+	-- Tiny and huge outputs stay inside the field range and keep their pixels.
+	local tiny = legacyStyle("Halftone", 32, 16, 16)
+	assert(tiny.styleSize == 100, "32px dots on a 16px icon clamp to the whole icon")
+	local huge = legacyStyle("Sketch", 1, 4096, 4096)
+	assert(math.abs(Stylize.paddingPx(huge, 4096) - 1) < 1e-9, "1px line at 4096px survives")
+
+	-- Scene presets migrate the same way.
+	local scene = Presets.sanitizeScene({
+		name = "View",
+		values = {
+			iconWidth = 1024, iconHeight = 576, fov = 70,
+			cam = { 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 },
+			styleMode = "Halftone", styleSize = 16,
+		},
+	})
+	assert(scene ~= nil and scene.values.styleSize == 16 / 1024 * 100, "scene preset migrates")
+
+	-- New presets (styleBands present) already store a percent: no conversion.
+	local raw = legacyValues()
+	raw.styleMode = "Pixel art"
+	raw.styleSize = 4
+	raw.styleBands = 3
+	local current = Presets.sanitizeValues(raw)
+	assert(current ~= nil and current.styleSize == 4, "percent sizes are kept")
+	raw.styleSize = 400
+	assert(Presets.sanitizeValues(raw).styleSize == 100, "percent sizes clamp")
+	raw.styleLastMode = "Bogus"
+	assert(Presets.sanitizeValues(raw).styleLastMode == "Original", "unknown last style falls back")
+end
+
+-- The preset field spec and Stylize agree: same modes, same base values, and
+-- every mode's starting values survive sanitize untouched.
+do
+	for i, mode in Stylize.MODES do
+		assert(Presets.STYLE_MODES[i] == mode, "style mode lists match")
+	end
+	assert(#Presets.STYLE_MODES == #Stylize.MODES)
+	local fields = {}
+	for _, f in Presets.EFFECT_FIELDS do
+		fields[f.key] = f
+	end
+	for key, value in Stylize.DEFAULTS do
+		local f = fields[key]
+		assert(f ~= nil, "Stylize default without a preset field: " .. key)
+		if f.kind == "rgb" then
+			assert(f.default[1] == value.R and f.default[2] == value.G and f.default[3] == value.B, key)
+		else
+			assert(f.default == value, "base default differs: " .. key)
+		end
+	end
+	for key, f in fields do
+		if string.sub(key, 1, 5) == "style" then
+			assert(Stylize.DEFAULTS[key] ~= nil, "preset style field unknown to Stylize: " .. key)
+		end
+	end
+	assert(fields.styleSize.min == Stylize.SIZE_MIN and fields.styleSize.max == Stylize.SIZE_MAX, "size bounds match")
+	for mode, modeFields in Stylize.MODE_FIELDS do
+		local raw = legacyValues()
+		raw.styleMode = mode
+		raw.styleBands = 3
+		for key, spec in modeFields do
+			assert(fields[key] ~= nil, mode .. " reads an unknown field " .. key)
+			local d = spec.default
+			raw[key] = if type(d) == "table" then { d.R, d.G, d.B } else d
+		end
+		local clean = Presets.sanitizeValues(raw)
+		assert(clean ~= nil)
+		for key, spec in modeFields do
+			local d = spec.default
+			if type(d) == "table" then
+				assert(clean[key][1] == d.R and clean[key][2] == d.G and clean[key][3] == d.B, mode .. " " .. key)
+			else
+				assert(clean[key] == d, mode .. " starting value outside the field range: " .. key)
+			end
+		end
+	end
 end
 
 -- The one effect field spec drives every serializer: each field survives a

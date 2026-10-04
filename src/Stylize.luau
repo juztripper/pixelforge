@@ -7,23 +7,80 @@
 -- alpha-weighted and transparent RGB never reaches visible output.
 --
 -- The same style renders at 128px preview, <=1024px display and exact export.
--- Every field measured in pixels is in EXPORT pixels and is multiplied by
--- `pxScale` (= renderWidth / exportWidth), so a preview looks like a scaled-down
--- export rather than a differently-styled image.
+-- Sizes are relative so a style reads the same from a 16px to a 4096px icon:
+-- `styleSize` is a percent of the EXPORT's longer side, turned into export
+-- pixels here and multiplied by `pxScale` (= renderWidth / exportWidth), so a
+-- preview looks like a scaled-down export rather than a differently-styled
+-- image.
 
 local Stylize = {}
 
 Stylize.MODES = { "Original", "Silhouette", "Sketch", "Cel shade", "Pixel art", "Halftone", "Duotone" }
 
+-- Values for fields the active mode does not read; mirrors the style entries of
+-- Presets.EFFECT_FIELDS. Picking a mode applies its MODE_FIELDS values instead.
 Stylize.DEFAULTS = {
 	styleMode = "Original",
 	styleColorA = { R = 0, G = 0, B = 0 },
 	styleColorB = { R = 1, G = 1, B = 1 },
 	styleAmount = 0.75,
-	styleSize = 2,
+	styleSize = 2.5,
+	styleBands = 3,
 	styleDetail = 0.6,
 	styleKeepColors = true,
+	styleLastMode = "Original",
 }
+
+-- styleSize bounds (percent of the long side). Wide on purpose: Presets
+-- converts any 2.5.0 pixel size at any output size into this range.
+Stylize.SIZE_MIN = 0.01
+Stylize.SIZE_MAX = 100
+
+local BLACK = { R = 0, G = 0, B = 0 }
+local WHITE = { R = 1, G = 1, B = 1 }
+
+-- What each mode reads: `default` is applied when the user picks the mode
+-- (tuned to read clearly on a 512px capture), `role` is what the field means
+-- there. A hand-tuned value only follows the user into a mode that uses the
+-- field for the same role: an ink colour stays an ink colour, a pixel size
+-- never becomes a line width.
+local MODE_FIELDS = {
+	Silhouette = {
+		styleColorA = { role = "fill", default = { R = 24 / 255, G = 33 / 255, B = 64 / 255 } },
+		styleAmount = { role = "fill", default = 1 },
+	},
+	Sketch = {
+		styleColorA = { role = "ink", default = BLACK },
+		styleColorB = { role = "paper", default = WHITE },
+		styleAmount = { role = "ink", default = 1 },
+		styleSize = { role = "stroke", default = 0.6 },
+		styleDetail = { role = "edges", default = 0.75 },
+		-- Paper by default: kept colours plus ink is what Cel shade is for.
+		styleKeepColors = { role = "keep", default = false },
+	},
+	["Cel shade"] = {
+		styleBands = { role = "bands", default = 3 },
+		styleAmount = { role = "ink", default = 1 },
+		styleColorA = { role = "ink", default = BLACK },
+	},
+	["Pixel art"] = {
+		styleSize = { role = "cell", default = 2.5 },
+		styleDetail = { role = "palette", default = 0.45 },
+	},
+	Halftone = {
+		styleSize = { role = "cell", default = 2 },
+		styleAmount = { role = "dots", default = 0.85 },
+		styleKeepColors = { role = "keep", default = true },
+		styleColorA = { role = "ink", default = BLACK },
+		styleColorB = { role = "paper", default = WHITE },
+	},
+	Duotone = {
+		styleColorA = { role = "shadow", default = { R = 16 / 255, G = 32 / 255, B = 96 / 255 } },
+		styleColorB = { role = "highlight", default = { R = 170 / 255, G = 238 / 255, B = 1 } },
+		styleAmount = { role = "mix", default = 1 },
+	},
+}
+Stylize.MODE_FIELDS = MODE_FIELDS
 
 local MODE_SET = {}
 for _, mode in Stylize.MODES do
@@ -72,7 +129,8 @@ type Settings = {
 	bG: number,
 	bB: number,
 	amount: number,
-	size: number,
+	size: number, -- percent of the export's long side
+	bands: number,
 	detail: number,
 	keep: boolean,
 }
@@ -81,16 +139,21 @@ local function resolve(v: any): Settings
 	if type(v) ~= "table" then
 		v = {}
 	end
-	local d = Stylize.DEFAULTS
 	local mode = v.styleMode
 	if type(mode) ~= "string" or not MODE_SET[mode] then
 		mode = "Original"
 	end
-	local aR, aG, aB = colorBytes(v.styleColorA, d.styleColorA)
-	local bR, bG, bB = colorBytes(v.styleColorB, d.styleColorB)
+	-- Missing or broken values fall back to what picking this mode would set.
+	local fields = MODE_FIELDS[mode] or {}
+	local function default(key: string): any
+		local spec = fields[key]
+		return if spec then spec.default else Stylize.DEFAULTS[key]
+	end
+	local aR, aG, aB = colorBytes(v.styleColorA, default("styleColorA"))
+	local bR, bG, bB = colorBytes(v.styleColorB, default("styleColorB"))
 	local keep = v.styleKeepColors
 	if type(keep) ~= "boolean" then
-		keep = d.styleKeepColors
+		keep = default("styleKeepColors")
 	end
 	return {
 		mode = mode,
@@ -100,15 +163,32 @@ local function resolve(v: any): Settings
 		bR = bR,
 		bG = bG,
 		bB = bB,
-		amount = num(v.styleAmount, d.styleAmount, 0, 1),
-		size = floor(num(v.styleSize, d.styleSize, 1, 32) + 0.5),
-		detail = num(v.styleDetail, d.styleDetail, 0, 1),
+		amount = num(v.styleAmount, default("styleAmount"), 0, 1),
+		size = num(v.styleSize, default("styleSize"), Stylize.SIZE_MIN, Stylize.SIZE_MAX),
+		bands = floor(num(v.styleBands, default("styleBands"), 2, 8) + 0.5),
+		detail = num(v.styleDetail, default("styleDetail"), 0, 1),
 		keep = keep,
 	}
 end
 
 local function resolveScale(pxScale: any): number
 	return num(pxScale, 1, 0.001, 1)
+end
+
+local function resolveLong(longSide: any): number
+	return num(longSide, 512, 1, 1e6)
+end
+
+-- Export px of a styleSize percent, never below `minPx` (tiny icons).
+local function exportPx(s: Settings, long: number, minPx: number): number
+	local px = s.size * 0.01 * long
+	return if px > minPx then px else minPx
+end
+
+-- Whole export px for grids, so every block of the export is the same size.
+local function exportCellPx(s: Settings, long: number, minPx: number): number
+	local px = floor(s.size * 0.01 * long + 0.5)
+	return if px > minPx then px else minPx
 end
 
 local function copyOf(src: buffer, w: number, h: number): buffer
@@ -309,40 +389,105 @@ local function edgeMask(src: buffer, luma: buffer, w: number, h: number, detail:
 	return mask
 end
 
--- Separable max filter with Chebyshev radius `r` (small: <= 4 in practice).
+-- Separable max filter with Chebyshev radius `r`. Both passes are van Herk /
+-- Gil-Werman block prefix/suffix maxima over contiguous rows: O(w*h) for any
+-- radius, so the wide strokes of a 4096px sketch cost no more per pixel than
+-- thin ones. Past the image edge counts as 0 (the window is clipped).
 local function dilate(mask: buffer, w: number, h: number, r: number): buffer
-	local total = w * h
-	local horiz = buffer.create(total)
-	local lastX, lastY = w - 1, h - 1
-	for y = 0, lastY do
-		local row = y * w
-		for x = 0, lastX do
-			local x0 = if x - r > 0 then x - r else 0
-			local x1 = if x + r < lastX then x + r else lastX
-			local m = 0
-			for k = row + x0, row + x1 do
-				local v = readu8(mask, k)
+	local k = 2 * r + 1
+	local reach = 2 * r
+
+	-- Rows: copy each into a zero-padded line, then max = suffix | prefix.
+	local horiz = buffer.create(w * h)
+	local lineLen = w + reach
+	local line = buffer.create(lineLen)
+	local pre = buffer.create(lineLen)
+	local suf = buffer.create(lineLen)
+	for y = 0, h - 1 do
+		local base = y * w
+		buffer.copy(line, r, mask, base, w)
+		for b0 = 0, lineLen - 1, k do
+			local bEnd = math.min(b0 + k - 1, lineLen - 1)
+			local m = readu8(line, b0)
+			writeu8(pre, b0, m)
+			for p = b0 + 1, bEnd do
+				local v = readu8(line, p)
 				if v > m then
 					m = v
 				end
+				writeu8(pre, p, m)
 			end
-			writeu8(horiz, row + x, m)
+			m = readu8(line, bEnd)
+			writeu8(suf, bEnd, m)
+			for p = bEnd - 1, b0, -1 do
+				local v = readu8(line, p)
+				if v > m then
+					m = v
+				end
+				writeu8(suf, p, m)
+			end
+		end
+		for x = 0, w - 1 do
+			local a = readu8(suf, x)
+			local b = readu8(pre, x + reach)
+			writeu8(horiz, base + x, if a > b then a else b)
 		end
 	end
-	local out = buffer.create(total)
-	for y = 0, lastY do
-		local y0 = if y - r > 0 then y - r else 0
-		local y1 = if y + r < lastY then y + r else lastY
-		local row = y * w
-		for x = 0, lastX do
-			local m = 0
-			for k = y0 * w + x, y1 * w + x, w do
-				local v = readu8(horiz, k)
-				if v > m then
-					m = v
-				end
+
+	-- Columns, row-major: per block of k padded rows, suffix rows of this
+	-- block and prefix rows of the next one (2k rows of scratch, not 2h).
+	local out = buffer.create(w * h)
+	local paddedRows = h + reach
+	local sufRows = buffer.create(k * w)
+	local preRows = buffer.create(k * w)
+	local function load(rows: buffer, slot: number, p: number)
+		local y = p - r
+		if y >= 0 and y < h then
+			buffer.copy(rows, slot, horiz, y * w, w)
+		else
+			buffer.fill(rows, slot, 0, w)
+		end
+	end
+	-- rows[slot] = max(rows[from], padded row p)
+	local function fold(rows: buffer, slot: number, from: number, p: number)
+		local y = p - r
+		if y >= 0 and y < h then
+			local src = y * w
+			for x = 0, w - 1 do
+				local a = readu8(horiz, src + x)
+				local b = readu8(rows, from + x)
+				writeu8(rows, slot + x, if a > b then a else b)
 			end
-			writeu8(out, row + x, m)
+		else
+			buffer.copy(rows, slot, rows, from, w)
+		end
+	end
+	for b0 = 0, h - 1, k do
+		local bEnd = math.min(b0 + k - 1, paddedRows - 1)
+		load(sufRows, (bEnd - b0) * w, bEnd)
+		for p = bEnd - 1, b0, -1 do
+			fold(sufRows, (p - b0) * w, (p - b0 + 1) * w, p)
+		end
+		local yEnd = math.min(b0 + k - 1, h - 1)
+		local n0 = b0 + k
+		local nEnd = math.min(yEnd + reach, paddedRows - 1)
+		if n0 <= nEnd then
+			load(preRows, 0, n0)
+			for p = n0 + 1, nEnd do
+				fold(preRows, (p - n0) * w, (p - n0 - 1) * w, p)
+			end
+		end
+		-- Output row y's window is padded rows [y, y + 2r].
+		buffer.copy(out, b0 * w, sufRows, 0, w)
+		for y = b0 + 1, yEnd do
+			local sufRow = (y - b0) * w
+			local preRow = (y - b0 - 1) * w
+			local o = y * w
+			for x = 0, w - 1 do
+				local a = readu8(sufRows, sufRow + x)
+				local b = readu8(preRows, preRow + x)
+				writeu8(out, o + x, if a > b then a else b)
+			end
 		end
 	end
 	return out
@@ -481,14 +626,14 @@ end
 
 -- Ink drawing: Sobel luma lines + alpha contour, thickened to the stroke width
 -- and laid OVER either the (paper-lightened) model colours or flat paper.
-local function sketch(src: buffer, w: number, h: number, s: Settings, pxScale: number): buffer
+local function sketch(src: buffer, w: number, h: number, s: Settings, pxScale: number, long: number): buffer
 	local total = w * h
 	local out = buffer.create(total * 4)
 	-- Downscaled previews are already denoised by resampling; blurring them
 	-- again would erase features the export still draws.
 	local luma = computeLuma(src, w, h, pxScale > 0.5)
 	local mask = edgeMask(src, luma, w, h, s.detail, true)
-	local width = math.clamp(s.size, 1, 8) * pxScale
+	local width = exportPx(s, long, 1) * pxScale
 	local strength
 	mask, strength = strokeMask(mask, w, h, width)
 	local inkScale = s.amount * strength / 255
@@ -530,12 +675,15 @@ local function sketch(src: buffer, w: number, h: number, s: Settings, pxScale: n
 	return out
 end
 
+-- Cel shade ink width: 1 export px on a 512px icon, scaled with the icon.
+local CEL_INK_FRACTION = 1 / 512
+
 -- Toon shading: quantise (pre-blurred) luma into N bands, rescaling RGB so hue
 -- and saturation survive, then optional inner ink edges. Alpha preserved.
-local function celShade(src: buffer, w: number, h: number, s: Settings, pxScale: number): buffer
+local function celShade(src: buffer, w: number, h: number, s: Settings, pxScale: number, long: number): buffer
 	local total = w * h
 	local out = buffer.create(total * 4)
-	local bands = math.clamp(s.size, 2, 8)
+	local bands = s.bands
 	local luma = computeLuma(src, w, h, pxScale > 0.5)
 	-- A narrow smooth step at each band boundary anti-aliases the staircase.
 	local soft = math.min(0.5, 0.02 * bands)
@@ -574,10 +722,10 @@ local function celShade(src: buffer, w: number, h: number, s: Settings, pxScale:
 	end
 
 	if s.amount > 0 then
-		-- Fixed medium detail; a 1 export-px line keeps the toon look crisp.
+		-- Fixed medium detail; a thin line keeps the toon look crisp.
 		local mask = edgeMask(src, luma, w, h, 0.5, true)
 		local strength
-		mask, strength = strokeMask(mask, w, h, pxScale)
+		mask, strength = strokeMask(mask, w, h, math.max(1, long * CEL_INK_FRACTION) * pxScale)
 		local inkScale = s.amount * strength / 255
 		local iR, iG, iB = s.aR, s.aG, s.aB
 		for i = 0, total - 1 do
@@ -604,10 +752,10 @@ end
 
 -- Chunky pixels: alpha-weighted block averages, nearest-neighbour upsample,
 -- per-channel posterize, alpha snapped at 50% for crisp sprite edges.
-local function pixelArt(src: buffer, w: number, h: number, s: Settings, pxScale: number): buffer
+local function pixelArt(src: buffer, w: number, h: number, s: Settings, pxScale: number, long: number): buffer
 	local total = w * h
 	local out = buffer.create(total * 4)
-	local block = math.clamp(s.size, 2, 32) * pxScale
+	local block = exportCellPx(s, long, 2) * pxScale
 	local steps = floor(3 + s.detail * 13 + 0.5) - 1
 
 	if block <= 1 then
@@ -669,10 +817,10 @@ local CORNER_RADIUS = math.sqrt(0.5)
 -- Comic dots: per cell, an anti-aliased disc whose area tracks the cell's
 -- darkness, on colorB paper. Alpha is the original alpha, so dots never leave
 -- the silhouette.
-local function halftone(src: buffer, w: number, h: number, s: Settings, pxScale: number): buffer
+local function halftone(src: buffer, w: number, h: number, s: Settings, pxScale: number, long: number): buffer
 	local total = w * h
 	local out = buffer.create(total * 4)
-	local cell = math.clamp(s.size, 3, 32) * pxScale
+	local cell = exportCellPx(s, long, 3) * pxScale
 	-- amount 0.5 = area follows darkness linearly; 1 = twice as inky.
 	local gain = 2 * s.amount
 	local keep = s.keep
@@ -789,11 +937,17 @@ function Stylize.changesAlpha(v: any): boolean
 	return mode == "Pixel art" or mode == "Sketch"
 end
 
--- Export px of transparent margin a style draws into beyond the silhouette.
-function Stylize.paddingPx(v: any): number
+-- The export's longer side for a w x h render at `pxScale`.
+function Stylize.exportLongSide(w: number, h: number, pxScale: number?): number
+	return math.max(w, h) / resolveScale(pxScale)
+end
+
+-- Export px of transparent margin a style draws into beyond the silhouette,
+-- for an export whose longer side is `longSide` px.
+function Stylize.paddingPx(v: any, longSide: number?): number
 	local s = resolve(v)
 	if s.mode == "Sketch" then
-		return math.clamp(s.size, 1, 8)
+		return exportPx(s, resolveLong(longSide), 1)
 	end
 	return 0
 end
@@ -806,21 +960,75 @@ function Stylize.apply(src: buffer, w: number, h: number, v: any, pxScale: numbe
 	if w <= 0 or h <= 0 then
 		return copyOf(src, 0, 0)
 	end
+	local long = Stylize.exportLongSide(w, h, scale)
 	local mode = s.mode
 	if mode == "Silhouette" then
 		return silhouette(src, w, h, s)
 	elseif mode == "Sketch" then
-		return sketch(src, w, h, s, scale)
+		return sketch(src, w, h, s, scale, long)
 	elseif mode == "Cel shade" then
-		return celShade(src, w, h, s, scale)
+		return celShade(src, w, h, s, scale, long)
 	elseif mode == "Pixel art" then
-		return pixelArt(src, w, h, s, scale)
+		return pixelArt(src, w, h, s, scale, long)
 	elseif mode == "Halftone" then
-		return halftone(src, w, h, s, scale)
+		return halftone(src, w, h, s, scale, long)
 	elseif mode == "Duotone" then
 		return duotone(src, w, h, s)
 	end
 	return copyOf(src, w, h)
+end
+
+-- True when `value` is a usable setting visibly different from `default`.
+-- Colours compare as bytes (Color3 is float32, presets are JSON doubles).
+local function differs(value: any, default: any): boolean
+	local kind = type(default)
+	if kind == "number" then
+		return type(value) == "number" and value == value and math.abs(value - default) > 1e-6
+	elseif kind == "boolean" then
+		return type(value) == "boolean" and value ~= default
+	end
+	local valueKind = typeof(value)
+	if valueKind ~= "table" and valueKind ~= "Color3" then
+		return false
+	end
+	local r, g, b = colorBytes(value, default)
+	local dr, dg, db = colorBytes(default, default)
+	return r ~= dr or g ~= dg or b ~= db
+end
+
+-- Field values to write when the user picks `mode` (styleMode included). Each
+-- field the mode reads gets its starting value, unless the user tuned it in
+-- the style they are leaving and both styles use it for the same role. Picking
+-- Original changes nothing else, and picking the style the fields already
+-- belong to (back from Original) keeps them, so before/after toggles never
+-- lose tuning. Colours come back as {R, G, B}; the caller converts them.
+function Stylize.modeChanges(values: any, mode: any): { [string]: any }
+	if type(values) ~= "table" then
+		values = {}
+	end
+	if type(mode) ~= "string" or not MODE_SET[mode] then
+		mode = "Original"
+	end
+	local current = values.styleMode
+	local from = if MODE_FIELDS[current] then current else values.styleLastMode
+	local fromFields = MODE_FIELDS[from]
+	local changes: { [string]: any } = { styleMode = mode }
+	if fromFields then
+		changes.styleLastMode = from
+	end
+	local toFields = MODE_FIELDS[mode]
+	if not toFields or mode == from then
+		return changes
+	end
+	changes.styleLastMode = mode
+	for key, spec in toFields do
+		local prev = fromFields and fromFields[key]
+		if not (prev and prev.role == spec.role and differs(values[key], prev.default)) then
+			local d = spec.default
+			changes[key] = if type(d) == "table" then { R = d.R, G = d.G, B = d.B } else d
+		end
+	end
+	return changes
 end
 
 return Stylize

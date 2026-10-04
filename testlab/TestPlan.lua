@@ -36,9 +36,16 @@ SETUP (once)
 
 STYLES  (any captured shot)
   [ ] Effects > Style: each style shows only its own controls; preview live.
+  [ ] Picking each style looks clearly different at once: solid navy
+      Silhouette, ink-on-paper Sketch, 3-band Cel shade, chunky Pixel art,
+      visible Halftone dots, blue Duotone.
   [ ] Sketch: Detail / Line width; Keep model colors OFF = paper look.
   [ ] Pixel art: hard edges, Pixel size works. Halftone: Dot color only when
       Use model colors is OFF.
+  [ ] Tune Pixel size, switch to Original and back: the tuned size stays.
+      Switch to Halftone: dot size keeps it; Sketch line width does not.
+  [ ] Sizes show as % of the icon: the same preset at 256 and 1024 looks the
+      same, just sharper. A 2.5.0 style preset still looks as it did.
   [ ] Save PNG matches the preview. Save preset with a style, apply elsewhere.
 
 KEEP EFFECTS INSIDE  (any shot framed edge to edge)
