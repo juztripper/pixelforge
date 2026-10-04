@@ -264,6 +264,8 @@ local session = SessionModule.create({ CaptureMath = CaptureMath })
 -- before any UI can bind new elements.
 UIPreviewModule.recover()
 local uiPreview = UIPreviewModule.create()
+-- Re-anchor rig parts / drop temp Animators a crashed pose session left.
+AnimationPoseModule.recover()
 local animationPose = AnimationPoseModule.create({ getSelectedModel = rig.getSelectedModel })
 
 -- Late-bound hook tables (filled in the flow/preset blocks below; the UIs read
@@ -294,6 +296,14 @@ editorUI = EditorUI.create({
 
 hud = CaptureHUD.create(hudDeps)
 hud.setActive(false)
+
+-- Rest pose on deselect, whether or not the HUD is showing (PixelForge Studio
+-- edit mode sets it aside). Capture's own Selection clear runs while busy.
+-- Connected before the HUD's selection handler so it sees the cleared pose.
+Selection.SelectionChanged:Connect(function()
+	if hud.isBusy() then return end
+	if not animationPose.targetStillValid() then animationPose.clear() end
+end)
 
 -- Live preview for the optional capture light. The rig is ordinary temporary
 -- Studio geometry, never authored Lighting; it closes before every screenshot
@@ -339,6 +349,8 @@ decoyCaptureButton.Text = "Capture now"
 decoyCaptureButton:GetPropertyChangedSignal("Text"):Connect(function()
 	local capturing = decoyCaptureButton.Text == "Capturing..."
 	hud.setBusy(capturing)
+	-- Every matte pass must see the same frame.
+	if capturing then animationPose.setPlaying(false) end
 	if capturing then lightPreview.close() else lightPreview.refresh() end
 end)
 
@@ -579,6 +591,18 @@ editorCallbacks.requestCapture = function()
 		setStatus("Click a model in the viewport (or Explorer) to frame it first.", true)
 		return
 	end
+	if animationPose.isLoading() then
+		setStatus("The pose is still loading — capture again in a moment.", true)
+		return
+	end
+	if animationPose.isPlaying() then
+		-- Hold the frame on screen now and frame it before the shot.
+		animationPose.setPlaying(false)
+		rig.clearSilhouetteFit()
+		if state.captureSource == "Selected model" and state.framingMode == "Auto" then
+			rig.refitCurrent(false)
+		end
+	end
 	local requestedBytes = state.iconWidth * state.iconHeight * 4
 	if session.isFull(requestedBytes) then
 		setStatus("Session is full — remove shots from the filmstrip (or Start over) before capturing more.", true)
@@ -811,7 +835,6 @@ do
 		-- Capture temporarily clears Selection between screenshot passes. Never
 		-- hand camera ownership back to Studio during that internal operation.
 		if hud.isBusy() then return end
-		if not animationPose.targetStillValid() then animationPose.clear() end
 		hud.refreshFromState()
 		lightPreview.refresh()
 		local selectedTarget = rig.getSelectedModel()
@@ -875,6 +898,22 @@ do
 	end
 	hudDeps.refitForFrameChange = function()
 		if state.framingMode == "Auto" then rig.refitCurrent(false) end
+	end
+	-- Pose edits change the silhouette: drop the measured Silhouette Fit bias
+	-- and, with Auto Fit on, refit once the scrub/step settles (never per
+	-- playback frame, which would pump the camera).
+	local poseRefitToken = 0
+	hudDeps.poseChanged = function()
+		poseRefitToken += 1
+		local token = poseRefitToken
+		task.delay(0.15, function()
+			if token ~= poseRefitToken then return end
+			if animationPose.isPlaying() or not hud.isActive() or hud.isBusy() then return end
+			rig.clearSilhouetteFit()
+			if state.captureSource == "Selected model" and state.framingMode == "Auto" then
+				rig.refitCurrent(false)
+			end
+		end)
 	end
 	hudDeps.applyRecipe = function(name, yaw, pitch, roll)
 		state.orbitYaw, state.orbitPitch, state.orbitRoll = yaw, pitch, roll
@@ -1486,6 +1525,7 @@ end
 editorCallbacks.startOver = function()
 	lightPreview.close()
 	uiPreview.stop()
+	animationPose.clear()
 	local RESET_SETTING_KEYS = {
 		"iconWidth", "iconHeight", "fov", "orbitYaw", "orbitPitch", "orbitRoll",
 		"orbitDistance", "panX", "panY", "centerMode", "aspectRatio",
@@ -1570,6 +1610,7 @@ end
 plugin.Unloading:Connect(function()
 	pcall(lightPreview.close)
 	pcall(uiPreview.stop)
+	pcall(animationPose.clear)
 	pcall(studio.restore)
 	pcall(function() hud.destroy() end)
 	pcall(function() rig.destroy() end)
