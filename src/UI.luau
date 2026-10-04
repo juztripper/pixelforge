@@ -151,6 +151,47 @@ function UI.absoluteToLogical(root: GuiObject, absolutePosition: Vector2): Vecto
 	return (absolutePosition - root.AbsolutePosition) / UI.getScaleFor(root)
 end
 
+-- ---------------------------------------------------------------------------
+-- Platform shortcut names
+--
+-- Copy fallbacks tell the user which keys to press, so macOS must read Cmd.
+-- Studio runs only on Windows and macOS. Plugin access to the platform probes
+-- varies by Studio build, so each is pcall'd; if neither answers, the first
+-- Command (Meta) key press UserInputService sees settles it.
+local isMac = false
+do
+	local known = false
+	local okPlatform, platform = pcall(function()
+		return UserInputService:GetPlatform()
+	end)
+	if okPlatform and (platform == Enum.Platform.OSX or platform == Enum.Platform.Windows) then
+		isMac = platform == Enum.Platform.OSX
+		known = true
+	else
+		local okWindows, isWindows = pcall(function()
+			return GuiService.IsWindows
+		end)
+		if okWindows and type(isWindows) == "boolean" then
+			isMac = not isWindows
+			known = true
+		end
+	end
+	if not known then
+		local metaConn
+		metaConn = UserInputService.InputBegan:Connect(function(input)
+			if input.KeyCode == Enum.KeyCode.LeftMeta or input.KeyCode == Enum.KeyCode.RightMeta then
+				isMac = true
+				metaConn:Disconnect()
+			end
+		end)
+	end
+end
+
+-- "Cmd+C" on macOS, "Ctrl+C" elsewhere.
+function UI.shortcut(key: string): string
+	return (if isMac then "Cmd+" else "Ctrl+") .. key
+end
+
 UI.makeIcon = Icons.make
 UI.setIcon = Icons.set
 UI.ICONS = Icons.IDS
@@ -886,6 +927,18 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 	local activeMenuClose: (() -> ())? = nil
 	local activeTipHide: (() -> ())? = nil
 
+	-- Hiding the host (a dock closed by its own button, the HUD set aside)
+	-- fires no MouseLeave, so a shown tooltip would come back with the next
+	-- open. Hide it with the host, and never show a pending one while hidden.
+	local hostIsLayer = host:IsA("LayerCollector")
+	if hostIsLayer then
+		host:GetPropertyChangedSignal("Enabled"):Connect(function()
+			if not host.Enabled and activeTipHide then
+				activeTipHide()
+			end
+		end)
+	end
+
 	-- Tooltip: appears below the target by default, or above when requested;
 	-- parented to the root to escape clipping; destroyed with its owner.
 	function bound.addTooltip(target: GuiObject, text: string, placement: string?)
@@ -909,6 +962,9 @@ function UI.bind(host: Instance, rootFrame: GuiObject?)
 					return
 				end
 				if activeMenuClose then
+					return
+				end
+				if hostIsLayer and not host.Enabled then
 					return
 				end
 				local root = popupRoot()

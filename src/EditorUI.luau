@@ -1040,7 +1040,7 @@ function buildFooter(ctx)
 				idBox:CaptureFocus()
 			end
 		end
-		copyBtn.Text = if ok then "Copied ✓" else "Ctrl+C"
+		copyBtn.Text = if ok then "Copied ✓" else ui.shortcut("C")
 		task.delay(1.2, function()
 			copyBtn.Text = "Copy ID"
 		end)

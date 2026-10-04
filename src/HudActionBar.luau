@@ -274,7 +274,11 @@ function HudActionBar.build(ctx)
 	statusLabel.BackgroundTransparency = 0.2
 	statusLabel.BorderSizePixel = 0
 	statusLabel.TextSize = 12
-	statusLabel.TextWrapped = true
+	-- One line, never wrapped: under the bar's fractional UIScale the auto
+	-- width can land a hair short of the rendered text, which wrapped the last
+	-- word onto a line the auto height did not include ("View: 3/4" and
+	-- "View: Tilt" flashed as "View:").
+	statusLabel.TextWrapped = false
 	statusLabel.ZIndex = 21
 	statusLabel.Visible = false
 	ui.applyFont(statusLabel, Enum.FontWeight.SemiBold)

@@ -490,15 +490,21 @@ local function showHelperApp(plugin, ui, opts: { getStatus: (() -> any)?, onStat
 	end)
 	local copyBtn = ui.makeButton("Copy command", row, { size = 12, width = 140, height = 32 })
 	copyBtn.LayoutOrder = 2
+	local copyToken = 0
 	copyBtn.MouseButton1Click:Connect(function()
 		-- setclipboard is unreliable in plugin context; fall back to focusing
-		-- the box with the command selected so the user can Ctrl+C it.
+		-- the box with the command selected so the user can copy it by hand.
+		-- The button says which happened, like the Copy ID buttons.
 		cmdBox:CaptureFocus()
 		cmdBox.CursorPosition = #cmdBox.Text + 1
 		cmdBox.SelectionStart = 1
-		if setclipboard then
-			pcall(setclipboard, HELPER_RUN_COMMAND)
-		end
+		local copied = setclipboard ~= nil and pcall(setclipboard, HELPER_RUN_COMMAND)
+		copyBtn.Text = if copied then "Copied ✓" else "Selected, press " .. ui.shortcut("C")
+		copyToken += 1
+		local token = copyToken
+		task.delay(1.5, function()
+			if token == copyToken then copyBtn.Text = "Copy command" end
+		end)
 	end)
 	local closeBtn = ui.makeButton("Close", row, { variant = "primary", size = 12, width = 90, height = 32 })
 	closeBtn.LayoutOrder = 3

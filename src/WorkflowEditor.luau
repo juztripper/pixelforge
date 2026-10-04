@@ -458,7 +458,7 @@ local function showChunkedTextModal(c, title, text)
 		copy.MouseButton1Click:Connect(function()
 			local copied = setclipboard and pcall(setclipboard, chunk)
 			if copied then setModalStatus(c, "Copied part " .. tostring(index) .. ".")
-			else selectTextBox(box); setModalStatus(c, "Part selected — press Ctrl+C.") end
+			else selectTextBox(box); setModalStatus(c, "Part selected — press " .. c.ui.shortcut("C") .. ".") end
 		end)
 	end
 	local closeButton = c.ui.makeButton("Close", card, { width = 82, height = 28 })
