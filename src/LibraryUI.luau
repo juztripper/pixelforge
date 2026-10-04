@@ -1132,7 +1132,7 @@ function LibraryUI.create(deps: {
 				idBox.SelectionStart = 1
 			end)
 			local prev = copyBtn.Text
-			copyBtn.Text = if copied then "Copied ✓" else "Ctrl+C"
+			copyBtn.Text = if copied then "Copied ✓" else ui.shortcut("C")
 			task.delay(1.0, function() copyBtn.Text = prev end)
 		end)
 

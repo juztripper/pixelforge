@@ -454,6 +454,11 @@ function CaptureHUD.create(deps)
 				r.cxFrac = (left + (right - left) / 2) / vp.X
 				r.cyFrac = (top + (bottom - top) / 2) / vp.Y
 			end
+			-- Clamp to the working area before deriving W×H. In Whole view an
+			-- edge pinned at the bar reserve changes the drawn aspect; syncing
+			-- from the unclamped rect left the badge and size boxes on the old
+			-- size until the next drag rebased from the clamped one.
+			ctx.resolveRect()
 			ctx.syncOutputFromRect()
 		elseif d.kind == "move" then
 			local vp = viewportSize()

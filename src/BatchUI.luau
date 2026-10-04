@@ -1035,6 +1035,9 @@ function BatchUI.create(deps)
 		end
 
 		clearCnt()
+		-- Setup may be scrolled down to its Capture button; the progress
+		-- header must be on screen for the whole run.
+		cnt.CanvasPosition = Vector2.zero
 		local panel = ui.makePanel(cnt, { title = "Capturing", order = 1 })
 		local big = ui.makeLabel("Starting…", panel.content, {})
 		local eta = ui.makeLabel("", panel.content, { size = 12, role = "dimText" })
@@ -1509,6 +1512,9 @@ function BatchUI.create(deps)
 	buildReview = function(items, doSave, doUpload, restoreCanvasPosition)
 		s.stage = "review"
 		clearCnt()
+		-- A fresh review starts at the top; a return from Adjust restores its
+		-- old position below.
+		if not restoreCanvasPosition then cnt.CanvasPosition = Vector2.zero end
 		local THUMB = 96
 
 		local function countKept()
@@ -1525,6 +1531,10 @@ function BatchUI.create(deps)
 			intro.Text = string.format("Keeping %d of %d. Click a card to keep/skip; use its gear to preview and reframe it.", countKept(), ok)
 		end
 		refreshIntro()
+		-- The footer repeats the count, so every keep/skip toggle refreshes it.
+		local function refreshKeptStatus()
+			setStatus(string.format("%d / %d kept. Reframe any icon that needs attention, then Export.", countKept(), #items))
+		end
 
 		local toggleRow = Instance.new("Frame")
 		toggleRow.BackgroundTransparency = 1
@@ -1748,7 +1758,7 @@ function BatchUI.create(deps)
 			card.MouseButton1Click:Connect(function()
 				if not it.ok then return end
 				it.keep = not it.keep
-				refresh(); refreshIntro(); showKeptInUi()
+				refresh(); refreshIntro(); refreshKeptStatus(); showKeptInUi()
 			end)
 		end
 
@@ -1756,12 +1766,14 @@ function BatchUI.create(deps)
 			for _, it in items do if it.ok then it.keep = true end end
 			for _, r in cardRefreshers do r() end
 			refreshIntro()
+			refreshKeptStatus()
 			showKeptInUi()
 		end)
 		noneBtn.MouseButton1Click:Connect(function()
 			for _, it in items do it.keep = false end
 			for _, r in cardRefreshers do r() end
 			refreshIntro()
+			refreshKeptStatus()
 			showKeptInUi()
 		end)
 
@@ -1812,7 +1824,7 @@ function BatchUI.create(deps)
 		-- Re-point a bound game UI at the (re-rendered) thumbnails, e.g. after
 		-- returning from Adjust, whose live result image is gone.
 		showKeptInUi()
-		setStatus(string.format("%d / %d kept. Reframe any icon that needs attention, then Export.", countKept(), #items))
+		refreshKeptStatus()
 	end
 
 	-- ------------------------------------------------------------------
@@ -2174,7 +2186,7 @@ function BatchUI.create(deps)
 				local hint = ui.makeLabel(
 					if #chunks > 1
 						then "The table is split into parts (a text box holds ~16k characters). Copy each part and paste them together."
-						else "Click the box, Ctrl+A, Ctrl+C to copy.",
+						else string.format("Click the box, %s, %s to copy.", ui.shortcut("A"), ui.shortcut("C")),
 					idPanel.content,
 					{ size = 11, role = "dimText", wrap = true, autoHeight = true }
 				)
