@@ -97,6 +97,19 @@ BATCH KEEPS ITS WORK  (new after first test round)
   [ ] Close after exporting, reopen: the Done report + ID table are still there;
       "New export" starts fresh.
 
+POSING  (any R15 rig with Animation objects inside, e.g. the demo Avatar
+          with its Emotes folder; no rig here, add one with
+          Players:CreateHumanoidModelFromDescription)
+  [ ] Auto Fit ON, select the rig: a Pose strip appears above the bar
+      (no ⚙ needed); select a plain model: it disappears.
+  [ ] Pose > Wave: rig visibly holds mid-wave in the viewport, frame refits.
+  [ ] Scrub / ‹ ▸ / Play then Pause: the rig follows; time reads "x / y s".
+  [ ] Capture: the icon shows exactly the held frame (no ghosting), and the
+      rig still holds it afterwards.
+  [ ] Deselect, Start over, Pose strip ✕, closing capture: rest pose returns.
+  [ ] Anchor the whole rig, pose, clear: parts end exactly where they were.
+  [ ] Narrow the viewport: the strip's scrubber shortens, nothing overflows.
+
 REGRESSION SWEEP
   [ ] Whole view capture  [ ] 4K capture  [ ] Workflow batch (variants)
   [ ] Library drag & drop  [ ] Light theme  [ ] UI scale 125% / 150%

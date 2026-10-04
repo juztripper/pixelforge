@@ -4,9 +4,11 @@
 -- function approaches Luau's 200-register limit.
 --
 -- The bar is FIXED at the bottom-center of the viewport (the rect clamps above
--- it), one row: mode · W×H + aspect lock · size menu · background · views ·
--- fine-tune · presets · Capture. All popups parent inside the HUD ScreenGui
--- (ctx.ui is bound to it), so every panel hides with the HUD during shots.
+-- it), one row: mode · Auto Fit · W×H + aspect lock · size menu · views ·
+-- fine-tune · presets · Studio · Capture. When the selected rig has
+-- animations, a pose strip (buildPoseStrip) attaches directly above it. All
+-- popups parent inside the HUD ScreenGui (ctx.ui is bound to it), so every
+-- panel hides with the HUD during shots.
 --
 -- Controls follow the kit's silent-resync contract: refreshAll()/refreshControls
 -- re-read state without firing onChange, so preset applies and camera folds
@@ -29,6 +31,11 @@ local BAR_RESERVE = 60
 local FLYOUT_MIN_H = 120
 local FLYOUT_MAX_H = 520
 local FLYOUT_BORDER_ALLOWANCE = 2
+-- Pose strip: attached above the bar only while the target has animations.
+local POSE_H = 34
+local POSE_GAP = 6
+local POSE_SCRUB_MAX_W = 200
+local POSE_SCRUB_MIN_W = 96
 local SIZE_PRESETS = {
 	{ width = 128, height = 128, label = "128 × 128" },
 	{ width = 256, height = 256, label = "256 × 256" },
@@ -37,6 +44,204 @@ local SIZE_PRESETS = {
 	{ width = 1920, height = 1080, label = "1920 × 1080 (HD)" },
 	{ width = 3840, height = 2160, label = "3840 × 2160 (4K)" },
 }
+
+-- Contextual animation strip, attached above the bar while the selected rig
+-- has Animation objects: animation menu · step back · Play/Pause · step
+-- forward · frame scrubber · back to rest. Posing never needs the ⚙ flyout.
+-- Sub-builder (own register budget); returns { frame, refresh, layout,
+-- height }. ctx.deps.poseChanged debounces Auto Fit after a pose edit.
+local function buildPoseStrip(ctx, pose, flashError, isUiVisible)
+	local ui = ctx.ui
+	local deps = ctx.deps
+
+	local strip = Instance.new("Frame")
+	strip.AnchorPoint = Vector2.new(0.5, 1)
+	strip.Size = UDim2.fromOffset(0, POSE_H)
+	strip.AutomaticSize = Enum.AutomaticSize.X
+	strip.BorderSizePixel = 0
+	strip.ZIndex = 20
+	strip.Visible = false
+	Theme.mark(strip, "titlebarBg")
+	ui.corner(strip, 4)
+	ui.themedStroke(strip, "border")
+	strip.Parent = ctx.root
+	ui.padding(strip, 8, 3, 8, 3)
+	ui.hlist(strip, 6)
+	local stripScale = Instance.new("UIScale")
+	stripScale.Parent = strip
+
+	local function poseEdited()
+		if deps.poseChanged then deps.poseChanged() end
+	end
+
+	local animBtn = ui.makeMenuButton("Pose: none", strip, { width = 150, height = 24, size = 12 })
+	animBtn.TextTruncate = Enum.TextTruncate.AtEnd
+	animBtn.LayoutOrder = 1
+	ui.addTooltip(animBtn, "Pose the selected rig with an Animation stored inside it. The real model holds the frame in the viewport and in the capture.", "above")
+
+	-- Transport controls only exist while a pose is held.
+	local transport = Instance.new("Frame")
+	transport.BackgroundTransparency = 1
+	transport.AutomaticSize = Enum.AutomaticSize.X
+	transport.Size = UDim2.fromOffset(0, 30)
+	transport.LayoutOrder = 2
+	transport.Parent = strip
+	ui.hlist(transport, 4)
+
+	local backBtn = ui.makeGlyphButton("‹", transport, { size = 24, glyphSize = 12, variant = "solid" })
+	backBtn.LayoutOrder = 1
+	ui.addTooltip(backBtn, "Previous frame (1/30 s).", "above")
+	local playBtn = ui.makeButton("Play", transport, { width = 54, height = 24, size = 12 })
+	playBtn.LayoutOrder = 2
+	ui.addTooltip(playBtn, "Play the animation live to find a frame, then Pause to hold it.", "above")
+	local fwdBtn = ui.makeGlyphButton("▸", transport, { size = 24, glyphSize = 12, variant = "solid" })
+	fwdBtn.LayoutOrder = 3
+	ui.addTooltip(fwdBtn, "Next frame (1/30 s).", "above")
+
+	local scrubWrap = Instance.new("Frame")
+	scrubWrap.BackgroundTransparency = 1
+	scrubWrap.Size = UDim2.fromOffset(POSE_SCRUB_MAX_W, 30)
+	scrubWrap.LayoutOrder = 4
+	scrubWrap.Parent = transport
+	local scrub = ui.makeSlider(scrubWrap, {
+		label = "",
+		min = 0,
+		max = 100,
+		default = 0,
+		step = 0.1,
+		labelScale = 0.66,
+		format = function(v) return string.format("%d%%", math.floor(v + 0.5)) end,
+		onChange = function(v)
+			if ctx.busy or not pose.isActive() then return end
+			pose.setPlaying(false)
+			pose.setTime(v / 100)
+			poseEdited()
+		end,
+	})
+	local timeLabel = scrub.frame:FindFirstChildWhichIsA("TextLabel")
+
+	local restBtn = ui.makeGlyphButton("✕", transport, { size = 24, glyphSize = 11 })
+	restBtn.LayoutOrder = 5
+	ui.addTooltip(restBtn, "Back to the rest pose.", "above")
+
+	local function refresh()
+		local show = isUiVisible() and not ctx.isScene()
+			and (pose.isActive() or pose.available())
+		strip.Visible = show
+		if not show then return end
+		local active = pose.isActive()
+		local loading = pose.isLoading()
+		animBtn.Text = if loading then "Loading pose…"
+			elseif active then "Pose: " .. (pose.activeName() or "?")
+			else "Pose: none"
+		transport.Visible = active and not loading
+		if not active or loading then return end
+		playBtn.Text = if pose.isPlaying() then "Pause" else "Play"
+		scrub.setValue(pose.time() * 100)
+		local length = pose.length()
+		if timeLabel then
+			timeLabel.Text = string.format("%.2f / %.2f s", pose.time() * length, length)
+		end
+	end
+	pose.onChanged(refresh)
+
+	animBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		local entries = {
+			{
+				label = "Rest pose (no animation)",
+				checked = not pose.isActive(),
+				onClick = function()
+					pose.clear()
+					poseEdited()
+					refresh()
+				end,
+			},
+			{ label = "———", disabled = true },
+		}
+		local options = pose.options()
+		if #options == 0 then
+			table.insert(entries, { label = "No Animation objects found", disabled = true })
+		end
+		for _, option in options do
+			local item = option
+			table.insert(entries, {
+				label = item.label,
+				checked = pose.activeAnimation() == item.animation,
+				onClick = function()
+					task.spawn(function()
+						local ok, err = pose.apply(item.animation)
+						if ok then
+							poseEdited()
+						elseif err then
+							flashError(err)
+						end
+						refresh()
+					end)
+				end,
+			})
+		end
+		ui.openMenu(animBtn, entries, 220)
+	end)
+
+	playBtn.MouseButton1Click:Connect(function()
+		if ctx.busy or not pose.isActive() then return end
+		local wasPlaying = pose.isPlaying()
+		pose.setPlaying(not wasPlaying)
+		if wasPlaying then poseEdited() end
+	end)
+	backBtn.MouseButton1Click:Connect(function()
+		if ctx.busy or not pose.isActive() then return end
+		pose.step(-1)
+		poseEdited()
+	end)
+	fwdBtn.MouseButton1Click:Connect(function()
+		if ctx.busy or not pose.isActive() then return end
+		pose.step(1)
+		poseEdited()
+	end)
+	restBtn.MouseButton1Click:Connect(function()
+		if ctx.busy then return end
+		pose.clear()
+		poseEdited()
+		refresh()
+	end)
+
+	-- Width-fit like the bar, but first trade scrubber length for room so the
+	-- strip stays inside narrow viewports instead of shrinking illegibly.
+	local function layout(vp: Vector2, scale: number, cx: number, bottomY: number): number
+		if not strip.Visible then return 0 end
+		local currentScale = math.max(stripScale.Scale, 0.01)
+		local unscaledW = strip.AbsoluteSize.X / currentScale
+		local fixedW = unscaledW - scrubWrap.Size.X.Offset
+		local availableW = (vp.X - BAR_SIDE_MARGIN) / math.max(scale, 0.01)
+		if transport.Visible and unscaledW > 0 then
+			local scrubW = math.floor(math.clamp(availableW - fixedW, POSE_SCRUB_MIN_W, POSE_SCRUB_MAX_W))
+			if scrubWrap.Size.X.Offset ~= scrubW then
+				scrubWrap.Size = UDim2.fromOffset(scrubW, 30)
+				unscaledW = fixedW + scrubW
+			end
+		end
+		local fitScale = if unscaledW > 0
+			then math.max(BAR_MIN_FIT_SCALE, (vp.X - BAR_SIDE_MARGIN) / unscaledW)
+			else scale
+		local s = math.min(scale, fitScale)
+		if math.abs(stripScale.Scale - s) > 0.01 then
+			stripScale.Scale = s
+		end
+		strip.Position = UDim2.new(0, cx, 0, math.floor(bottomY + 0.5))
+		return (POSE_H + POSE_GAP) * stripScale.Scale
+	end
+
+	return {
+		frame = strip,
+		refresh = refresh,
+		layout = layout,
+		height = function(): number
+			return if strip.Visible then (POSE_H + POSE_GAP) * stripScale.Scale else 0
+		end,
+	}
+end
 
 function HudActionBar.build(ctx)
 	local ui = ctx.ui
@@ -123,6 +328,10 @@ function HudActionBar.build(ctx)
 			shaking = false
 		end)
 	end
+
+	local poseStrip = if pose
+		then buildPoseStrip(ctx, pose, function(text) api.flashError(text) end, function() return uiVisible end)
+		else nil
 
 	-- ------------------------------------------------------------------
 	-- Cluster: mode
@@ -304,51 +513,12 @@ function HudActionBar.build(ctx)
 		ui.openMenu(viewBtn, entries, 120)
 	end)
 
-	-- Animation posing uses the real selected model in Workspace, so the HUD
-	-- preview and final capture include everything a ViewportFrame would omit.
-	local poseBtn = ui.makeMenuButton("Pose", bar, { width = 62, height = 24, size = 12 })
-	poseBtn.LayoutOrder = nextOrder()
-	poseBtn.MouseButton1Click:Connect(function()
-		local entries = {}
-		if pose and pose.isActive() then
-			table.insert(entries, {
-				label = "Clear pose",
-				onClick = function()
-					pose.clear()
-					deps.refitForFrameChange()
-					api.refreshControls()
-				end,
-			})
-			table.insert(entries, { label = "————", disabled = true })
-		end
-		local options = if pose then pose.options() else {}
-		if #options == 0 then
-			table.insert(entries, { label = "No Animation objects found", disabled = true })
-		else
-			for _, option in options do
-				local item = option
-				table.insert(entries, {
-					label = item.label,
-					checked = pose.activeName() == item.label,
-					onClick = function()
-						local ok, err = pose.apply(item.animation)
-						if not ok then api.flashError(err or "Could not apply the pose.") end
-						if ok then deps.refitForFrameChange() end
-						api.refreshControls()
-					end,
-				})
-			end
-		end
-		ui.openMenu(poseBtn, entries, 210)
-	end)
-	ui.addTooltip(poseBtn, "Pose the real selected model from Animation objects stored inside it.", "above")
-
 	-- ------------------------------------------------------------------
 	-- Cluster: fine-tune flyout
 
 	local tuneBtn = ui.makeGlyphButton("⚙", bar, { size = 24, glyphSize = 15, variant = "solid" })
 	tuneBtn.LayoutOrder = nextOrder()
-	ui.addTooltip(tuneBtn, "Fine-tune camera values, framing pivot, and the active animation pose frame.", "above")
+	ui.addTooltip(tuneBtn, "Fine-tune Auto Fit padding, camera values, framing pivot, particles, capture light, and interface size.", "above")
 
 	local flyout = Instance.new("ScrollingFrame")
 	flyout.BorderSizePixel = 0
@@ -488,22 +658,6 @@ function HudActionBar.build(ctx)
 		})
 		pivotRow.frame.LayoutOrder = 18
 		controls.pivot = pivotRow
-
-		local poseTime = ui.makeSlider(flyout, {
-			label = "Pose frame",
-			min = 0,
-			max = 100,
-			default = 0,
-			step = 1,
-			onChange = function(v)
-				if pose and pose.isActive() then
-					pose.setTime(v / 100)
-					deps.refitForFrameChange()
-				end
-			end,
-		})
-		poseTime.frame.LayoutOrder = 19
-		controls.poseTime = poseTime
 
 		local appearanceTitle = ui.makeLabel("Capture appearance", flyout, {
 			size = 11, weight = Enum.FontWeight.SemiBold, role = "dimText",
@@ -705,8 +859,7 @@ function HudActionBar.build(ctx)
 			elseif state.centerMode == "Custom" then "Picked part"
 			else "Model bounds"
 		)
-		controls.poseTime.frame.Visible = pose ~= nil and pose.isActive()
-		if pose and pose.isActive() then controls.poseTime.setValue(pose.time() * 100) end
+		if poseStrip then poseStrip.refresh() end
 		controls.particleMode.setValue(state.particleMode or "As authored")
 		controls.keepGlow.setValue(state.keepGlow == true)
 		controls.studioLightEnabled.setValue(state.studioLightEnabled == true)
@@ -724,7 +877,6 @@ function HudActionBar.build(ctx)
 		local scene = ctx.isScene()
 		autoFitBtn.Visible = not scene
 		viewBtn.Visible = not scene
-		poseBtn.Visible = not scene and pose ~= nil and pose.available()
 		tuneBtn.Visible = not scene
 		if scene then
 			setFlyoutVisible(false)
@@ -758,15 +910,22 @@ function HudActionBar.build(ctx)
 		flyoutScale.Scale = scale
 
 		local bottom = BAR_BOTTOM * scale
-		bar.Position = UDim2.new(0, math.floor(vp.X / 2 + 0.5), 0, math.floor(vp.Y - bottom + 0.5))
+		local centerX = math.floor(vp.X / 2 + 0.5)
+		bar.Position = UDim2.new(0, centerX, 0, math.floor(vp.Y - bottom + 0.5))
+		-- The pose strip stacks directly above the bar; status and the flyout
+		-- then sit above whichever is on top.
+		local poseH = if poseStrip
+			then poseStrip.layout(vp, scale, centerX, vp.Y - bottom - (BAR_H + POSE_GAP) * scale)
+			else 0
 		statusLabel.Position = UDim2.new(
 			0,
-			math.floor(vp.X / 2 + 0.5),
+			centerX,
 			0,
-			math.floor(vp.Y - bottom - (BAR_H + BAR_STATUS_GAP) * scale + 0.5)
+			math.floor(vp.Y - bottom - (BAR_H + BAR_STATUS_GAP) * scale - poseH + 0.5)
 		)
 		if flyout.Visible then
 			local barPos = bar.AbsolutePosition - ctx.root.AbsolutePosition
+			barPos = Vector2.new(barPos.X, barPos.Y - poseH)
 			local tunePos = tuneBtn.AbsolutePosition - ctx.root.AbsolutePosition
 			local edge = 4 * scale
 			local availablePhysicalH = math.max(1, barPos.Y - edge * 2 - BAR_STATUS_GAP * scale)
@@ -809,7 +968,8 @@ function HudActionBar.build(ctx)
 	-- CaptureHUD uses this to keep the frame's working area above the scaled
 	-- controls. At scale 1 this preserves the historical 60 px reserve.
 	function api.reserveHeight(): number
-		return math.ceil(BAR_RESERVE * barScale.Scale)
+		local poseH = if poseStrip then poseStrip.height() else 0
+		return math.ceil(BAR_RESERVE * barScale.Scale + poseH)
 	end
 
 	-- Batch Export borrows the viewport frame/gestures but owns its actions in
@@ -817,6 +977,7 @@ function HudActionBar.build(ctx)
 	function api.setVisible(visible: boolean)
 		uiVisible = visible
 		bar.Visible = visible
+		if poseStrip then poseStrip.refresh() end
 		if not visible then
 			statusLabel.Visible = false
 			setFlyoutVisible(false)
