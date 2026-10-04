@@ -131,14 +131,68 @@ local function describeRule(rule): string
 end
 
 -- ---------------------------------------------------------------------------
+-- Target resolution: which model a selected part/decal/effect belongs to.
+-- Changes and filters are recorded relative to this root, so it must be the
+-- model Batch Export queues, never the clicked part itself (a part-as-root
+-- records "(target)" and the change silently misses every real model).
+
+-- Workspace and WorldModels are Models too (WorldRoot); they are never targets.
+local function isTargetModel(instance): boolean
+	return instance:IsA("Model") and not instance:IsA("WorldRoot")
+end
+
+-- The outermost Model in the unbroken Model chain above `leaf`, i.e. what
+-- Batch's folder expansion queues: Folder > Avatar > Hat > Handle resolves
+-- to Avatar, Car > Wheel (Model) > Rim to Car. Non-Model containers inside
+-- a model (Accessory, Folder) are walked through until a Model is found.
+local function enclosingModel(leaf)
+	local found = nil
+	local cursor = leaf
+	while cursor and cursor ~= game do
+		if isTargetModel(cursor) then
+			found = cursor
+		elseif found then
+			break
+		end
+		cursor = cursor.Parent
+	end
+	return found
+end
+
+local function targetRootFor(leaf, selected)
+	-- An explicitly selected Model that contains the leaf wins.
+	for _, candidate in selected do
+		if isTargetModel(candidate) and (leaf == candidate or leaf:IsDescendantOf(candidate)) then
+			return candidate
+		end
+	end
+	local model = enclosingModel(leaf)
+	if model then return model end
+	-- Loose parts (no Model above) are their own target, as in Batch.
+	for _, candidate in selected do
+		if candidate:IsA("BasePart") and (leaf == candidate or leaf:IsDescendantOf(candidate)) then
+			return candidate
+		end
+	end
+	local cursor, part = leaf, nil
+	while cursor and cursor ~= game do
+		if cursor:IsA("BasePart") then part = cursor end
+		cursor = cursor.Parent
+	end
+	return part
+end
+
+-- ---------------------------------------------------------------------------
 -- Live examples: resolved through the COMPILER's own substitute/sanitizeName
 -- so "Will be named:" always matches what Batch Export actually produces.
 
+-- Same resolution as recorded changes: a selected UpperTorso names the
+-- example after its rig ("Avatar_Red"), not after the part.
 local function sampleTargetName(): string
-	for _, instance in Selection:Get() do
-		if instance:IsA("Model") or instance:IsA("BasePart") then
-			return instance.Name
-		end
+	local selected = Selection:Get()
+	for _, instance in selected do
+		local root = targetRootFor(instance, selected)
+		if root then return root.Name end
 	end
 	return "MyModel"
 end
@@ -550,21 +604,6 @@ makeScroll = function(parent, position, size)
 	scroll.CanvasSize = UDim2.new()
 	scroll.Parent = parent
 	return scroll
-end
-
-local function targetRootFor(leaf, selected)
-	for _, candidate in selected do
-		if (candidate:IsA("Model") or candidate:IsA("BasePart"))
-			and (leaf == candidate or leaf:IsDescendantOf(candidate)) then
-			return candidate
-		end
-	end
-	local cursor = leaf
-	while cursor do
-		if cursor:IsA("Model") then return cursor end
-		cursor = cursor.Parent
-	end
-	return if leaf:IsA("BasePart") then leaf else nil
 end
 
 -- Share/export payload: strip every GUID id. Schema.sanitize regenerates them
@@ -1868,6 +1907,12 @@ function WorkflowEditor.create(deps)
 	end
 
 	function handle.openNew()
+		-- With nothing saved, Batch's "New" is the only way in (its "Edit
+		-- workflow" is disabled), so it must land on the example too.
+		if #store.list() == 0 then
+			handle.open(nil)
+			return
+		end
 		ensureBuilt()
 		widget.Enabled = true
 		requestSelectWorkflow(Schema.defaultWorkflow("New workflow"), {
