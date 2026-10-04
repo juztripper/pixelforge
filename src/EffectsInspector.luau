@@ -21,21 +21,28 @@
 --   api.reset()            -- effects back to defaults (fires onChanged)
 
 local Presets = require(script.Parent.Presets)
+local Stylize = require(script.Parent.Stylize)
 
 local EffectsInspector = {}
 
 local STYLE_HINTS = {
 	Original = "No style. Your capture as rendered.",
 	Silhouette = "A flat single-colour shape. Great for locked or undiscovered items.",
-	Sketch = "Ink lines drawn from the model's edges and details.",
+	Sketch = "Ink lines drawn from the model's edges and details. Line width is a % of the icon's longer side.",
 	["Cel shade"] = "Toon shading with flat light bands and optional ink edges.",
-	["Pixel art"] = "Chunky pixels with a reduced palette and crisp edges.",
-	Halftone = "Comic-book dots sized by how dark each area is.",
+	["Pixel art"] = "Chunky pixels with a reduced palette and crisp edges. Pixel size is a % of the icon's longer side.",
+	Halftone = "Comic-book dots sized by how dark each area is. Dot size is a % of the icon's longer side.",
 	Duotone = "Two-colour poster look mapped from shadows to highlights.",
 }
 
+-- "2.5%": style sizes are a share of the icon, so they hold at any export size.
+local function percent(v: number): string
+	return (string.gsub(string.format("%.2f", v), "%.?0+$", "")) .. "%"
+end
+
 -- Each mode reads a subset of the shared style fields with its own meaning
--- and range. { label, kind, key, min?, max?, step? }; kinds: color|slider|check.
+-- and range. { label, kind, key, min?, max?, step?, format? };
+-- kinds: color|slider|check.
 local STYLE_LAYOUT = {
 	Silhouette = {
 		{ "Fill color", "color", "styleColorA" },
@@ -44,22 +51,22 @@ local STYLE_LAYOUT = {
 	Sketch = {
 		{ "Ink color", "color", "styleColorA" },
 		{ "Line strength", "slider", "styleAmount", 0, 1, 0.01 },
-		{ "Line width (px)", "slider", "styleSize", 1, 8, 1 },
+		{ "Line width", "slider", "styleSize", 0.1, 2, 0.05, format = percent },
 		{ "Detail", "slider", "styleDetail", 0, 1, 0.01 },
 		{ "Keep model colors", "check", "styleKeepColors" },
 		{ "Paper color", "color", "styleColorB" },
 	},
 	["Cel shade"] = {
-		{ "Light bands", "slider", "styleSize", 2, 8, 1 },
+		{ "Light bands", "slider", "styleBands", 2, 8, 1 },
 		{ "Edge ink", "slider", "styleAmount", 0, 1, 0.01 },
 		{ "Ink color", "color", "styleColorA" },
 	},
 	["Pixel art"] = {
-		{ "Pixel size (px)", "slider", "styleSize", 2, 32, 1 },
+		{ "Pixel size", "slider", "styleSize", 0.4, 8, 0.1, format = percent },
 		{ "Palette detail", "slider", "styleDetail", 0, 1, 0.01 },
 	},
 	Halftone = {
-		{ "Dot size (px)", "slider", "styleSize", 3, 32, 1 },
+		{ "Dot size", "slider", "styleSize", 0.6, 8, 0.1, format = percent },
 		{ "Darkness", "slider", "styleAmount", 0, 1, 0.01 },
 		{ "Use model colors", "check", "styleKeepColors" },
 		{ "Dot color", "color", "styleColorA", hideWhenKeepColors = true },
@@ -203,7 +210,7 @@ function EffectsInspector.build(opts)
 		elseif kind == "slider" then
 			local min, max = spec[4], spec[5]
 			control = ui.makeSlider(group, {
-				label = label, min = min, max = max, step = spec[6],
+				label = label, min = min, max = max, step = spec[6], format = spec.format,
 				default = math.clamp(tonumber(values[key]) or min, min, max),
 				onChange = function(v)
 					values[key] = v
@@ -232,14 +239,17 @@ function EffectsInspector.build(opts)
 	help.LayoutOrder = 0
 
 	-- Style: one choice (never conflicting checkboxes), then only the controls
-	-- that mode reads.
+	-- that mode reads. Picking a style loads its starting values so it reads
+	-- clearly at once; values the user tuned for the same purpose are kept.
 	local styleDrop = ui.makeDropdown(parent, {
 		label = "Style",
 		options = Presets.STYLE_MODES,
 		default = values.styleMode,
 		onChange = function(v)
-			values.styleMode = v
-			api.refreshVisibility()
+			for key, value in Stylize.modeChanges(values, v) do
+				values[key] = if type(value) == "table" then Color3.new(value.R, value.G, value.B) else value
+			end
+			api.refresh()
 			onChanged()
 		end,
 	})

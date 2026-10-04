@@ -87,9 +87,11 @@ export type PresetValues = {
 	styleColorA: { number },
 	styleColorB: { number },
 	styleAmount: number,
-	styleSize: number,
+	styleSize: number,          -- percent of the output's longer side
+	styleBands: number,         -- Cel shade light bands
 	styleDetail: number,
 	styleKeepColors: boolean,
+	styleLastMode: string,      -- style the fields were last set up for
 }
 
 export type Preset = {
@@ -167,15 +169,53 @@ Presets.EFFECT_FIELDS = {
 	-- 2.5.0: effects never clip at the canvas edge (content shrinks only as
 	-- much as the active effects need). On by default; a no-op with no effects.
 	{ key = "reserveEffectSpace", kind = "bool", default = true },
-	-- 2.5.0 Stylize (see Stylize.luau for how each mode reads these).
+	-- 2.5.0 Stylize (see Stylize.luau for how each mode reads these). These
+	-- defaults only stand while the style is Original: picking a style applies
+	-- its own starting values (Stylize.MODE_FIELDS via Stylize.modeChanges).
 	{ key = "styleMode", kind = "enum", default = "Original", options = STYLE_MODES },
 	{ key = "styleColorA", kind = "rgb", default = { 0, 0, 0 } },
 	{ key = "styleColorB", kind = "rgb", default = { 1, 1, 1 } },
 	{ key = "styleAmount", kind = "num", default = 0.75, min = 0, max = 1 },
-	{ key = "styleSize", kind = "num", default = 2, min = 1, max = 32 },
+	-- Percent of the output's longer side, so a style holds at any export size
+	-- (2.5.0 stored pixels; see migrateStyleSize). Bounds = Stylize.SIZE_MIN/MAX.
+	{ key = "styleSize", kind = "num", default = 2.5, min = 0.01, max = 100 },
+	{ key = "styleBands", kind = "num", default = 3, min = 2, max = 8 },
 	{ key = "styleDetail", kind = "num", default = 0.6, min = 0, max = 1 },
 	{ key = "styleKeepColors", kind = "bool", default = true },
+	-- The style the fields above belong to (also kept while Original is
+	-- picked), so a style switch can tell starting values from tuned ones.
+	{ key = "styleLastMode", kind = "enum", default = "Original", options = STYLE_MODES },
 }
+
+local function effectField(key: string): any
+	for _, f in Presets.EFFECT_FIELDS do
+		if f.key == key then return f end
+	end
+	return nil
+end
+
+-- 2.5.0 stored styleSize in export pixels, and it doubled as Cel shade's band
+-- count; styleBands arrived with relative sizes, so its absence marks an old
+-- preset. Convert with the preset's own output size so the saved look is
+-- reproduced exactly at that size, using the pixel clamps 2.5.0 rendered with.
+local LEGACY_STYLE_PX = { Sketch = { 1, 8 }, ["Pixel art"] = { 2, 32 }, Halftone = { 3, 32 } }
+
+local function migrateStyleSize(out: any, v: any)
+	if v.styleBands ~= nil then return end
+	local raw = v.styleSize
+	local size = math.floor(math.clamp(if type(raw) == "number" and raw == raw then raw else 2, 1, 32) + 0.5)
+	local field = effectField("styleSize")
+	out.styleSize = field.default
+	if out.styleMode == "Cel shade" then
+		out.styleBands = math.clamp(size, 2, 8)
+		return
+	end
+	local px = LEGACY_STYLE_PX[out.styleMode]
+	if px then
+		local long = math.max(out.iconWidth, out.iconHeight)
+		out.styleSize = math.clamp(math.clamp(size, px[1], px[2]) / long * 100, field.min, field.max)
+	end
+end
 
 -- State (Color3) -> disk primitives for every effect field.
 local function writeEffectsFromState(out: any, state: any)
@@ -190,6 +230,7 @@ local function writeEffectsFromState(out: any, state: any)
 end
 
 -- Untrusted disk table -> clean primitives (defaults for anything missing).
+-- `out` must already carry the sanitized iconWidth/iconHeight.
 local function writeSanitizedEffects(out: any, v: any)
 	for _, f in Presets.EFFECT_FIELDS do
 		local x = v[f.key]
@@ -209,6 +250,7 @@ local function writeSanitizedEffects(out: any, v: any)
 			out[f.key] = if type(x) == "string" and table.find(f.options, x) then x else f.default
 		end
 	end
+	migrateStyleSize(out, v)
 end
 
 -- Disk/preset value -> state value (Color3 for colours) for one field spec.
@@ -411,8 +453,10 @@ export type ScenePresetValues = {
 	styleColorB: { number },
 	styleAmount: number,
 	styleSize: number,
+	styleBands: number,
 	styleDetail: number,
 	styleKeepColors: boolean,
+	styleLastMode: string,
 }
 
 export type ScenePreset = {

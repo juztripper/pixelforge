@@ -14,8 +14,9 @@
 --
 -- `v` is either live state (Color3 colours) or sanitized preset values
 -- ({R, G, B} arrays); both are accepted. Pixel-measured fields are in EXPORT
--- pixels and scaled by opts.scale (= renderWidth / exportWidth), so previews are
--- faithful miniatures of the export.
+-- pixels (style sizes are a percent of the export's longer side) and scaled by
+-- opts.scale (= renderWidth / exportWidth), so previews are faithful
+-- miniatures of the export.
 
 local CaptureMath = require(script.Parent.CaptureMath)
 local Stylize = require(script.Parent.Stylize)
@@ -57,6 +58,7 @@ local function styleValues(v: any): any
 		styleColorB = color3(v.styleColorB, WHITE),
 		styleAmount = v.styleAmount,
 		styleSize = v.styleSize,
+		styleBands = v.styleBands,
 		styleDetail = v.styleDetail,
 		styleKeepColors = v.styleKeepColors,
 	}
@@ -72,12 +74,13 @@ local function activeSilhouetteEffects(v: any)
 	}
 end
 
--- Export-pixel margin the active effects need outside the silhouette. Glow and
--- shadow grow from the outlined shape, so outline adds to the larger of them.
-function EffectsPipeline.effectMarginPx(v: any, hasTransparency: boolean): number
+-- Export-pixel margin the active effects need outside the silhouette, for an
+-- export whose longer side is `longSide` px. Glow and shadow grow from the
+-- outlined shape, so outline adds to the larger of them.
+function EffectsPipeline.effectMarginPx(v: any, hasTransparency: boolean, longSide: number?): number
 	local margin = 0
 	if Stylize.isActive(styleValues(v)) then
-		margin += Stylize.paddingPx(styleValues(v))
+		margin += Stylize.paddingPx(styleValues(v), longSide)
 	end
 	if hasTransparency then
 		local fx = activeSilhouetteEffects(v)
@@ -127,7 +130,8 @@ function EffectsPipeline.render(src: buffer, w: number, h: number, v: any, opts:
 	local needsBleed = false
 	local reserved = false
 	if v.reserveEffectSpace ~= false and hasTransparency then
-		local margin = EffectsPipeline.effectMarginPx(v, hasTransparency) * scale
+		local longSide = Stylize.exportLongSide(w, h, scale)
+		local margin = EffectsPipeline.effectMarginPx(v, hasTransparency, longSide) * scale
 		if margin > 0 then
 			local fitted, changed = CaptureMath.fitWithMargin(working, w, h, math.ceil(margin))
 			if changed then
