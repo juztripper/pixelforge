@@ -70,7 +70,7 @@ There are **32 module files** in `src/` plus `init.server.luau` (2.5.0 added `Ef
 - **`SubjectSandbox.luau`** : disposable per-job working copies for workflow runs: the source is never reparented, pivoted, or edited — clone → typed allowlisted changes → staged at (0, 2048, 0) → destroyed via an idempotent handle; `recover()` sweeps stray `PixelForgeWorkflowTemp` clones at load.
 - **`Dialogs.luau`** : `showWelcome` (teaches the v2 frame→capture→edit flow), `showCaptureWarning`, `showPlaytestCapture`, `showChangelog`, `showAbout` (keeps the license-required Flaticon attribution + support info), `showHelperApp` (`HELPER_RUN_COMMAND` constant must match the npm package name). Each is a floating DockWidgetPluginGui, **create-once-per-id and reused** (`guiCache` + ClearAllChildren on reopen — calling CreateDockWidgetPluginGui twice with one id is unreliable). All colors are Theme tokens now (light theme works).
 - **`StudioSnapshot.luau`** : Camera + StarterGui snapshot/restore (unchanged). Taken on session activate, restored on session deactivate — owned by the HUD lifecycle, NOT the dock.
-- **`Colors.luau`**, **`Presets.luau`**, **`Library.luau`**, **`LibraryUI.luau`**, **`Uploader.luau`**, **`Changelog.luau`** : model presets now carry Auto/Manual framing, fit padding, particles, and capture lighting; legacy presets migrate to Auto. `Changelog.VERSION` is currently `2.5.0`.
+- **`Colors.luau`**, **`Presets.luau`**, **`Library.luau`**, **`LibraryUI.luau`**, **`Uploader.luau`**, **`Changelog.luau`** : model presets now carry Auto/Manual framing, fit padding, particles, and capture lighting; legacy presets migrate to Auto. `Changelog.VERSION` is currently `2.6.0`.
 
 
 **2.5.0 additions (read before touching capture, effects, Batch, or upload).**

@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.5.0"
+Changelog.VERSION = "2.6.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,17 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.6.0",
+		date = "2026-10-05",
+		changes = {
+			"Posing works: pick an animation for any rig and the model actually takes the pose in edit mode. A new pose strip sits right above the capture bar with an animation menu, step back / forward, Play / Pause and a frame scrubber. Auto Fit refits as you pose, and the rig always returns to its rest pose when you deselect it, start over or close the session.",
+			"Every Style reads clearly the moment you pick it: Silhouette, Sketch, Cel shade, Pixel art, Halftone and Duotone each start from their own tuned look. Sizes are now a percent of the icon, so a style looks the same from 16 px to 4096 px, and presets saved in 2.5.0 keep their exact look.",
+			"Big Sketch exports are much faster.",
+			"Capture Workflows: selecting a part inside a model (like an avatar's torso) now targets the whole model, so changes apply to every model in the batch and names read \"Avatar_Red\" instead of \"UpperTorso_Red\". Batch Export's New now opens the ready-made example workflow the first time.",
+			"Smaller fixes: Copy buttons name the right shortcut for your system (Cmd+C on macOS, Ctrl+C on Windows), Whole view size boxes follow the frame while you drag, Batch review recounts kept icons on every click and opens scrolled to the top, tooltips no longer linger after a window closes, and the capture status line no longer cuts off.",
+		},
+	},
 	{
 		version = "2.5.0",
 		date = "2026-10-03",
