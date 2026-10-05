@@ -1547,7 +1547,7 @@ do
 	local agentButton = toolbar:CreateButton(
 		"Agent",
 		"Let AI agents (Claude Code, Cursor, Codex) use PixelForge",
-		""
+		"rbxassetid://110861957495847"
 	)
 	local agentWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeAgent"), DockWidgetPluginGuiInfo.new(
 		Enum.InitialDockState.Float, false, true, 420, 680, 340, 420
