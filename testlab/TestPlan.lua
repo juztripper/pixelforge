@@ -110,6 +110,29 @@ POSING  (any R15 rig with Animation objects inside, e.g. the demo Avatar
   [ ] Anchor the whole rig, pose, clear: parts end exactly where they were.
   [ ] Narrow the viewport: the strip's scrubber shortens, nothing overflows.
 
+AI AGENTS  (Uploader 2.7+; Claude Code set up with
+           npx @rippersgames/pixelforge-uploader setup claude)
+  [ ] Toolbar > Agent: the dock opens; turn on "Let AI agents use PixelForge"
+      with the Uploader closed: pill "Uploader not running"; start it: the
+      pill turns "Connected" and the dashboard's Studio line goes green.
+  [ ] Ask the agent for icons of the 12-item batch queue models: it finds them,
+      captures one model with variants, shows a contact sheet, then all 12.
+      Viewport shows each staged copy; your models never move.
+  [ ] While it captures: the toolbar Capture button and Batch Export's Capture
+      refuse with the "AI agent is capturing" message; Stop in the Agent dock
+      ends the run after the current icon.
+  [ ] Upload (default "Ask"): the Agent dock opens with Allow once / Allow this
+      session / Deny; the dashboard shows the same prompt (y / s / n). Deny:
+      the agent reports it and does not retry. Allow this session: the next
+      upload goes straight through.
+  [ ] Block "Save PNGs" in the dock: the agent's save fails with the block
+      message; the dashboard's Agent tab shows Block too.
+  [ ] Second Studio window with agents on: "Busy in another Studio".
+  [ ] Agent preview_ui on the StarterGui shop grid: icons fill the slots;
+      turning agent access off restores the original images.
+  [ ] Uploader dashboard: Tab / ← → switch views, every button works by click
+      and by key, q restores the terminal.
+
 REGRESSION SWEEP
   [ ] Whole view capture  [ ] 4K capture  [ ] Workflow batch (variants)
   [ ] Library drag & drop  [ ] Light theme  [ ] UI scale 125% / 150%

@@ -41,8 +41,9 @@ end
 Uploader.RUN_COMMAND = "npx @rippersgames/pixelforge-uploader"
 Uploader.UPDATE_COMMAND = "npx @rippersgames/pixelforge-uploader@latest"
 
--- Must match the default PORT in helper/src.js.
+-- Must match the default PORT in helper/lib/constants.js.
 local BASE_URL = "http://localhost:34890"
+Uploader.BASE_URL = BASE_URL
 local EXPECTED_PROTOCOL_VERSION = "6"
 local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -110,6 +111,9 @@ end
 -- and a busy neighbour (MCP bridges were the real-world case) makes localhost
 -- connections fail intermittently. Those are always safe to retry; a timeout
 -- is NOT, because an upload may already be creating the asset.
+-- Shared with AgentBridge so every localhost failure reads the same.
+Uploader.networkError = translateNetworkError
+
 local function neverReached(raw: any): boolean
 	local s = tostring(raw)
 	return string.find(s, "ConnectFail", 1, true) ~= nil

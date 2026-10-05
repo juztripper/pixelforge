@@ -546,6 +546,10 @@ local QUICK_FIXES = {
 		"Your Open Cloud key needs the asset:write permission for the SAME creator you chose (your user or your group), and its IP restriction must allow your IP (0.0.0.0/0 allows any). Fix the key on create.roblox.com, then change it from the Uploader window menu.",
 	},
 	{
+		"My AI tool says PixelForge in Studio isn't connected",
+		"Click Agent on the PixelForge toolbar and turn on \"Let AI agents use PixelForge\". The Uploader must be running on this computer (your AI tool starts it automatically when it uses PixelForge). Only one Studio window can be connected at a time.",
+	},
+	{
 		"\"PixelForge and the Uploader versions don't match\"",
 		"Close the Uploader window and run: " .. Uploader.UPDATE_COMMAND,
 	},

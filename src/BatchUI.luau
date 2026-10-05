@@ -26,7 +26,6 @@ local Selection = game:GetService("Selection")
 local Workspace = game:GetService("Workspace")
 
 local Theme = require(script.Parent.Theme)
-local EffectsPipeline = require(script.Parent.EffectsPipeline)
 local EffectsInspector = require(script.Parent.EffectsInspector)
 local Colors = require(script.Parent.Colors)
 
@@ -201,21 +200,13 @@ function BatchUI.create(deps)
 	local fixedActions = nil
 	local setFixedActions = nil
 
-	-- Snap the camera to the preset's orbit around a model (no tween: nothing
-	-- watches this camera mid-batch).
-	local function frameTarget(model, v)
-		local cam = Workspace.CurrentCamera
-		if not cam then return end
-		if v.framingMode == "Auto" and rig.computeFitOrbit then
-			local viewportSize = cam.ViewportSize
-			local viewportAspect = if viewportSize.Y > 0 then viewportSize.X / viewportSize.Y else nil
-			v.orbitDistance, v.panX, v.panY = rig.computeFitOrbit(model, v, viewportAspect)
-		end
-		local cf = rig.orbitTargetCFrame(model, v)
-		cam.CameraType = Enum.CameraType.Scriptable
-		cam.CFrame = cf
-		cam.FieldOfView = v.fov
-	end
+	-- The capture core (framing, capture options, effects, rendering) is shared
+	-- with the AI agent bridge through JobCapture.
+	local jobCapture = deps.jobCapture
+	local frameTarget = jobCapture.frameTarget
+	local captureOptsFor = jobCapture.captureOptsFor
+	local effectsFromPreset = jobCapture.effectsFromPreset
+	local renderItem = jobCapture.renderItem
 
 	local function findPreset(n)
 		if not n then return nil end
@@ -312,56 +303,6 @@ function BatchUI.create(deps)
 			})
 		end
 		return plan
-	end
-
-	-- captureTarget options for one job/icon from its sanitized preset values
-	-- and the live framing snapshot (shared by the capture loop and Recapture).
-	local function captureOptsFor(v, width, height, frameValues)
-		local c3f = Presets.color3FromRGB
-		local crop = frameValues and frameValues.cropRect
-		return {
-			iconWidth = width, iconHeight = height,
-			backgroundMode = v.backgroundMode,
-			keyA = c3f(v.keyA), keyB = c3f(v.keyB), solidBg = c3f(v.solidBg),
-			particleMode = v.particleMode,
-			studioLightEnabled = v.studioLightEnabled,
-			studioLightAzimuth = v.studioLightAzimuth,
-			studioLightElevation = v.studioLightElevation,
-			studioLightStrength = v.studioLightStrength,
-			studioFillStrength = v.studioFillStrength,
-			studioLightShadows = v.studioLightShadows,
-			keepGlow = v.keepGlow == true,
-			-- Auto-fitted icons get the same silhouette refinement as a manual
-			-- Auto capture: centred and tight on the real rendered shape.
-			fitToSilhouette = (frameValues or v).framingMode == "Auto",
-			fitPadding = (frameValues or v).fitPadding,
-			frameValues = frameValues,
-			cropRect = if crop then { cx = crop[1], cy = crop[2], w = crop[3], h = crop[4] } else nil,
-		}
-	end
-
-	-- Icons keep their UNGRADED capture (`raw`) plus their own effect values
-	-- (`effects`, state-shaped), so review can change one icon's look without
-	-- re-shooting it. Every render goes through the same EffectsPipeline as
-	-- PixelForge Studio, so a batch icon matches the same preset applied by hand.
-	local function effectsFromPreset(v)
-		local effects = {}
-		Presets.applyEffectsToState(effects, v)
-		return effects
-	end
-
-	local function renderItem(item, width: number?, height: number?)
-		local raw = buffer.fromstring(item.raw)
-		local w, h = width or item.width, height or item.height
-		local src = raw
-		if w ~= item.width or h ~= item.height then
-			src = CaptureMath.resizeAndCrop(raw, item.width, item.height, 0, 0, item.width, item.height, w, h)
-		end
-		return EffectsPipeline.render(src, w, h, item.effects, {
-			scale = w / item.width,
-			keptGlow = item.keptGlow == true,
-			hasTransparency = item.hasTransparency == true,
-		}), w, h
 	end
 
 	-- Aspect-preserving thumbnail size inside a `maxSide` square.
@@ -995,6 +936,8 @@ function BatchUI.create(deps)
 			return
 		end
 		if s.exportName == "" then setStatus("Name the export.", true); return end
+		local busy = deps.busyReason and deps.busyReason()
+		if busy then setStatus(busy, true); return end
 		local plan = compileCurrentPlan()
 		s.lastPlan = plan
 		if plan.blocking then
@@ -1095,7 +1038,6 @@ function BatchUI.create(deps)
 			end
 			local total = #jobs
 			local t0 = os.clock()
-			local activeSandbox = nil
 			for i, job in jobs do
 				if s.cancel then break end
 				setQueueStatus(i, "Capturing", "linkText")
@@ -1106,66 +1048,42 @@ function BatchUI.create(deps)
 				end
 
 				local trace = WorkflowSchema.deepCopy(job.trace or {})
-				table.insert(trace, "Sandbox: cloning original target")
-				local targetOk, targetErr = pcall(function()
-					local sandbox, sandboxError = SubjectSandbox.open(WorkflowSchema, job.source, job.changes)
-					if not sandbox then error(sandboxError) end
-					table.insert(trace, "Sandbox: clone created and changes applied")
-					activeSandbox = sandbox
-					local ready, readyError = sandbox.awaitReady(3)
-					if not ready then error(readyError) end
-					table.insert(trace, "Assets: preload complete")
-					local target = sandbox.target
-					task.wait(0.15)
-					local rawValues = WorkflowSchema.deepCopy(job.presetValues)
-					local v = Presets.sanitizeValues(rawValues) or rawValues
-					v.iconWidth, v.iconHeight = job.width, job.height
-					frameTarget(target, v)
-					viewport.begin(target, v)
-					table.insert(trace, "Viewport: framed with " .. job.presetName)
-					s.viewportActive = true
-					task.wait(0.05)
-					local vModel = viewport.snapshot()
-					viewport.setBusy(true)
-					local buf, capErr = captureTarget(target, captureOptsFor(v, job.width, job.height, vModel))
-					if not buf then error(capErr or "Capture failed.") end
-					table.insert(trace, "Capture: pixels received")
-					local presetFrameValues = WorkflowSchema.deepCopy(vModel)
+				local targetOk, captured = jobCapture.capture(job, {
+					trace = trace,
+					onViewport = function(active) s.viewportActive = active end,
+				})
+				if targetOk then
+					local v, vModel = captured.values, captured.frameValues
 					table.insert(items, {
 						id = job.id, name = job.name, model = job.source, source = job.source,
 						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
 						presetName = job.presetName, presetValues = v, changes = job.changes,
-						width = job.width, height = job.height, raw = buffer.tostring(buf),
+						width = job.width, height = job.height, raw = captured.raw,
 						effects = effectsFromPreset(v), keptGlow = v.keepGlow == true,
-						hasTransparency = CaptureMath.hasTransparency(buf, job.width, job.height),
+						hasTransparency = captured.hasTransparency,
 						ok = true, keep = true, captureStatus = "Ready",
-						frameValues = vModel, presetFrameValues = presetFrameValues,
+						frameValues = vModel, presetFrameValues = WorkflowSchema.deepCopy(vModel),
 						trace = trace,
 					})
-				end)
-				if s.viewportActive then pcall(function() viewport.setBusy(false); viewport.finish() end); s.viewportActive = false end
-				if activeSandbox then activeSandbox.close(); activeSandbox = nil end
-				if not targetOk then
-					table.insert(trace, "Failure: " .. tostring(targetErr))
+					setQueueStatus(i, "Ready", "successText")
+				else
+					table.insert(trace, "Failure: " .. tostring(captured))
 					table.insert(items, {
 						id = job.id, name = job.name, model = job.source, source = job.source, buf = nil,
 						groupLabel = job.groupLabel, variantLabel = job.variantLabel,
 						presetName = job.presetName, presetValues = job.presetValues, changes = job.changes,
 						width = job.width, height = job.height,
 						ok = false, keep = false, captureStatus = "Failed",
-						capError = tostring(targetErr),
+						capError = tostring(captured),
 						trace = trace,
 					})
 					setQueueStatus(i, "Failed", "errorText")
-				else
-					setQueueStatus(i, "Ready", "successText")
 				end
 				task.wait()
 			end
 			if s.cancel then
 				for i = #items + 1, visibleJobs do setQueueStatus(i, "Not started", "dimText") end
 			end
-			if activeSandbox then activeSandbox.close() end
 			if cam and camSaved then
 				pcall(function()
 					cam.CameraType = Enum.CameraType.Scriptable

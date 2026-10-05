@@ -95,6 +95,15 @@ local function animationsFor(target)
 	return list
 end
 
+-- Poseable without a session: the AI agent's `find` lists these per rig.
+function AnimationPose.optionsFor(target)
+	return animationsFor(target)
+end
+
+function AnimationPose.isRig(target): boolean
+	return findRig(target) ~= nil
+end
+
 -- deps: { getSelectedModel }. RunService/newInstance/spawn/clock are optional
 -- injections for tests/AnimationPose.spec.luau; Studio uses the engine's.
 function AnimationPose.create(deps)

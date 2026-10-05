@@ -41,7 +41,7 @@ jobs:
         run: npm install -g npm@latest
 
       - name: Test
-        run: node --test tests/src.test.js
+        run: npm test
 
       - name: Tag matches package version
         if: startsWith(github.ref, 'refs/tags/uploader-v')

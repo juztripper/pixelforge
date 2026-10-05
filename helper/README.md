@@ -7,7 +7,8 @@
 
 The companion uploader for the **PixelForge** Roblox Studio plugin. It takes the
 icons you capture in Studio and either uploads them to Roblox (via Open Cloud)
-or saves them as transparent PNG files on your computer.
+or saves them as transparent PNG files on your computer. It also lets AI tools
+(Claude Code, Cursor, Codex, any MCP client) use PixelForge for you.
 
 It runs on your own machine, with one command:
 
@@ -32,14 +33,18 @@ Short answer: yes. Here is exactly why, so you don't have to take my word for it
   reachable from the internet.
 - **Zero dependencies.** It's plain Node.js (`http` / `https` / `zlib`). There
   is no `node_modules` tree to vet, nothing else gets downloaded.
-- **It's one readable runtime file.** The whole program is a single commented
-  `src.js` shipped right inside this package. Open it and read it, it's all there.
+- **It's a few readable files.** `src.js` plus a small `lib/` folder of
+  commented plain JavaScript ship right inside this package. Open them and
+  read them, it's all there.
 - **Your API key stays yours.** It's saved locally at
   `~/.pixelforge-uploader/config.json` (file permissions `600`) and is only ever
   sent straight to Roblox's official Open Cloud endpoint (`apis.roblox.com`) to
   do your uploads. It is never sent anywhere else.
 - **No analytics, no telemetry, no background service.** Nothing phones home.
   When you close the window, it stops.
+- **AI agents only get what you allow.** They talk to it on `localhost` too,
+  never see your API key, and every action category can be set to Allow, Ask
+  or Block (see below).
 
 ---
 
@@ -93,31 +98,77 @@ this once.
 
 ## The dashboard
 
-While it runs in a terminal, it shows a clean status screen: whether it's
-running, where icons upload, where PNGs save, and your recent activity. A short
-numbered menu lets you change things without restarting; press the number:
+In a terminal it shows a small app with three views. Switch with **Tab** or
+the arrow keys; every button works with a **click** or with the key shown on
+it (turn clicking off in Settings if you prefer selecting text with a plain
+drag). `q` quits and leaves your terminal as it was.
 
-When uploading is set up:
+- **Home**: whether it's running, where icons upload and save, this session's
+  counts, whether Studio is connected, what an AI agent is doing, Batch Export
+  progress, and recent activity. `o` opens the save folder; `t` tests your key.
+- **Agent**: connected AI tools, what agents may do (below), a one-click
+  install for Claude Code, and the agent's recent actions.
+- **Settings**: change your API key, creator (account or group), and save
+  folder (opens a folder picker), test the key, open the save folder.
 
-| Key | Action |
-| --- | --- |
-| `1` | Change your API key |
-| `2` | Switch between your account and a group |
-| `3` | Change the folder where PNGs are saved (opens a folder picker) |
-| `4` | Test your API key (a safe check, uploads nothing) |
-| `o` | Open the current PNG save folder |
-| `q` | Quit |
+Every upload in the activity list shows how long Roblox took (for example
+`Uploaded Sword · 2.1s`), and the Session line shows the average. If those
+numbers climb, the slowdown is on Roblox's side, not your machine.
 
-In save-only mode the menu is just `1` set up uploading, `2` change the save
-folder, `o` open the save folder, and `q` quit.
+During a Batch Export, Home shows a progress bar. Uploads run up to three at a
+time and automatically slow down if Roblox rate-limits, so one failed icon
+never stops the rest of the batch.
 
-Every upload in the recent-activity list shows how long Roblox took (for
-example `Uploaded Sword · 2.1s`), and the Session line shows the average. If
-those numbers climb, the slowdown is on Roblox's side, not your machine.
+---
 
-During a Batch Export the dashboard switches to a progress bar. Uploads run up
-to three at a time and automatically slow down if Roblox rate-limits, so one
-failed icon never stops the rest of the batch.
+## AI agents
+
+Let your AI tool find your models, compare angles and effects on contact
+sheets, capture a consistent set, fix the weak icons, save or upload them, and
+wire the image ids into your game.
+
+1. **Connect your AI tool** (once):
+   - **Claude Code:** `npx @rippersgames/pixelforge-uploader setup claude`
+     adds PixelForge's MCP server and its icon-making skill. Restart Claude Code.
+   - **Cursor, Codex, others:** `npx @rippersgames/pixelforge-uploader setup`
+     prints the MCP config for each, and `... skill` prints the playbook for your
+     `AGENTS.md` or Cursor rules.
+2. **In Roblox Studio:** click **Agent** on the PixelForge toolbar and turn on
+   *Let AI agents use PixelForge*.
+3. Ask, for example: *"Make shop icons for every pet in ReplicatedStorage/Pets,
+   check them, upload them and add the ids to my pets config."*
+
+Your AI tool starts the Uploader by itself when it needs it (no window). If you
+also want the dashboard, start it first with the usual command.
+
+**What agents may do.** Each category is Allow, Ask or Block; change them in
+the Agent view here or in Studio's Agent panel (they stay in sync):
+
+| Category | Default | Covers |
+| --- | --- | --- |
+| Look around | Allow | Explorer search, presets, Library, previews |
+| Capture & edit icons | Allow | Camera, temporary copies, effects, UI preview |
+| Save PNGs | Allow | Files in your save folder |
+| Change presets | Ask | Saving or deleting PixelForge presets |
+| Upload to Roblox | Ask | Creating Image assets on your account |
+
+"Ask" shows a prompt in Studio and here: **Allow once**, **Allow this
+session** (until you close Studio, turn agents off, or close the Uploader), or
+**Deny**. **Stop agent work** cancels whatever is queued or running. Agents
+capture temporary copies of your models, so your models are never moved or
+edited.
+
+**For scripts and shell-based agents** the same tools are a CLI:
+
+```
+npx @rippersgames/pixelforge-uploader tools               # list them
+npx @rippersgames/pixelforge-uploader call find '{"query":"pet"}'
+npx @rippersgames/pixelforge-uploader call capture '{"targets":["ReplicatedStorage/Pets/Doggy"]}'
+```
+
+Results print as JSON; previews are written as PNG files and their paths
+printed. `call` needs a running Uploader (`... serve` runs one without the
+dashboard).
 
 ---
 
@@ -125,7 +176,7 @@ failed icon never stops the rest of the batch.
 
 "Save PNG" in the plugin writes a transparent PNG straight to a folder, with no
 API key and no upload. Files go to `~/Pictures/PixelForge` by default; change
-the folder from menu option `3`. Batch Export drops each batch in its own
+the folder from Settings. Batch Export drops each batch in its own
 subfolder. Saving does not open a new Explorer or Finder window, so it will not
 interrupt your workflow when the destination folder is already open.
 
@@ -145,10 +196,12 @@ The dashboard shows both the package version and protocol version.
 ## Options for power users
 
 - `npx @rippersgames/pixelforge-uploader reconfigure` re-runs the setup wizard.
+- `npx @rippersgames/pixelforge-uploader serve` runs without the dashboard
+  (logs only); `help` lists every command.
 - Environment variables (handy for scripts, these skip the dashboard):
   `PIXELFORGE_API_KEY`, `PIXELFORGE_CREATOR_TYPE` (`user` / `group`),
   `PIXELFORGE_CREATOR_ID`, `PIXELFORGE_SAVE_DIR`, `PIXELFORGE_PORT`
-  (default `34890`).
+  (default `34890`), `PIXELFORGE_NO_MOUSE` (keyboard-only dashboard).
 
 Contributors can run the dependency-free test suite with `npm test` from the
 `helper` directory.
