@@ -156,6 +156,57 @@ function Session.create(deps)
 		return shot
 	end
 
+	-- A shot handed over from an AI agent: the same shape as a capture, built
+	-- from its exact ungraded buffer + state-shaped edits instead of the live
+	-- editing surface (the caller selects it to rebuild that surface).
+	-- data: { name, buffer, width, height, hasTransparency, keptGlow, edits,
+	--         uploadedId?, savedPath? }
+	function api.pushShot(data)
+		if api.isFull(buffer.len(data.buffer)) then
+			return nil, "PixelForge Studio's filmstrip is full (12 shots / 128 MB): ask the user to remove shots they're done with."
+		end
+		local shot = {
+			id = nextId,
+			name = data.name or "Icon",
+			buffer = data.buffer,
+			width = data.width,
+			height = data.height,
+			hasTransparency = data.hasTransparency == true,
+			keptGlow = data.keptGlow == true,
+			edits = copyEdits(data.edits, {}),
+			uploadedId = data.uploadedId,
+			savedPath = data.savedPath,
+			thumb = nil,
+			thumbW = 0,
+			thumbH = 0,
+		}
+		nextId += 1
+		pcall(function()
+			local w, h = data.width, data.height
+			local scale = math.min(1, THUMB / math.max(w, h))
+			local tw = math.max(1, math.floor(w * scale + 0.5))
+			local th = math.max(1, math.floor(h * scale + 0.5))
+			local tbuf = if scale < 1 then CaptureMath.resizeAndCrop(data.buffer, w, h, 0, 0, w, h, tw, th) else data.buffer
+			shot.thumb = AssetService:CreateEditableImage({ Size = Vector2.new(tw, th) })
+			shot.thumb:WritePixelsBuffer(Vector2.zero, Vector2.new(tw, th), tbuf)
+			shot.thumbW, shot.thumbH = tw, th
+		end)
+		table.insert(shots, shot)
+		selectedId = shot.id
+		notify()
+		return shot
+	end
+
+	-- An agent's changes to a shot it imported: same pixels, new edits/name.
+	function api.replaceEdits(id, edits, name: string?)
+		local shot = api.get(id)
+		if not shot then return nil end
+		copyEdits(edits, shot.edits)
+		if name and name ~= "" then shot.name = name end
+		notify()
+		return shot
+	end
+
 	-- Refresh a shot's thumbnail after its edits changed (cheap enough to run
 	-- on the render settle, not per slider tick).
 	function api.refreshThumb(id, rgbaBuf, w, h)

@@ -1436,6 +1436,8 @@ do
 		return batchWidget.Enabled or handle.isRunning()
 	end
 	batchShared.jobCapture = jobCapture
+	-- Agents run, preview and save the same Capture Workflows Batch does.
+	batchShared.workflows = { store = workflowStore, compile = compileWorkflow }
 	batchShared.isRunning = function() return handle.isRunning() end
 	batchShared.isOpen = function() return batchWidget.Enabled end
 	-- Agents need the viewport: an idle Batch dock steps aside (its review is kept).
@@ -1558,12 +1560,72 @@ do
 		return nil
 	end
 
+	local function sceneIndex(name)
+		for i, p in scenePresets do
+			if p.name == name then return i end
+		end
+		return nil
+	end
+
 	local tools = AgentTools.create({
 		state = state,
 		Presets = Presets,
 		Stylize = require(script:WaitForChild("Stylize")),
 		Schema = require(script:WaitForChild("WorkflowSchema")),
 		jobCapture = batchShared.jobCapture,
+		workflows = batchShared.workflows,
+		captureTarget = captureCtl.captureTarget,
+		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, computeFitOrbit = rig.computeFitOrbit },
+		-- Saved Whole view cameras (the HUD's scene presets list).
+		scenePresetStore = {
+			list = function() return scenePresets end,
+			find = function(name)
+				local i = sceneIndex(name)
+				return if i then scenePresets[i] else nil
+			end,
+			put = function(name, preset, overwrite)
+				local i = sceneIndex(name)
+				if i and not overwrite then
+					return false, "A view named \"" .. name .. "\" already exists (pass overwrite: true to replace it)."
+				end
+				if i then scenePresets[i] = preset else table.insert(scenePresets, preset) end
+				saveScenePresets()
+				return true
+			end,
+			remove = function(name)
+				local i = sceneIndex(name)
+				if not i then return false, "No view named \"" .. name .. "\"." end
+				table.remove(scenePresets, i)
+				saveScenePresets()
+				return true
+			end,
+		},
+		-- The PixelForge Studio filmstrip: agents read the user's shots and hand
+		-- theirs over for fine-tuning by hand.
+		filmstrip = {
+			list = function() return session.shots() end,
+			selectedId = function() return session.selectedId() end,
+			push = function(data)
+				if data.replaceId and session.get(data.replaceId) then
+					local shot = session.replaceEdits(data.replaceId, data.edits, data.name)
+					return shot
+				end
+				return session.pushShot(data)
+			end,
+			show = function(id)
+				if RunService:IsRunning() then return false, "Studio is playtesting: PixelForge Studio opens in edit mode." end
+				if hud.isBusy() then return false, "The user is capturing right now; the shots wait in the filmstrip." end
+				if batchShared.isRunning() then return false, "Batch Export is running; the shots wait in the filmstrip." end
+				if batchShared.isOpen() then
+					batchShared.close()
+					task.wait() -- let Batch leave its Adjust stage (deferred signals)
+				end
+				if not (hud.isActive() or state.captureSuspended) then setSessionActive(true) end
+				editorCallbacks.openDock()
+				editorUI.selectShot(id)
+				return true
+			end,
+		},
 		AnimationPose = AnimationPoseModule,
 		RANGES = CameraRig.RANGES,
 		uploader = uploader,

@@ -159,7 +159,7 @@ function agentView(state) {
 			run: () => permissionModal(c, mode),
 		});
 	}
-	blocks.push({ action: "Reset to recommended", hint: "Look around, capture and save PNGs: Allow. Change presets and upload: Ask.", run: resetPermissions });
+	blocks.push({ action: "Reset to recommended", hint: "Look around, capture and save PNGs: Allow. Change presets & workflows, organize the Library and upload: Ask.", run: resetPermissions });
 
 	blocks.push({ heading: "Connect an AI tool" });
 	blocks.push({ text: "Pick a tool to add PixelForge's tools and its icon-making skill to it. You'll see exactly what changes first.", color: "gray" });

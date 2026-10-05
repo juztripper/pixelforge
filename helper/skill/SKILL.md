@@ -1,14 +1,14 @@
 ---
 name: pixelforge-icons
-description: Make game icons from Roblox models with PixelForge in Roblox Studio. Find the models, compare camera angles and effects on contact sheets, capture a consistent set, review and fix weak icons, save or upload them to Roblox, then wire the image ids into the game. Use when the user wants icons, thumbnails or images of their Roblox models, pets, items, tools or characters.
+description: Make game icons from Roblox models with PixelForge in Roblox Studio. Find the models, compare camera angles and effects on contact sheets, capture a consistent set (including color and material variants), review and fix weak icons, save or upload them to Roblox, then wire the image ids into the game. Also scene shots and thumbnails, Capture Workflows, and handing shots to and from the user's PixelForge Studio. Use when the user wants icons, thumbnails or images of their Roblox models, pets, items, tools, characters or places.
 ---
 
 # Making icons with PixelForge
 
 PixelForge is a Roblox Studio plugin that captures models as transparent PNG
-icons. Its MCP tools (`status`, `find`, `capture`, `edit`, `view`, `shots`,
-`presets`, `publish`, `library`, `preview_ui`, `select`, `wait`) run inside the
-user's open Studio place. Shell-only agents can call the same tools with
+icons. Its MCP tools (`status`, `find`, `capture`, `capture_view`, `edit`,
+`view`, `shots`, `presets`, `workflows`, `filmstrip`, `publish`, `library`,
+`preview_ui`, `select`, `wait`) run inside the user's open Studio place. Shell-only agents can call the same tools with
 `npx @rippersgames/pixelforge-uploader call <tool> '<json>'` (images come back
 as PNG file paths to open).
 
@@ -21,9 +21,14 @@ your eyes. The point is icons a UI artist would sign off on, not just files.
    the place in Roblox Studio, click **Agent** on the PixelForge toolbar, turn
    on **Let AI agents use PixelForge**, and keep the PixelForge Uploader running
    (`npx @rippersgames/pixelforge-uploader`, or let this AI tool start it).
-2. Note what `status` says needs approval. Uploads and preset changes usually
-   wait for the user to click Allow in Studio or the Uploader window. Say what
-   you are waiting for; never retry a denied call, ask instead.
+2. Note what `status` says needs approval. Uploads, preset/workflow changes
+   and Library organizing usually wait for the user to click Allow in Studio or
+   the Uploader window. Say what you are waiting for; never retry a denied
+   call, ask instead.
+3. `status` also lists the user's saved presets, views (Whole view cameras)
+   and Capture Workflows, and how many shots they captured by hand in
+   PixelForge Studio. If a saved workflow or preset matches the request, use it
+   instead of reinventing it.
 
 ## The loop
 
@@ -66,6 +71,52 @@ your eyes. The point is icons a UI artist would sign off on, not just files.
    otherwise give the user the table and say where it goes. Never invent ids.
    New images can look blank for a few minutes while Roblox moderates them.
 
+## Variants of the model itself (colors, materials, rarities)
+
+Pet and item games often need the same model in several looks (Red/Blue,
+Golden, Shiny). Do NOT edit the user's models; describe the change and
+PixelForge applies it to the temporary copy only:
+
+- **One-off:** `capture` with `variants`, each carrying `changes`, e.g.
+  `{ label: "Gold", changes: [{ part: "*", className: "BasePart", property: "Color", value: "#ffc83d" },
+  { part: "*", className: "BasePart", property: "Material", value: "Foil" }] }`.
+  `part` is a path inside the model ("Body", "Head/Eye"), `""` for the model
+  itself, or `"*"` for EVERY object inside it that can take the property,
+  narrowed with `className` and/or `name`. Prefer `"*"` + `className` when
+  models differ inside (a pet pack). `find {under: "<model path>", className:
+  "SurfaceGui"}` (or "BasePart", "Decal") shows what is in a model. Colors,
+  materials, transparency, textures, decals, particles, highlights and GUI
+  visibility are allowed; anything else is refused with the list of what is.
+- **Hiding things** is a change too: faces and name tags are usually a
+  SurfaceGui or BillboardGui (`{ part: "*", className: "SurfaceGui", property:
+  "Enabled", value: false }`), decals take `Transparency` 1, particles
+  `Enabled` false. There is no separate "hide" option.
+- **Repeatable:** if the user will want this again (or for new models later),
+  save it as a Capture Workflow: `workflows {action: "save", workflow: {...}}`
+  (plus `sample`, a model that has them, when changes name specific parts),
+  then `capture {targets, workflow}`. Each step is one icon per model (or one
+  per row for variants); "with and without faces" is two capture steps, the
+  second with the hide change and nameTemplate `{name}_NoFace`. The
+  user can rerun it in Batch Export and edit it in the Capture Workflows
+  window. `workflows {action: "preview"}` shows the names it would make (and
+  what it would skip) without capturing. Ask before overwriting one.
+- An existing workflow from `workflows list` is usually what the user means by
+  "do the colors like last time": `workflows get` explains it.
+
+## Scenes, thumbnails and the user's own shots
+
+- `capture_view` shoots the live scene with nothing isolated: game
+  thumbnails (1920 x 1080), a lobby or map shot, a model in its environment
+  (`around` a model in Workspace). Give `camera {position, lookAt}` for exact
+  placement, a saved `view`, or nothing for the user's current view. Save a
+  good camera as a view with `presets {action: "save", kind: "scene", fromShot}`.
+- `filmstrip`: the user's PixelForge Studio window has its own shots. `list` /
+  `import` them to review, edit or publish what they captured by hand. `send`
+  hands your shots to them (PixelForge Studio opens on them) when they want to
+  fine-tune by hand; `import` again picks up their changes.
+- `settings.centerPart` orbits the camera around a part (a pet's head) instead
+  of the model's center; with Manual framing it zooms there.
+
 ## What a good icon set looks like
 
 - The same angle, light, padding and effects across the whole set.
@@ -82,7 +133,8 @@ your eyes. The point is icons a UI artist would sign off on, not just files.
 Capture (needs a capture): `iconWidth`, `iconHeight` (16-4096),
 `framingMode` ("Auto" recommended), `fitPadding` (0-20), `orbitYaw`,
 `orbitPitch`, `orbitRoll`, `fov` (5-90), `particleMode`, `keepGlow`,
-`studioLight*`, `pose {animation, at}`.
+`studioLight*`, `pose {animation, at}`, `centerPart`. Model changes:
+`changes [{part, property, value}]` (per call or per variant).
 
 Effects (`edit`, instant): `outline*`, `shadow*`, `innerShadow*`, `glow*`,
 `chromatic*`, `adjustmentsEnabled` + `hueShift`/`saturation`/`brightness`/
@@ -95,7 +147,9 @@ Halftone, Duotone) + `style*`. Colors are `[r, g, b]` 0-1 or `"#rrggbb"`.
   Presets, uploads and the Library are the user's data; change them only when
   the user wants that.
 - Only upload what the user asked for. Upload once, then reuse ids
-  (`library` finds earlier uploads).
+  (`library` finds earlier uploads). Organize the Library (`library` move,
+  rename, remove, folders) only when asked; removing an entry never deletes
+  the image on Roblox.
 - Shots stay in Studio's memory: discard big batches once published.
 - If a call says Batch Export is running or Studio is playtesting, tell the
   user and wait for them; do not loop.

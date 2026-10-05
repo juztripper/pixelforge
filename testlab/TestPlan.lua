@@ -134,6 +134,24 @@ AI AGENTS  (Uploader 2.7+; AI tools set up with
   [ ] Second Studio window with agents on: "Busy in another Studio".
   [ ] Agent preview_ui on the StarterGui shop grid: icons fill the slots;
       turning agent access off restores the original images.
+  [ ] Workflows: ask the agent for "red, blue and gold versions of every pet":
+      it shows a variants sheet (only the staged copies change color), then
+      offers to save a workflow. After saving, Batch Export > Use a workflow
+      lists it and the Capture Workflows window opens it with the same steps;
+      "capture with workflow X" makes exactly Batch's names.
+  [ ] Golden: "make a golden version" uses part "*" (Color + Material Foil):
+      every part changes on the copy, your model stays untouched.
+  [ ] Scene: "make a 1920x1080 thumbnail of the lobby" (capture_view): an
+      opaque scene shot; your Studio camera is back where it was afterwards;
+      saving it as a view shows up in the Whole view presets menu.
+  [ ] Filmstrip: capture 2 icons by hand, ask the agent to review them: it
+      imports them (same names/effects). Ask it to add an outline and send
+      them back: PixelForge Studio opens on your shot with the outline, no
+      duplicate. Agent icons sent over appear as new filmstrip shots.
+  [ ] Library: "move the pet icons into a Pets folder" asks first (Organize
+      the Library), then the Library dock shows the folder; remove keeps the
+      images on Roblox.
+  [ ] Pivot: "orbit around the pet's head" (centerPart) rotates around it.
   [ ] Uploader window: ←→/Tab switch views; ↑↓ + Enter and clicking a row both
       work; nothing is cut off in a small window (rows wrap, the list scrolls,
       "more" markers show); an agent's upload request pops a box (Allow once /

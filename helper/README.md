@@ -154,6 +154,12 @@ wire the image ids into your game.
 3. Ask, for example: *"Make shop icons for every pet in ReplicatedStorage/Pets,
    check them, upload them and add the ids to my pets config."*
 
+Agents can use everything you can: Capture Workflows (run, preview, save
+them, or make color and material versions on the fly), Whole view scene shots
+and saved views, posing, every effect and style, presets, Preview in my UI,
+the Library, and your PixelForge Studio filmstrip (they can pick up shots you
+captured, or hand theirs over for you to fine-tune by hand).
+
 Your AI tool starts the Uploader by itself when it needs it (no window). If you
 also want the dashboard, start it first with the usual command.
 
@@ -165,7 +171,8 @@ the AI agents view here or in Studio's Agent panel (they stay in sync):
 | Look around | Allow | Explorer search, presets, Library, previews |
 | Capture & edit icons | Allow | Camera, temporary copies, effects, UI preview |
 | Save PNGs | Allow | Files in your save folder |
-| Change presets | Ask | Saving or deleting PixelForge presets |
+| Change presets & workflows | Ask | Saving or deleting presets, saved views and Capture Workflows |
+| Organize the Library | Ask | Renaming, moving or removing Library entries (images stay on Roblox) |
 | Upload to Roblox | Ask | Creating Image assets on your account |
 
 "Ask" shows a prompt in Studio and here: **Allow once**, **Allow this

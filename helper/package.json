@@ -1,6 +1,6 @@
 {
   "name": "@rippersgames/pixelforge-uploader",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Local companion for the PixelForge Roblox Studio plugin: uploads captured icons to Roblox via Open Cloud or saves transparent PNGs, and connects AI agents (Claude Code, Cursor, Codex, any MCP client) to PixelForge. Runs on your own machine, zero dependencies, your API key never leaves your computer.",
   "license": "MIT",
   "author": "juztripper",

@@ -194,11 +194,16 @@ async function main(argv) {
 			process.stdout.write(clients.skillText(argv[1] === "--cursor" ? "cursor" : argv[1] === "--file" ? "skill" : "plain"));
 			return 0;
 		case "tools":
-			console.log(argv[1] ? describeTool(argv[1]) : tools.TOOLS.map((t) => t.name.padEnd(12) + t.title).join("\n"));
+			console.log(argv[1] ? describeTool(argv[1]) : tools.TOOLS.map((t) => t.name.padEnd(14) + t.title).join("\n") + "\n\n`tools <name>` shows a tool's full description and options.");
 			return 0;
-		case "call":
+		case "call": {
 			if (!argv[1]) { console.error("Usage: call <tool> [json|@file]"); return 2; }
+			// Agents often try --help; give them the tool's documentation.
+			const helpFlag = (x) => x === "--help" || x === "-h" || x === "help";
+			if (helpFlag(argv[1])) { console.log(tools.TOOLS.map((t) => t.name.padEnd(14) + t.title).join("\n") + "\n\n`call <tool> --help` shows a tool's options."); return 0; }
+			if (helpFlag(argv[2])) { console.log(describeTool(argv[1])); return 0; }
 			return callCommand(argv[1], argv[2], argv.slice(3));
+		}
 		case "status":
 			return callCommand("status", null, argv.slice(1));
 		case "wait":

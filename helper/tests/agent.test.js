@@ -103,7 +103,7 @@ test("permissions resolve to the strictest mode and honour session grants", () =
 	assert.equal(permissions.resolve(p, ["upload"], new Set()), "ask");
 	assert.equal(permissions.resolve(p, ["upload"], new Set(["upload"])), "allow");
 	assert.equal(permissions.resolve(p, ["save", "upload"], new Set(["upload"])), "block");
-	assert.deepEqual(permissions.defaults(), { look: "allow", capture: "allow", save: "allow", presets: "ask", upload: "ask" });
+	assert.deepEqual(permissions.defaults(), { look: "allow", capture: "allow", save: "allow", presets: "ask", library: "ask", upload: "ask" });
 });
 
 test("tool catalog: every tool has a schema, categories and a summary", () => {
@@ -115,6 +115,23 @@ test("tool catalog: every tool has a schema, categories and a summary", () => {
 	assert.deepEqual(tools.get("publish").categories({ mode: "both" }), ["save", "upload"]);
 	assert.equal(tools.get("publish").summary({ shots: ["s1", "s2"], mode: "upload", folder: "Pets" }), "Upload 2 icons to Roblox (folder \"Pets\")");
 	assert.equal(prettyClient("claude-code"), "Claude Code");
+});
+
+test("tool catalog: reading is Look around; changing saved data asks under its own category", () => {
+	const cats = (name, args) => tools.get(name).categories(args);
+	assert.deepEqual(cats("workflows", { action: "list" }), ["look"]);
+	assert.deepEqual(cats("workflows", { action: "preview", name: "W" }), ["look"]);
+	assert.deepEqual(cats("workflows", { action: "save", workflow: { name: "W" } }), ["presets"]);
+	assert.deepEqual(cats("presets", { action: "save", kind: "scene", name: "Lobby" }), ["presets"]);
+	assert.deepEqual(cats("library", {}), ["look"]);
+	assert.deepEqual(cats("library", { action: "move", items: ["1"], folder: "Pets" }), ["library"]);
+	assert.deepEqual(cats("filmstrip", { action: "import", ids: ["all"] }), ["look"]);
+	assert.deepEqual(cats("filmstrip", { action: "send", shots: ["s1"] }), ["capture"]);
+	assert.deepEqual(cats("capture_view", {}), ["capture"]);
+	assert.equal(tools.get("workflows").summary({ action: "save", workflow: { name: "Pet colors" } }), "Save workflow \"Pet colors\"");
+	assert.equal(tools.get("library").summary({ action: "remove", items: ["1", "2"] }), "Library: remove 2 entries (images stay on Roblox)");
+	assert.equal(tools.get("capture").summary({ targets: ["a", "b"], workflow: "Pet colors" }), "Run workflow \"Pet colors\" on 2 models");
+	assert.equal(tools.get("presets").summary({ action: "delete", kind: "scene", name: "Lobby" }), "Delete view \"Lobby\"");
 });
 
 test("contact sheets lay images out in a labelled grid PNG", () => {
@@ -157,7 +174,7 @@ test("commands reach Studio, results come back with a composed image", async () 
 			const status = await call("status", {});
 			assert.equal(status.result.studio.connected, true);
 			assert.equal(status.result.studio.place, "Test");
-			assert.ok(studio.states.length > 0 && studio.states[0].categories.length === 5);
+			assert.ok(studio.states.length > 0 && studio.states[0].categories.length === 6);
 		} finally {
 			await studio.stop();
 		}

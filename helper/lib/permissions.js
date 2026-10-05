@@ -9,7 +9,8 @@ const CATEGORIES = [
 	{ id: "look", label: "Look around", detail: "Explorer, presets, library, previews", default: "allow" },
 	{ id: "capture", label: "Capture & edit icons", detail: "Moves the camera, captures temporary copies, applies effects", default: "allow" },
 	{ id: "save", label: "Save PNGs", detail: "Writes files to your save folder", default: "allow" },
-	{ id: "presets", label: "Change presets", detail: "Saves or deletes your PixelForge presets", default: "ask" },
+	{ id: "presets", label: "Change presets & workflows", detail: "Saves or deletes your presets, saved views and Capture Workflows", default: "ask" },
+	{ id: "library", label: "Organize the Library", detail: "Renames, moves or removes Library entries (uploaded images stay on Roblox)", default: "ask" },
 	{ id: "upload", label: "Upload to Roblox", detail: "Creates assets on your account", default: "ask" },
 ];
 
