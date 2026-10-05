@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.5.0"
+Changelog.VERSION = "2.7.0"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,28 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.7.0",
+		date = "2026-10-05",
+		changes = {
+			"AI agents can use PixelForge: Claude Code, Cursor, Codex or any MCP tool can find your models, compare camera angles and effects on contact sheets, capture a whole consistent set, fix the weak icons, save or upload them, and hand you the image ids to wire into your game. Open the new Agent button on the PixelForge toolbar to turn it on and to see what the agent is doing.",
+			"Agents can do everything you can: run, preview and save Capture Workflows (or make color, material and visibility versions on the fly, like every pet with its face hidden), shoot Whole view scenes and thumbnails from saved views, orbit around a picked part, organize the Library, and work with your PixelForge Studio filmstrip both ways: they can pick up shots you captured, or hand theirs over for you to fine-tune by hand.",
+			"You stay in control: choose per action whether agents may do it, must ask first, or are blocked (uploads, preset and workflow changes, and Library organizing ask by default). Approve in the Agent panel or the Uploader window, once or for the whole session, and stop agent work any time. Agents capture temporary copies, so your models are never moved or edited, and Studio is always handed back as you left it: your camera, your capture session and Batch Export.",
+			"Connect your AI tool in one step: run npx @rippersgames/pixelforge-uploader setup, pick Claude Code, Cursor or Codex, and follow the short next steps it prints (or the AI agents view in the Uploader window). Other MCP tools: setup --print shows what to add by hand.",
+			"The Uploader got a new look: Home, AI agents and Settings views where every row is a button you can point at and click, live agent approvals and activity, and agent permissions. Update it with npx @rippersgames/pixelforge-uploader@latest (2.7.1 or newer).",
+		},
+	},
+	{
+		version = "2.6.0",
+		date = "2026-10-05",
+		changes = {
+			"Posing works: pick an animation for any rig and the model actually takes the pose in edit mode. A new pose strip sits right above the capture bar with an animation menu, step back / forward, Play / Pause and a frame scrubber. Auto Fit refits as you pose, and the rig always returns to its rest pose when you deselect it, start over or close the session.",
+			"Every Style reads clearly the moment you pick it: Silhouette, Sketch, Cel shade, Pixel art, Halftone and Duotone each start from their own tuned look. Sizes are now a percent of the icon, so a style looks the same from 16 px to 4096 px, and presets saved in 2.5.0 keep their exact look.",
+			"Big Sketch exports are much faster.",
+			"Capture Workflows: selecting a part inside a model (like an avatar's torso) now targets the whole model, so changes apply to every model in the batch and names read \"Avatar_Red\" instead of \"UpperTorso_Red\". Batch Export's New now opens the ready-made example workflow the first time.",
+			"Smaller fixes: Copy buttons name the right shortcut for your system (Cmd+C on macOS, Ctrl+C on Windows), Whole view size boxes follow the frame while you drag, Batch review recounts kept icons on every click and opens scrolled to the top, tooltips no longer linger after a window closes, and the capture status line no longer cuts off.",
+		},
+	},
 	{
 		version = "2.5.0",
 		date = "2026-10-03",

@@ -87,7 +87,7 @@ test("Roblox retry handling backs off for transient failures and returns success
 });
 
 test("package and protocol versions are explicit", () => {
-	assert.equal(uploader.PACKAGE_VERSION, "2.6.0");
+	assert.equal(uploader.PACKAGE_VERSION, "2.7.1");
 	assert.equal(uploader.PROTOCOL_VERSION, "6");
 });
 
@@ -297,7 +297,7 @@ function batchRequest(port, manifest, mode, extraHeaders, bodyOverride) {
 	}, extraHeaders || {}), body);
 }
 
-test("/ping keeps its fields and advertises batch-v2", async () => {
+test("/ping keeps its fields and advertises batch-v2 + agent-v1", async () => {
 	await withServer(async ({ port, dir }) => {
 		const res = await send(port, "GET", "/ping", {});
 		assert.equal(res.status, 200);
@@ -307,7 +307,7 @@ test("/ping keeps its fields and advertises batch-v2", async () => {
 		assert.equal(res.body.version, "6");
 		assert.equal(res.body.configured, true);
 		assert.equal(res.body.saveDir, dir);
-		assert.deepEqual(res.body.features, ["batch-v2"]);
+		assert.deepEqual(res.body.features, ["batch-v2", "agent-v1"]);
 		assert.equal(res.body.limits.maxBatchItems, uploader.MAX_BATCH_ITEMS);
 	});
 });

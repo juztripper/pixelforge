@@ -141,58 +141,73 @@ end
 
 local function validateChanges(Schema: any, source: Instance, group: any, row: any, tokens: any, plan: any): any?
 	local compiled = {}
+	local where = { source = source, groupId = group.id, rowId = row and row.id }
 	for _, change in group.changes do
-		local target, pathError = Schema.resolveSelector(source, change.selector)
-		if not target then
-			addDiagnostic(plan, "error", string.format("%s / %s: %s", source.Name, group.name, pathError), {
-				source = source, groupId = group.id, rowId = row and row.id,
-			})
-			return nil
-		end
-		if not Schema.isPropertyAllowed(target, change.property) then
-			addDiagnostic(plan, "error", string.format(
-				"%s / %s: %s.%s is not an allowed visual property.",
-				source.Name, group.name, target.ClassName, change.property
-			), { source = source, groupId = group.id, rowId = row and row.id })
-			return nil
-		end
-		local readOk, original = pcall(function() return target[change.property] end)
-		if not readOk then
-			addDiagnostic(plan, "error", string.format("%s / %s: Could not read %s.%s.",
-				source.Name, group.name, target:GetFullName(), change.property), {
-				source = source, groupId = group.id, rowId = row and row.id,
-			})
-			return nil
-		end
 		local rawValue = substitute(change.valueTemplate, tokens)
 		local unknown = unresolvedToken(rawValue)
 		if unknown then
 			addDiagnostic(plan, "error", string.format("%s / %s: Unknown matrix token {%s}.",
-				source.Name, group.name, unknown), {
-				source = source, groupId = group.id, rowId = row and row.id,
-			})
+				source.Name, group.name, unknown), where)
 			return nil
 		end
-		local coerced, valueError = Schema.coerceValue(rawValue, original)
-		if valueError then
-			addDiagnostic(plan, "error", string.format("%s / %s / %s: %s",
-				source.Name, group.name, change.selector.displayPath, valueError), {
-				source = source, groupId = group.id, rowId = row and row.id,
-			})
-			return nil
+		-- A match ("every SurfaceGui") becomes one ordinary change per object it
+		-- finds in this model; a model without any simply skips the change.
+		local targets = {}
+		if change.selector.match then
+			targets = Schema.expandMatch(source, change.selector.match, change.property)
+			if #targets == 0 then
+				addDiagnostic(plan, "warning", string.format("%s / %s: %s here can't take %s, so that change is skipped.",
+					source.Name, group.name, change.selector.displayPath, change.property), where)
+				continue
+			end
+		else
+			local target, pathError = Schema.resolveSelector(source, change.selector)
+			if not target then
+				addDiagnostic(plan, "error", string.format("%s / %s: %s", source.Name, group.name, pathError), where)
+				return nil
+			end
+			targets[1] = target
 		end
-		if coerced == original then
-			addDiagnostic(plan, "warning", string.format("%s / %s: %s.%s already has that value.",
-				source.Name, group.name, change.selector.displayPath, change.property), {
-				source = source, groupId = group.id, rowId = row and row.id,
+		for _, target in targets do
+			if not Schema.isPropertyAllowed(target, change.property) then
+				addDiagnostic(plan, "error", string.format(
+					"%s / %s: %s.%s is not an allowed visual property.",
+					source.Name, group.name, target.ClassName, change.property
+				), where)
+				return nil
+			end
+			local readOk, original = pcall(function() return target[change.property] end)
+			if not readOk then
+				addDiagnostic(plan, "error", string.format("%s / %s: Could not read %s.%s.",
+					source.Name, group.name, target:GetFullName(), change.property), where)
+				return nil
+			end
+			local coerced, valueError = Schema.coerceValue(rawValue, original)
+			if valueError then
+				addDiagnostic(plan, "error", string.format("%s / %s / %s: %s",
+					source.Name, group.name, change.selector.displayPath, valueError), where)
+				return nil
+			end
+			if coerced == original and not change.selector.match then
+				addDiagnostic(plan, "warning", string.format("%s / %s: %s.%s already has that value.",
+					source.Name, group.name, change.selector.displayPath, change.property), where)
+			end
+			local selector = Schema.deepCopy(change.selector)
+			if change.selector.match then
+				local selectorError
+				selector, selectorError = Schema.selectorFromInstances(source, target)
+				if not selector then
+					addDiagnostic(plan, "error", string.format("%s / %s: %s", source.Name, group.name, tostring(selectorError)), where)
+					return nil
+				end
+			end
+			table.insert(compiled, {
+				selector = selector,
+				property = change.property,
+				value = coerced,
+				displayValue = rawValue,
 			})
 		end
-		table.insert(compiled, {
-			selector = Schema.deepCopy(change.selector),
-			property = change.property,
-			value = coerced,
-			displayValue = rawValue,
-		})
 	end
 	return compiled
 end

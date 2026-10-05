@@ -126,6 +126,28 @@ local function sanitizeSegment(raw: any): any?
 	}
 end
 
+-- A match selector targets EVERY object inside the model (and the model
+-- itself) of a class and/or name, e.g. every SurfaceGui (pet faces) or every
+-- part, so one change works across models whose insides differ. The compiler
+-- expands it into ordinary path selectors per model.
+local function sanitizeMatch(raw: any): any?
+	if type(raw) ~= "table" then return nil end
+	local className = string.sub(trim(raw.className), 1, 60)
+	if className ~= "" and not className:match("^%a%w*$") then return nil end
+	return { className = className, name = string.sub(trim(raw.name), 1, 100) }
+end
+
+function WorkflowSchema.matchDisplay(match: any): string
+	if match.className ~= "" and match.name ~= "" then
+		return "Every " .. match.className .. " named " .. match.name
+	elseif match.className ~= "" then
+		return "Every " .. match.className
+	elseif match.name ~= "" then
+		return "Everything named " .. match.name
+	end
+	return "Everything in the model"
+end
+
 function WorkflowSchema.sanitizeSelector(raw: any): any?
 	if type(raw) ~= "table" or type(raw.segments) ~= "table" then return nil end
 	local segments = {}
@@ -134,11 +156,32 @@ function WorkflowSchema.sanitizeSelector(raw: any): any?
 		if not clean then return nil end
 		table.insert(segments, clean)
 	end
+	local match = sanitizeMatch(raw.match)
+	if raw.match ~= nil and not match then return nil end
+	if match then segments = {} end
 	return {
 		segments = segments,
-		displayPath = trim(raw.displayPath),
+		match = match,
+		displayPath = if match then WorkflowSchema.matchDisplay(match) else trim(raw.displayPath),
 		expectedClass = trim(raw.expectedClass),
 	}
+end
+
+-- The objects a match selector covers in `root` that can take `property`
+-- (root included), in tree order.
+function WorkflowSchema.expandMatch(root: Instance, match: any, property: string): { Instance }
+	local out = {}
+	local function consider(inst: Instance)
+		if match.name ~= "" and inst.Name ~= match.name then return end
+		if match.className ~= "" then
+			local ok, isClass = pcall(function() return inst:IsA(match.className) end)
+			if not ok or not isClass then return end
+		end
+		if WorkflowSchema.isPropertyAllowed(inst, property) then table.insert(out, inst) end
+	end
+	consider(root)
+	for _, inst in root:GetDescendants() do consider(inst) end
+	return out
 end
 
 local function sanitizeChange(raw: any): any?

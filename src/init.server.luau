@@ -10,6 +10,8 @@
 --   Capture/CaptureMath     — the (kept) capture pipeline
 --   BatchUI                 — the Batch Export dock
 --   LibraryUI/Library       — the uploaded-icon library
+--   JobCapture              — the per-job capture core (Batch + agents)
+--   AgentBridge/Tools/UI    — AI agents, through the local Uploader
 --
 -- The capture session = HUD active. The toolbar Capture button toggles the
 -- HUD + Studio dock together; closing the dock exits the whole session. The
@@ -62,7 +64,7 @@ local DEFAULT_SOLID_BG = Color3.fromRGB(40, 44, 52)
 
 -- Accessibility preferences are global UI choices, not capture styling. They
 -- persist independently of presets and deliberately survive Start over.
-local preferences = { version = 1, uiScale = 1.0, saveFolder = "" }
+local preferences = { version = 1, uiScale = 1.0, saveFolder = "", agentEnabled = false }
 do
 	local ok, raw = pcall(function()
 		return plugin:GetSetting(SETTING_PREFIX .. "preferences_v1")
@@ -82,6 +84,8 @@ do
 		if type(raw.saveFolder) == "string" then
 			preferences.saveFolder = string.sub(raw.saveFolder, 1, 80)
 		end
+		-- AI agent access is opt-in and remembered (Agent dock toggle).
+		preferences.agentEnabled = raw.agentEnabled == true
 	end
 	UIModule.setUserScale(preferences.uiScale)
 end
@@ -404,6 +408,9 @@ local captureCtl = CaptureModule.create({
 
 local massExportActive: () -> boolean = function() return false end
 local notifyMassBusy: () -> () = function() end
+-- True while an AI agent is capturing (it borrows the viewport like Batch).
+local agentBusy: () -> boolean = function() return false end
+local AGENT_BUSY_TEXT = "An AI agent is capturing right now. Wait for it, or stop it in the Agent panel."
 local setSessionActive -- forward
 
 do
@@ -544,6 +551,10 @@ do
 			notifyMassBusy()
 			return
 		end
+		if agentBusy() then
+			setStatus(AGENT_BUSY_TEXT, true)
+			return
+		end
 		if not sessionOpen() then
 			setSessionActive(true)
 		elseif state.captureSuspended then
@@ -580,6 +591,10 @@ local openConfigureUpload -- forward
 editorCallbacks.requestCapture = function()
 	if massExportActive() then
 		notifyMassBusy()
+		return
+	end
+	if agentBusy() then
+		setStatus(AGENT_BUSY_TEXT, true)
 		return
 	end
 	if RunService:IsRunning() then
@@ -1241,6 +1256,10 @@ end
 -- (both drive the camera).
 -- =====================================================================
 
+-- Filled by the Batch block for the AI agent block: the shared capture core
+-- and Batch's state (agents and Batch both borrow the viewport).
+local batchShared = {}
+
 do
 	local BatchUI = require(script:WaitForChild("BatchUI"))
 	local WorkflowSchema = require(script:WaitForChild("WorkflowSchema"))
@@ -1368,6 +1387,19 @@ do
 		return result
 	end
 
+	local jobCapture = (require(script:WaitForChild("JobCapture"))).create({
+		rig = {
+			orbitTargetCFrame = rig.orbitTargetCFrame,
+			computeFitOrbit = rig.computeFitOrbit,
+		},
+		viewport = batchViewport,
+		captureTarget = captureCtl.captureTarget,
+		CaptureMath = CaptureMath,
+		Presets = Presets,
+		Schema = WorkflowSchema,
+		SubjectSandbox = SubjectSandbox,
+	})
+
 	handle = BatchUI.create({
 		plugin = plugin,
 		widget = batchWidget,
@@ -1379,6 +1411,8 @@ do
 			RANGES = rig.RANGES,
 		},
 		viewport = batchViewport,
+		jobCapture = jobCapture,
+		busyReason = function() return if agentBusy() then AGENT_BUSY_TEXT else nil end,
 		captureTarget = captureCtl.captureTarget,
 		CaptureMath = CaptureMath,
 		Presets = Presets,
@@ -1400,6 +1434,18 @@ do
 
 	massExportActive = function()
 		return batchWidget.Enabled or handle.isRunning()
+	end
+	batchShared.jobCapture = jobCapture
+	-- Agents run, preview and save the same Capture Workflows Batch does.
+	batchShared.workflows = { store = workflowStore, compile = compileWorkflow }
+	batchShared.isRunning = function() return handle.isRunning() end
+	batchShared.isOpen = function() return batchWidget.Enabled end
+	-- Agents need the viewport: an idle Batch dock steps aside (its review is
+	-- kept) and comes back when the agent is done.
+	batchShared.close = function() batchWidget.Enabled = false end
+	batchShared.open = function()
+		batchUserReady = true
+		batchWidget.Enabled = true
 	end
 	notifyMassBusy = function()
 		if not batchWidget.Enabled then
@@ -1483,6 +1529,260 @@ do
 	end)
 	workflowWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
 		if not workflowWidget.Enabled then pcall(workflowEditor.onClose) end
+	end)
+end
+
+-- =====================================================================
+-- AI agents: the Agent dock and the bridge to the local Uploader. Agents act
+-- through the same capture core as Batch Export (staged clones, never the
+-- user's models); the Uploader enforces the user's permissions before any
+-- command arrives here.
+-- =====================================================================
+
+do
+	local AgentBridge = require(script:WaitForChild("AgentBridge"))
+	local AgentTools = require(script:WaitForChild("AgentTools"))
+	local AgentUI = require(script:WaitForChild("AgentUI"))
+
+	local agentButton = toolbar:CreateButton(
+		"Agent",
+		"Let AI agents (Claude Code, Cursor, Codex) use PixelForge",
+		"rbxassetid://110861957495847"
+	)
+	local agentWidget = plugin:CreateDockWidgetPluginGui(widgetId("PixelForgeAgent"), DockWidgetPluginGuiInfo.new(
+		Enum.InitialDockState.Float, false, true, 420, 680, 340, 420
+	))
+	agentWidget.Title = "PixelForge - Agent"
+	agentWidget.Name = "PixelForgeAgent"
+
+	local capturing = false
+	agentBusy = function() return capturing end
+
+	-- Agents borrow Studio the way Batch does, and always hand it back as they
+	-- found it when the call ends: the user's own camera (type, position,
+	-- focus, FOV) and the capture session or Batch dock they had open.
+	local agentSnapshot = StudioSnapshot.create()
+	local held = nil -- { session, editing, batch } while borrowed
+	local function giveBack()
+		local h = held
+		held = nil
+		if not h then return end
+		pcall(agentSnapshot.restore)
+		if RunService:IsRunning() or hud.isActive() or batchShared.isOpen() then return end
+		if h.session then
+			setSessionActive(true)
+			if h.editing then editorCallbacks.openDock() end
+		elseif h.batch then
+			batchShared.open()
+		end
+	end
+
+	local function presetIndex(name)
+		for i, p in presets do
+			if p.name == name then return i end
+		end
+		return nil
+	end
+
+	local function sceneIndex(name)
+		for i, p in scenePresets do
+			if p.name == name then return i end
+		end
+		return nil
+	end
+
+	local tools = AgentTools.create({
+		state = state,
+		Presets = Presets,
+		Stylize = require(script:WaitForChild("Stylize")),
+		Schema = require(script:WaitForChild("WorkflowSchema")),
+		jobCapture = batchShared.jobCapture,
+		workflows = batchShared.workflows,
+		captureTarget = captureCtl.captureTarget,
+		rig = { orbitTargetCFrame = rig.orbitTargetCFrame, computeFitOrbit = rig.computeFitOrbit },
+		-- Saved Whole view cameras (the HUD's scene presets list).
+		scenePresetStore = {
+			list = function() return scenePresets end,
+			find = function(name)
+				local i = sceneIndex(name)
+				return if i then scenePresets[i] else nil
+			end,
+			put = function(name, preset, overwrite)
+				local i = sceneIndex(name)
+				if i and not overwrite then
+					return false, "A view named \"" .. name .. "\" already exists (pass overwrite: true to replace it)."
+				end
+				if i then scenePresets[i] = preset else table.insert(scenePresets, preset) end
+				saveScenePresets()
+				return true
+			end,
+			remove = function(name)
+				local i = sceneIndex(name)
+				if not i then return false, "No view named \"" .. name .. "\"." end
+				table.remove(scenePresets, i)
+				saveScenePresets()
+				return true
+			end,
+		},
+		-- The PixelForge Studio filmstrip: agents read the user's shots and hand
+		-- theirs over for fine-tuning by hand.
+		filmstrip = {
+			list = function() return session.shots() end,
+			selectedId = function() return session.selectedId() end,
+			push = function(data)
+				if data.replaceId and session.get(data.replaceId) then
+					local shot = session.replaceEdits(data.replaceId, data.edits, data.name)
+					return shot
+				end
+				return session.pushShot(data)
+			end,
+			show = function(id)
+				if RunService:IsRunning() then return false, "Studio is playtesting: PixelForge Studio opens in edit mode." end
+				if hud.isBusy() then return false, "The user is capturing right now; the shots wait in the filmstrip." end
+				if batchShared.isRunning() then return false, "Batch Export is running; the shots wait in the filmstrip." end
+				if batchShared.isOpen() then
+					batchShared.close()
+					task.wait() -- let Batch leave its Adjust stage (deferred signals)
+				end
+				if not (hud.isActive() or state.captureSuspended) then setSessionActive(true) end
+				editorCallbacks.openDock()
+				editorUI.selectShot(id)
+				return true
+			end,
+		},
+		AnimationPose = AnimationPoseModule,
+		RANGES = CameraRig.RANGES,
+		uploader = uploader,
+		library = library,
+		uiPreview = uiPreview,
+		setStatus = function(text) setStatus(text) end,
+		batchOpen = function() return batchShared.isOpen() end,
+		presetStore = {
+			list = function() return presets end,
+			find = function(name)
+				local i = presetIndex(name)
+				return if i then presets[i] else nil
+			end,
+			put = function(name, values, overwrite)
+				local clean = Presets.sanitize({ name = name, values = values })
+				if not clean then return false, "Those settings don't make a valid preset." end
+				local i = presetIndex(name)
+				if i and not overwrite then
+					return false, "A preset named \"" .. name .. "\" already exists (pass overwrite: true to replace it)."
+				end
+				if i then presets[i] = clean else table.insert(presets, clean) end
+				savePresets()
+				editorUI.refreshPresetLists()
+				return true
+			end,
+			remove = function(name)
+				local i = presetIndex(name)
+				if not i then return false, "No preset named \"" .. name .. "\"." end
+				table.remove(presets, i)
+				savePresets()
+				editorUI.refreshPresetLists()
+				return true
+			end,
+		},
+		-- The agent borrows the viewport exactly like a Batch run: refuse while
+		-- something else owns it, and set the capture session aside (shots stay).
+		beginCapture = function()
+			if RunService:IsRunning() then
+				error("Studio is playtesting: capture works in edit mode. Ask the user to stop the playtest.", 0)
+			end
+			if batchShared.isRunning() then
+				error("Batch Export is running in Studio. Wait for it to finish, then try again.", 0)
+			end
+			if hud.isBusy() then error("The user is capturing right now. Try again in a moment.", 0) end
+			if not held then
+				held = {
+					session = hud.isActive() or state.captureSuspended == true,
+					editing = state.captureSuspended == true,
+					batch = batchShared.isOpen(),
+				}
+				if held.batch then
+					batchShared.close()
+					task.wait() -- let Batch leave its Adjust stage (deferred signals)
+				end
+				-- Closing the session hands the user's own camera back first, so
+				-- the snapshot below is their real Studio view.
+				if held.session then setSessionActive(false) end
+				agentSnapshot.take()
+			end
+			capturing = true
+		end,
+		endCapture = function()
+			capturing = false
+			giveBack()
+		end,
+	})
+
+	local agentUI = nil
+	local bridge = AgentBridge.create({
+		onCommand = function(command, ctx)
+			local id = command.id
+			local ok, result, images = pcall(tools.run, command, {
+				cancelled = ctx.cancelled,
+				progress = function(text)
+					agentUI.setWorking(id, text)
+					ctx.progress(text)
+				end,
+			})
+			agentUI.setWorking(id, nil)
+			if not ok then error(result, 0) end
+			return result, images
+		end,
+		onState = function(st) agentUI.setState(st) end,
+		onStatus = function(status, detail) agentUI.setStatus(status, detail) end,
+	})
+
+	local function setAgentEnabled(on: boolean)
+		preferences.agentEnabled = on == true
+		pcall(function() plugin:SetSetting(SETTING_PREFIX .. "preferences_v1", preferences) end)
+		if preferences.agentEnabled then
+			bridge.start()
+			setStatus("AI agents can use PixelForge while the Uploader runs.")
+		else
+			bridge.stop()
+			tools.cleanup()
+			giveBack()
+			setStatus("AI agent access is off.")
+		end
+	end
+
+	agentUI = AgentUI.create({
+		widget = agentWidget,
+		ui = UIModule.bind(agentWidget),
+		bridge = bridge,
+		runCommand = uploader.RUN_COMMAND,
+		getEnabled = function() return preferences.agentEnabled end,
+		setEnabled = setAgentEnabled,
+		onNewApproval = function()
+			if not agentWidget.Enabled then agentWidget.Enabled = true end
+			setStatus("An AI agent is waiting for your OK in the Agent panel.")
+		end,
+	})
+
+	agentButton.Click:Connect(function()
+		agentWidget.Enabled = not agentWidget.Enabled
+	end)
+	agentWidget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		agentButton:SetActive(agentWidget.Enabled)
+		if agentWidget.Enabled then agentUI.build() end
+	end)
+	-- Start closed whatever layout Studio restores (the Library pattern).
+	task.defer(function()
+		if agentWidget.Enabled then agentWidget.Enabled = false end
+	end)
+
+	if preferences.agentEnabled then
+		task.delay(1, bridge.start)
+	end
+
+	plugin.Unloading:Connect(function()
+		pcall(bridge.stop)
+		pcall(tools.cleanup)
+		pcall(agentSnapshot.restore)
 	end)
 end
 

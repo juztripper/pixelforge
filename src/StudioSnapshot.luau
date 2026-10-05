@@ -1,7 +1,7 @@
 --!nocheck
 -- Snapshot / restore for the bits of Studio state PixelForge borrows while
--- the widget is open: Camera.CFrame / FieldOfView / CameraType / Archivable,
--- and StarterGui.ShowDevelopmentGui. The plugin treats these as transient
+-- the widget is open: Camera.CFrame / Focus / FieldOfView / CameraType /
+-- Archivable, and StarterGui.ShowDevelopmentGui. The plugin treats these as transient
 -- and always reverses them on widget close, plugin unload, or Studio close.
 --
 -- The factory keeps the snapshot encapsulated (no global state) so the rest
@@ -13,7 +13,7 @@ local Workspace = game:GetService("Workspace")
 
 local StudioSnapshot = {}
 
-type CameraSnap = { cframe: CFrame, fov: number, cameraType: Enum.CameraType, archivable: boolean, instance: Camera }
+type CameraSnap = { cframe: CFrame, focus: CFrame, fov: number, cameraType: Enum.CameraType, archivable: boolean, instance: Camera }
 type Snap = { camera: CameraSnap?, showDevGui: boolean? }
 
 function StudioSnapshot.create()
@@ -26,6 +26,8 @@ function StudioSnapshot.create()
 		if cam then
 			snap.camera = {
 				cframe = cam.CFrame,
+				-- Studio's edit camera orbits and zooms around Focus.
+				focus = cam.Focus,
 				fov = cam.FieldOfView,
 				cameraType = cam.CameraType,
 				archivable = cam.Archivable,
@@ -56,6 +58,7 @@ function StudioSnapshot.create()
 				-- sometimes ignored; flip to Scriptable, write, then restore.
 				cam.CameraType = Enum.CameraType.Scriptable
 				cam.CFrame = snap.camera.cframe
+				cam.Focus = snap.camera.focus
 				cam.FieldOfView = snap.camera.fov
 				cam.CameraType = snap.camera.cameraType
 			end)
@@ -74,7 +77,11 @@ function StudioSnapshot.create()
 		return if snapshot and snapshot.camera then snapshot.camera.fov else nil
 	end
 
-	return { take = take, restore = restore, cameraFov = cameraFov }
+	local function isHeld(): boolean
+		return snapshot ~= nil
+	end
+
+	return { take = take, restore = restore, cameraFov = cameraFov, isHeld = isHeld }
 end
 
 return StudioSnapshot

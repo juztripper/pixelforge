@@ -1,5 +1,5 @@
 --[[
-PIXELFORGE 2.5.0 · TEST LAB
+PIXELFORGE 2.7.0 · TEST LAB
 ===========================
 Every station in Workspace has a sign. The lighting is deliberately "hostile"
 (Future lighting + Bloom + SunRays + Atmosphere + ColorCorrection): it is what
@@ -8,9 +8,9 @@ clean everywhere.
 
 SETUP (once)
   [ ] Plugins > Manage Plugins: disable the Creator Store copy of PixelForge.
-  [ ] Start the Uploader from the repo (VS Code's Node):
-        $env:ELECTRON_RUN_AS_NODE=1; & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" helper\src.js
-  [ ] Click the PixelForge Capture button. "What's new in 2.5.0" should show once.
+  [ ] Start the Uploader from the repo: node helper/src.js
+        (Windows without Node: $env:ELECTRON_RUN_AS_NODE=1; & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" helper\src.js)
+  [ ] Click the PixelForge Capture button. "What's new" should show once.
 
 1 · BLOOM HALO  (1_WhiteBike_Bloom)
   [ ] Capture (Keep glow & bloom OFF, default): no white halo around the bike.
@@ -109,6 +109,58 @@ POSING  (any R15 rig with Animation objects inside, e.g. the demo Avatar
   [ ] Deselect, Start over, Pose strip ✕, closing capture: rest pose returns.
   [ ] Anchor the whole rig, pose, clear: parts end exactly where they were.
   [ ] Narrow the viewport: the strip's scrubber shortens, nothing overflows.
+
+AI AGENTS  (Uploader 2.7+; AI tools set up with
+           npx @rippersgames/pixelforge-uploader setup)
+  [ ] setup lists Claude Code / Cursor / Codex with found status; pick one
+      number: ONLY that tool changes, its next steps print, and following them
+      shows "pixelforge" connected in the tool. Running it again says already
+      connected. The Uploader window's AI agents view does the same per tool.
+  [ ] Toolbar > Agent: the dock opens; turn on "Let AI agents use PixelForge"
+      with the Uploader closed: pill "Uploader not running"; start it: the
+      pill turns "Connected" and the dashboard's Studio line goes green.
+  [ ] Ask the agent for icons of the 12-item batch queue models: it finds them,
+      captures one model with variants, shows a contact sheet, then all 12.
+      Viewport shows each staged copy; your models never move.
+  [ ] While it captures: the toolbar Capture button and Batch Export's Capture
+      refuse with the "AI agent is capturing" message; Stop in the Agent dock
+      ends the run after the current icon.
+  [ ] Upload (default "Ask"): the Agent dock opens with Allow once / Allow this
+      session / Deny; the dashboard shows the same prompt (y / s / n). Deny:
+      the agent reports it and does not retry. Allow this session: the next
+      upload goes straight through.
+  [ ] Block "Save PNGs" in the dock: the agent's save fails with the block
+      message; the Uploader window's AI agents view shows Block too.
+  [ ] Second Studio window with agents on: "Busy in another Studio".
+  [ ] Agent preview_ui on the StarterGui shop grid: icons fill the slots;
+      turning agent access off restores the original images.
+  [ ] Workflows: ask the agent for "red, blue and gold versions of every pet":
+      it shows a variants sheet (only the staged copies change color), then
+      offers to save a workflow. After saving, Batch Export > Use a workflow
+      lists it and the Capture Workflows window opens it with the same steps;
+      "capture with workflow X" makes exactly Batch's names.
+  [ ] Golden: "make a golden version" uses part "*" (Color + Material Foil):
+      every part changes on the copy, your model stays untouched.
+  [ ] Scene: "make a 1920x1080 thumbnail of the lobby" (capture_view): an
+      opaque scene shot; your Studio camera is back where it was afterwards;
+      saving it as a view shows up in the Whole view presets menu.
+  [ ] Filmstrip: capture 2 icons by hand, ask the agent to review them: it
+      imports them (same names/effects). Ask it to add an outline and send
+      them back: PixelForge Studio opens on your shot with the outline, no
+      duplicate. Agent icons sent over appear as new filmstrip shots.
+  [ ] Library: "move the pet icons into a Pets folder" asks first (Organize
+      the Library), then the Library dock shows the folder; remove keeps the
+      images on Roblox.
+  [ ] Pivot: "orbit around the pet's head" (centerPart) rotates around it.
+  [ ] Hand-back: with your own Studio camera somewhere odd (and once with
+      the capture session open, once with Batch Export open), let the agent
+      capture: afterwards the camera is exactly where it was and moves
+      normally (not stuck Scriptable), same FOV; the session or Batch dock
+      is back as it was. Same after turning agent access off mid-run.
+  [ ] Uploader window: ←→/Tab switch views; ↑↓ + Enter and clicking a row both
+      work; nothing is cut off in a small window (rows wrap, the list scrolls,
+      "more" markers show); an agent's upload request pops a box (Allow once /
+      session / Deny); q restores the terminal.
 
 REGRESSION SWEEP
   [ ] Whole view capture  [ ] 4K capture  [ ] Workflow batch (variants)
