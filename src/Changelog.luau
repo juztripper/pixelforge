@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.7.0"
+Changelog.VERSION = "2.7.1"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,15 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.7.1",
+		date = "2026-10-06",
+		changes = {
+			"Sharper Batch Export and AI agent icons: every capture now waits for the model's textures, so a model you never viewed up close no longer comes out blurry on its first shot.",
+			"Preview in my UI works on UI that is hidden until it opens, like a shop frame or a disabled ScreenGui: it is shown for the preview and hidden again when you stop.",
+			"AI agents: camera angles past 180 wrap around (215 is -145) instead of stopping at the front view, and the agent playbook now knows how to make gold versions that keep a textured pet's face. Update the Uploader to 2.7.2 for the new playbook.",
+		},
+	},
 	{
 		version = "2.7.0",
 		date = "2026-10-05",

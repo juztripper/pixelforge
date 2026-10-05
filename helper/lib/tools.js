@@ -308,7 +308,7 @@ const TOOLS = [
 	{
 		name: "preview_ui",
 		title: "Preview in the game UI",
-		description: "Show shots inside the game's own UI in Studio (ImageLabels/ImageButtons, or a frame/grid containing them, filled in screen reading order) so the user can judge them in context. Temporary: the original images come back on stop, when agent access is turned off, or when PixelForge closes.",
+		description: "Show shots inside the game's own UI in Studio (ImageLabels/ImageButtons, or a frame/grid containing them, filled in screen reading order) so the user can judge them in context. A hidden frame or disabled ScreenGui holding them is shown for the preview. Temporary: the original images (and hidden state) come back on stop, when agent access is turned off, or when PixelForge closes.",
 		inputSchema: obj({
 			shots: SHOT_LIST,
 			gui: { type: "array", items: { type: "string" }, description: "Paths like \"StarterGui/Shop/Grid\"." },

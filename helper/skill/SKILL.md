@@ -40,7 +40,7 @@ your eyes. The point is icons a UI artist would sign off on, not just files.
 2. **Explore on one model.** Pick a typical one (plus an outlier later: the
    tallest, flattest or oddest). `capture` it once with 6-9 `variants` and
    compare the sheet. A good first grid:
-   - yaw 145 / 180 / 215 (three-quarter left, front, three-quarter right)
+   - yaw 145 / 180 / -145 (three-quarter left, front, three-quarter right)
    - pitch 10 and 25, fov 30-40, fitPadding 4-8, size 512x512
    - try `studioLightEnabled` for flat-lit scenes, `pose` for rigs (`find`
      lists each rig's poses).
@@ -59,7 +59,8 @@ your eyes. The point is icons a UI artist would sign off on, not just files.
    needs more fitPadding), or `edit` them. `shots discard` the rejects.
 7. **Show them in context** (optional): if the game has a shop or inventory
    UI, `preview_ui` with its ImageLabels or grid fills it with the icons so the
-   user can judge them in Studio. Call `preview_ui {stop: true}` afterwards.
+   user can judge them in Studio (a shop that is hidden until opened is shown
+   for the preview). Call `preview_ui {stop: true}` afterwards.
 8. **Publish.** If the user did not say, ask whether to save PNGs, upload to
    Roblox, or both. `publish` with a `folder` named for the set. Names come
    from the models (rename with `names` if the game uses different keys).
@@ -80,6 +81,12 @@ PixelForge applies it to the temporary copy only:
 - **One-off:** `capture` with `variants`, each carrying `changes`, e.g.
   `{ label: "Gold", changes: [{ part: "*", className: "BasePart", property: "Color", value: "#ffc83d" },
   { part: "*", className: "BasePart", property: "Material", value: "Foil" }] }`.
+  Textured meshes (most pets and AI-made models) ignore `Color`, and clearing
+  their `TextureID` wipes the face. For gold that keeps the details: change
+  only `Material` to `"Foil"` (shine), then `edit` those shots with
+  `styleMode: "Duotone"`, `styleColorA: [0.3, 0.11, 0]`, `styleColorB:
+  [1, 0.86, 0.32]` and a soft gold glow (`glowColor: [1, 0.8, 0.25]`,
+  `glowRadius: 14`, `glowOpacity: 0.45`).
   `part` is a path inside the model ("Body", "Head/Eye"), `""` for the model
   itself, or `"*"` for EVERY object inside it that can take the property,
   narrowed with `className` and/or `name`. Prefer `"*"` + `className` when

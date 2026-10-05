@@ -693,4 +693,17 @@ do
 	expectError("None of those", "library", { action = "remove", items = { "999999999999" } })
 end
 
+-- ---------------------------------------------------------------------
+-- angles wrap instead of clamping
+
+do
+	table.clear(jobs)
+	run("capture", {
+		targets = { "ReplicatedStorage/Pets/Cat" },
+		variants = { { settings = { orbitYaw = 215 } }, { settings = { orbitYaw = 180, orbitRoll = -190 } } },
+	})
+	assert(jobs[1].presetValues.orbitYaw == -145, "yaw wraps around instead of clamping to 180")
+	assert(jobs[2].presetValues.orbitYaw == 180 and jobs[2].presetValues.orbitRoll == 170, "180 stays 180; roll wraps too")
+end
+
 print("AgentTools.spec: all passed")

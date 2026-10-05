@@ -46,17 +46,21 @@ function SubjectSandbox.open(Schema: any, source: Instance, changes: { any }): (
 		closed = true
 		pcall(function() clone:Destroy() end)
 	end
+	-- Preloads the whole clone, not only changed content: Studio streams a
+	-- texture at low resolution until something close needs it, so a model
+	-- never viewed up close was captured with a blurry texture. Only changed
+	-- content is required to load; the rest is best effort.
 	function handle.awaitReady(timeoutSeconds: number?): (boolean, string?)
-		if #handle.changedInstances == 0 then return true, nil end
 		local finished = false
 		local loadError = nil
 		task.spawn(function()
-			local loaded, err = pcall(function() ContentProvider:PreloadAsync(handle.changedInstances) end)
+			local loaded, err = pcall(function() ContentProvider:PreloadAsync({ clone }) end)
 			if not loaded then loadError = tostring(err) end
 			finished = true
 		end)
 		local deadline = os.clock() + (timeoutSeconds or 3)
 		while not finished and os.clock() < deadline do task.wait(0.05) end
+		if #handle.changedInstances == 0 then return true, nil end
 		if not finished then return false, "Changed visual content did not finish loading within the timeout." end
 		if loadError then return false, "Changed visual content failed to load: " .. loadError end
 		return true, nil
