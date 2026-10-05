@@ -110,8 +110,11 @@ POSING  (any R15 rig with Animation objects inside, e.g. the demo Avatar
   [ ] Anchor the whole rig, pose, clear: parts end exactly where they were.
   [ ] Narrow the viewport: the strip's scrubber shortens, nothing overflows.
 
-AI AGENTS  (Uploader 2.7+; Claude Code set up with
-           npx @rippersgames/pixelforge-uploader setup claude)
+AI AGENTS  (Uploader 2.7+; AI tools set up with
+           npx @rippersgames/pixelforge-uploader setup)
+  [ ] setup with Claude Code, Cursor and Codex installed: all three report
+      "PixelForge tools added"; running it again says "already set up"; each
+      tool lists the pixelforge MCP server and the pixelforge-icons skill.
   [ ] Toolbar > Agent: the dock opens; turn on "Let AI agents use PixelForge"
       with the Uploader closed: pill "Uploader not running"; start it: the
       pill turns "Connected" and the dashboard's Studio line goes green.

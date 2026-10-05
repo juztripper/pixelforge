@@ -222,7 +222,7 @@ const TOOLS = [
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
 // Guidance every MCP client receives on connect (the full playbook is
-// skill/SKILL.md, installed by `setup claude` or printed by `skill`).
+// skill/SKILL.md, installed by `setup` or printed by `skill`).
 const INSTRUCTIONS = [
 	"PixelForge captures Roblox models as transparent PNG icons inside Roblox Studio, edits them, and saves or uploads them.",
 	"Workflow: status -> find the models (ask the user where they are if unclear) -> capture ONE model with several variants and compare the contact sheet -> refine with edit -> capture every model with the winning settings -> check every sheet, recapture or edit the weak ones -> optionally presets save -> publish -> wire the returned ids into the game (project files or Roblox Studio's MCP).",

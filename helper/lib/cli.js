@@ -3,8 +3,8 @@
 // users have always run); the rest serve AI agents and scripts:
 //   serve            run without the dashboard (background / CI)
 //   mcp              MCP server over stdio (what AI tools launch)
-//   setup [tool]     how to connect Claude Code, Cursor, Codex, ...
-//                    (`setup claude` installs the MCP server + skill)
+//   setup [tool]     connect Claude Code, Cursor and Codex (every one found,
+//                    or just `claude` | `cursor` | `codex`; `--print` = by hand)
 //   skill [--cursor] print the agent playbook (for AGENTS.md / Cursor rules)
 //   tools [name]     list the agent tools, or show one in full
 //   call <tool> [json|@file]   call a tool; images are written as PNG files
@@ -28,8 +28,9 @@ Usage: ${C.RUN_COMMAND} [command]
   serve               Run without the dashboard (logs only)
   reconfigure         Re-run the Roblox upload setup
   mcp                 MCP server for AI tools (they launch this themselves)
-  setup [tool]        How to connect claude | cursor | codex | other
-                      (setup claude installs everything for Claude Code)
+  setup [tool]        Connect your AI tools: Claude Code, Cursor and Codex
+                      (all found on this computer, or claude | cursor | codex;
+                      --print shows the settings to add by hand)
   skill [--cursor]    Print the agent playbook for AGENTS.md / Cursor rules
   tools [name]        List the agent tools, or describe one
   call <tool> [args]  Call a tool; args = JSON or @file.json
@@ -128,13 +129,19 @@ async function main(argv) {
 		}
 		case "mcp":
 			return require("./mcp").run();
-		case "setup":
-			if (argv[1] === "claude") {
-				console.log(clients.describeInstall(clients.installClaude()));
+		case "setup": {
+			if (argv[1] === "--print") {
+				console.log(clients.setupText());
 				return 0;
 			}
-			console.log(clients.setupText(argv[1]));
-			return 0;
+			if (argv[1] && !clients.TOOLS.some((t) => t.id === argv[1])) {
+				console.error("Unknown tool: " + argv[1] + " (use claude, cursor or codex, or --print).");
+				return 2;
+			}
+			const results = clients.install(argv[1]);
+			console.log(clients.describe(results));
+			return results.some((r) => r.error) ? 1 : 0;
+		}
 		case "skill":
 			process.stdout.write(clients.skillText(argv[1] === "--cursor" ? "cursor" : "plain"));
 			return 0;

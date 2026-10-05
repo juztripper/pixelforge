@@ -12,7 +12,6 @@
 const readline = require("readline");
 const os = require("os");
 const path = require("path");
-const cp = require("child_process");
 const C = require("./constants");
 const runtime = require("./runtime");
 const permissions = require("./permissions");
@@ -235,11 +234,9 @@ function viewAgent(s, W, state) {
 		{ key: "x", label: "Stop agent work", run: () => runtime.bridge && runtime.bridge.stopAll("terminal") });
 	s.blank();
 	s.row("  " + bold("Connect an AI tool"));
-	const gutter = 16;
-	s.row("   " + col("orange", pad("Claude Code", gutter)), { key: "i", label: "Install the MCP server + icon skill", kind: "primary", run: installClaude });
-	s.row("   " + pad("", gutter) + col("gray", "same as: " + C.RUN_COMMAND + " setup claude"));
-	s.row("   " + col("orange", pad("Cursor, Codex", gutter)) + "see " + col("cyan", C.RUN_COMMAND + " setup"));
-	s.row("   " + col("gray", pad("", gutter) + "Then ask: \"Use PixelForge to make shop icons for my pets\""));
+	s.row("   ", { key: "i", label: "Set up Claude Code, Cursor and Codex", kind: "primary", run: installTools },
+		col("gray", "  every one found here"));
+	s.row("   " + col("gray", "Same as " + C.RUN_COMMAND + " setup. Then ask: \"Make shop icons for my pets\""));
 	s.blank();
 	const act = (state.activity || []).slice(-5);
 	if (act.length) {
@@ -356,39 +353,15 @@ async function testKey() {
 	flash(res.message, res.ok ? "ok" : "error");
 }
 
-function installClaude() {
-	const res = clients.installClaude();
-	const ok = res.skillPath && !res.skillError && res.mcp !== "manual";
-	runtime.log(clients.describeInstall(res).split("\n")[ok ? 1 : 0], ok ? "ok" : "warn");
-	if (res.mcp === "manual") {
-		copy(res.command, true);
-		return flash("Skill installed. Claude Code's CLI wasn't found: the claude mcp add command is on your clipboard.", "warn");
-	}
-	flash(ok ? "✓ Claude Code is set up. Restart it, then ask it to make icons." : clients.describeInstall(res), ok ? "ok" : "warn");
-}
-
-// Clipboard via the OS tool, else OSC 52 (most modern terminals honour it).
-function copy(text, quiet) {
-	const say = quiet ? () => {} : flash;
-	const tools = process.platform === "darwin" ? [["pbcopy", []]]
-		: process.platform === "win32" ? [["clip", []]]
-		: [["wl-copy", []], ["xclip", ["-selection", "clipboard"]], ["xsel", ["--clipboard", "--input"]]];
-	const attempt = (i) => {
-		if (i >= tools.length) {
-			process.stdout.write("\x1b]52;c;" + Buffer.from(text).toString("base64") + "\x07");
-			return say("Copied (if your terminal allows it): " + text, "info");
-		}
-		try {
-			const child = cp.spawn(tools[i][0], tools[i][1]);
-			child.on("error", () => attempt(i + 1));
-			child.on("close", (code) => (code === 0 ? say("Copied ✓", "ok") : attempt(i + 1)));
-			child.stdin.on("error", () => {});
-			child.stdin.end(text);
-		} catch (_) {
-			attempt(i + 1);
-		}
-	};
-	attempt(0);
+function installTools() {
+	const results = clients.install();
+	const text = clients.describe(results);
+	for (const line of text.split("\n")) runtime.log(line, line.startsWith("✗") ? "error" : line.startsWith("✓") ? "ok" : "info");
+	if (!results.length) return flash("No Claude Code, Cursor or Codex found. See " + C.RUN_COMMAND + " setup --print", "warn");
+	const failed = results.filter((r) => r.error || r.mcp === "manual");
+	flash(failed.length
+		? "Set up " + (results.length - failed.length) + " of " + results.length + ". Details in Recent on Home."
+		: "✓ Set up " + results.map((r) => r.tool).join(", ") + ". Restart them, then ask for icons.", failed.length ? "warn" : "ok");
 }
 
 // ---------- line prompts (API key, creator, typed folder) ----------

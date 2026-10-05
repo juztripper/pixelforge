@@ -128,11 +128,12 @@ sheets, capture a consistent set, fix the weak icons, save or upload them, and
 wire the image ids into your game.
 
 1. **Connect your AI tool** (once):
-   - **Claude Code:** `npx @rippersgames/pixelforge-uploader setup claude`
-     adds PixelForge's MCP server and its icon-making skill. Restart Claude Code.
-   - **Cursor, Codex, others:** `npx @rippersgames/pixelforge-uploader setup`
-     prints the MCP config for each, and `... skill` prints the playbook for your
-     `AGENTS.md` or Cursor rules.
+   `npx @rippersgames/pixelforge-uploader setup` finds **Claude Code, Cursor and
+   Codex** on your computer and adds PixelForge's MCP server and its
+   icon-making skill to each (other servers and settings are kept; running it
+   again changes nothing). Restart those tools. `setup cursor` (or `claude`,
+   `codex`) sets up just one. Another MCP tool? `setup --print` shows the
+   settings to add by hand, and `skill` prints the playbook.
 2. **In Roblox Studio:** click **Agent** on the PixelForge toolbar and turn on
    *Let AI agents use PixelForge*.
 3. Ask, for example: *"Make shop icons for every pet in ReplicatedStorage/Pets,
