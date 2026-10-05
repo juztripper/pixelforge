@@ -101,7 +101,8 @@ this once.
 In a terminal it shows a small app with three views: **Home**, **AI agents**
 and **Settings**. Switch with ←→ or Tab (or click the view's name). In each
 view, ↑↓ moves the highlighted bar and **Enter** picks it, or just click a
-row. When something needs a choice (an agent asking to upload, a permission,
+row (rows light up as you point at them, and the bottom line explains the
+one under the mouse). When something needs a choice (an agent asking to upload, a permission,
 setting up an AI tool) a box opens with the options listed. The line at the
 bottom explains whatever is highlighted. `q` quits and leaves your terminal as
 it was.

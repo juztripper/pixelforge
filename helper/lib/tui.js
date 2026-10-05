@@ -51,6 +51,7 @@ const ui = {
 	approvalId: null,
 	flash: null,
 	mouse: true,
+	hover: null, // { x, y, key } where the mouse last moved (key = row:x1 of the region under it)
 	server: null,
 	regions: [],
 	activate: null, // runs the selected option (set every paint)
@@ -196,7 +197,7 @@ function settingsView() {
 	blocks.push({ action: "Save folder", value: runtime.saveDir(), valuePath: true, hint: runtime.saveDir() + ". Select to pick a different folder.", run: changeSaveFolder });
 	blocks.push({ action: "Open the save folder", hint: "Opens it in your file browser.", run: openSaveFolder });
 	blocks.push({ heading: "This window" });
-	blocks.push({ action: "Mouse clicks", value: ui.mouse ? "On" : "Off", hint: "On: click any row. Turn it off to select and copy text in this window with a plain drag.", run: toggleMouse });
+	blocks.push({ action: "Mouse clicks", value: ui.mouse ? "On" : "Off", hint: "On: rows light up as you point at them and a click picks one. Turn it off to select and copy text in this window with a plain drag.", run: toggleMouse });
 	blocks.push({ heading: "About" });
 	blocks.push({ kv: "Version", value: C.PACKAGE_VERSION + col("gray", " (protocol " + C.PROTOCOL_VERSION + ")") });
 	blocks.push({ kv: "Settings file", value: C.CONFIG_FILE });
@@ -298,8 +299,9 @@ function layoutBlocks(blocks, W, focus) {
 const stripStyles = (s) => String(s).replace(/\x1b\[[0-9;?<]*[A-Za-z]|\x1b\]8;;[^\x07]*\x07/g, "");
 
 // "❯ Label ............ value" across the full width; the selected row is a
-// solid accent bar so it reads as the thing Enter will press.
-function actionRow(b, W, focused) {
+// solid accent bar so it reads as the thing Enter will press; the row under
+// the mouse gets a quieter bar.
+function actionRow(b, W, focused, hovered) {
 	const label = b.action;
 	const room = W - 4 - Array.from(label).length - 2;
 	let value = b.value ? String(b.value) : "";
@@ -310,6 +312,7 @@ function actionRow(b, W, focused) {
 		const text = " ❯ " + label + " ".repeat(gapW) + value + " ";
 		return useColor ? SGR.focus + SGR.bold + pad(text, W) + SGR.reset : "> " + label + " ".repeat(gapW) + value;
 	}
+	if (hovered && useColor) return SGR.hover + pad("   " + label + " ".repeat(gapW) + value + " ", W) + SGR.reset;
 	const labelColor = b.tone === "danger" ? "red" : b.tone === "primary" ? "orange" : null;
 	return "   " + (labelColor ? col(labelColor, label) : label) + " ".repeat(gapW) + (b.valueColor ? col(b.valueColor, value) : col("gray", value)) + " ";
 }
@@ -347,7 +350,8 @@ function layoutModal(modal, W, maxH) {
 		const styled = focused
 			? (useColor ? SGR.focus + SGR.bold + pad(label, inner) + SGR.reset : "> " + o.label)
 			: (o.tone === "danger" ? col("red", label) : o.tone === "primary" ? col("orange", label) : label);
-		lines.push({ text: border("│ ") + pad(styled, inner) + border(" │"), option: i });
+		const hoverText = !focused && useColor ? border("│ ") + paint(SGR.hover, pad(label, inner)) + border(" │") : null;
+		lines.push({ text: border("│ ") + pad(styled, inner) + border(" │"), option: i, hoverText });
 	});
 	row("");
 	lines.push({ text: border("╰" + "─".repeat(BW - 2) + "╯") });
@@ -363,6 +367,8 @@ function render() {
 	const state = bridgeState();
 	const out = [];
 	const regions = [];
+	const hov = ui.hover;
+	const hovering = (row, x1, x2) => !!hov && hov.y === row && hov.x >= x1 && hov.x <= x2;
 
 	// Header: name + version, then the view tabs.
 	const title = MARGIN + col("orange", "◆ ") + bold("PixelForge Uploader");
@@ -372,8 +378,10 @@ function render() {
 	for (const t of TABS) {
 		let label = " " + t.label + (t.id === "agent" && state.approvals.length ? " (" + state.approvals.length + ")" : "") + " ";
 		const x1 = visibleLength(tabsLine) + 1;
-		tabsLine += (t.id === ui.tab ? paint(SGR.tab, label) : col("gray", label)) + " ";
-		regions.push({ row: out.length + 1, x1, x2: x1 + Array.from(label).length - 1, run: () => setTab(t.id) });
+		const x2 = x1 + Array.from(label).length - 1;
+		const look = t.id === ui.tab ? SGR.tab : hovering(out.length + 1, x1, x2) ? SGR.hover : SGR.gray;
+		tabsLine += paint(look, label) + " ";
+		regions.push({ row: out.length + 1, x1, x2, run: () => setTab(t.id) });
 	}
 	out.push(tabsLine);
 	out.push(MARGIN + col("gray", "─".repeat(W)));
@@ -386,8 +394,10 @@ function render() {
 	ui.focus[ui.tab] = focus;
 	const laid = modal ? null : layoutBlocks(blocks, W, focus);
 	const selected = modal ? modal.options[modal.focus] : laid.actions[focus];
-	const footer = [""];
-	if (selected && selected.hint) for (const l of wrap(selected.hint, W).slice(0, 2)) footer.push(MARGIN + col("gray", l));
+	// Two fixed hint lines, filled in after the body is laid out so the row
+	// under the mouse can explain itself (and the list never jumps when hints
+	// change length).
+	const footer = ["", "", ""];
 	if (ui.flash && ui.flash.until > Date.now()) footer.push(MARGIN + fit(KIND_COLOR[ui.flash.kind] ? col(KIND_COLOR[ui.flash.kind], ui.flash.text) : ui.flash.text, W));
 	const legend = modal
 		? (modal.options.length === 1 ? "↑↓ scroll · Enter close" : "↑↓ choose · Enter confirm") + (modal.closable && modal.options.length > 1 ? " · Esc close" : "")
@@ -402,7 +412,13 @@ function render() {
 			const prefix = MARGIN + " ".repeat(box.indent);
 			if (l.option !== undefined) {
 				const i = l.option;
-				regions.push({ row: out.length + 1, x1: prefix.length + 1, x2: prefix.length + Math.min(W, 78), run: () => chooseModal(i) });
+				const x1 = prefix.length + 1;
+				const x2 = prefix.length + Math.min(W, 78);
+				regions.push({ row: out.length + 1, x1, x2, hint: modal.options[i].hint, run: () => chooseModal(i) });
+				if (l.hoverText && hovering(out.length + 1, x1, x2)) {
+					out.push(prefix + l.hoverText);
+					continue;
+				}
 			}
 			out.push(prefix + l.text);
 		}
@@ -423,11 +439,20 @@ function render() {
 		for (const l of visible) {
 			if (l.action !== undefined) {
 				const index = l.action;
-				regions.push({ row: out.length + 1, x1: 1, x2: cols, run: () => { ui.focus[ui.tab] = index; activateSelected(); } });
+				const b = laid.actions[index];
+				regions.push({ row: out.length + 1, x1: 1, x2: cols, hint: b.hint, run: () => { ui.focus[ui.tab] = index; activateSelected(); } });
+				if (index !== focus && hovering(out.length + 1, 1, cols)) {
+					out.push(MARGIN + actionRow(b, W, false, true));
+					continue;
+				}
 			}
 			out.push(MARGIN + l.text);
 		}
 	}
+	// Pointing at a row explains it before you click; otherwise the selection.
+	const pointed = hov && regions.find((r) => hovering(r.row, r.x1, r.x2));
+	const hint = (pointed && pointed.hint) || (selected && selected.hint);
+	if (hint) wrap(hint, W).slice(0, 2).forEach((l, i) => { footer[1 + i] = MARGIN + col("gray", l); });
 	while (out.length < rows - footer.length) out.push("");
 	for (const l of footer) out.push(l);
 
@@ -515,14 +540,16 @@ function resetPermissions() {
 
 function toggleMouse() {
 	ui.mouse = !ui.mouse;
+	ui.hover = null;
 	setMouse(ui.mouse);
 	runtime.updateConfig({ tui: Object.assign({}, (runtime.cfg && runtime.cfg.tui) || {}, { mouse: ui.mouse }) });
 	flash(ui.mouse ? "Mouse clicks are on." : "Mouse clicks are off: drag to select text.", "ok");
 }
 
 function setMouse(on) {
-	// 1000 = button presses, 1006 = SGR coordinates (no 223-column limit).
-	process.stdout.write(on ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1000l\x1b[?1006l");
+	// 1003 = presses plus every move (for hover), 1006 = SGR coordinates (no
+	// 223-column limit). Terminals without 1003 just skip the hover.
+	process.stdout.write(on ? "\x1b[?1003h\x1b[?1006h" : "\x1b[?1003l\x1b[?1000l\x1b[?1006l");
 }
 
 async function openSaveFolder() {
@@ -600,6 +627,7 @@ async function lineSession(title, fn) {
 		try { process.stdin.setRawMode(true); } catch (_) {}
 		process.stdin.resume();
 		if (ui.mouse) setMouse(true);
+		ui.hover = null;
 		ui.mode = "menu";
 		process.stdout.write("\x1b[2J");
 		scheduleRender();
@@ -678,7 +706,8 @@ const KEYS = [
 ];
 
 function onMouse(button, x, y, release) {
-	if (release || button & 32) return; // presses only, no drags
+	if (button & 32) return onHover(x, y);
+	if (release) return;
 	if (button === 64) return moveSelection(-1); // wheel
 	if (button === 65) return moveSelection(1);
 	if ((button & 3) !== 0) return; // left button only
@@ -686,9 +715,26 @@ function onMouse(button, x, y, release) {
 	if (hit) hit.run();
 }
 
+// Repaint only when the pointer crosses onto a different row/button, not on
+// every cell it moves through.
+function onHover(x, y) {
+	if (ui.mode !== "menu") return;
+	const hit = ui.regions.find((r) => r.row === y && x >= r.x1 && x <= r.x2);
+	const key = hit ? hit.row + ":" + hit.x1 : null;
+	const was = ui.hover ? ui.hover.key : null;
+	ui.hover = { x, y, key };
+	if (key !== was) scheduleRender();
+}
+
 function onData(data) {
 	if (ui.mode === "prompt") return;
 	let s = String(data);
+	// Typing takes over from the mouse: drop the hover so its bar and hint
+	// don't sit on top of the keyboard selection.
+	if (ui.hover && !s.startsWith("\x1b[<")) {
+		ui.hover = null;
+		scheduleRender();
+	}
 	while (s.length) {
 		let consumed = 0;
 		for (const [re, handler] of KEYS) {

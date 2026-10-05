@@ -12,6 +12,9 @@ const SGR = {
 	// The selection bar: dark text on the accent color, unmistakably "this one".
 	focus: "\x1b[48;5;214m\x1b[38;5;16m",
 	tab: "\x1b[48;5;238m\x1b[97m\x1b[1m",
+	// Under the mouse: a quiet bar with its own text color, so it reads on
+	// light and dark terminals and never competes with the focus bar.
+	hover: "\x1b[48;5;237m\x1b[97m",
 };
 
 const paint = (codes, s) => (useColor && codes ? codes + s + SGR.reset : String(s));
