@@ -154,6 +154,10 @@ const TOOLS = [
 	{
 		id: "claude",
 		name: "Claude Code",
+		changes: [
+			"Adds the pixelforge MCP server for all your projects (claude mcp add --scope user).",
+			"Adds the icon skill to ~/.claude/skills/" + SKILL_NAME + ".",
+		],
 		status(home, run) {
 			const dir = path.join(home, ".claude");
 			const config = readJson(path.join(home, ".claude.json"));
@@ -181,6 +185,10 @@ const TOOLS = [
 	{
 		id: "cursor",
 		name: "Cursor",
+		changes: [
+			"Adds a pixelforge entry to ~/.cursor/mcp.json (your other servers stay).",
+			"Adds the icon skill to ~/.cursor/skills/" + SKILL_NAME + ".",
+		],
 		status(home) {
 			const dir = path.join(home, ".cursor");
 			const config = readJson(path.join(dir, "mcp.json"));
@@ -210,6 +218,10 @@ const TOOLS = [
 	{
 		id: "codex",
 		name: "Codex",
+		changes: [
+			"Adds the pixelforge MCP server (codex mcp add, or a new table in ~/.codex/config.toml).",
+			"Adds the icon skill to ~/.codex/skills/" + SKILL_NAME + " and turns on skills in config.toml.",
+		],
 		status(home, run) {
 			const dir = path.join(home, ".codex");
 			let toml = "";

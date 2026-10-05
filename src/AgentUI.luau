@@ -297,7 +297,7 @@ function AgentUI.create(deps)
 		local c = setup.content
 		label("1. Start the PixelForge Uploader on this computer (it needs Node.js):", c, { size = 12 }).LayoutOrder = 1
 		commandRow(deps.runCommand, c, 2)
-		label("2. Connect your AI tool. Run this once in a terminal, pick Claude Code, Cursor or Codex from the list, and follow the next steps it prints (or use the Agent tab in the Uploader window):", c, { size = 12 }).LayoutOrder = 3
+		label("2. Connect your AI tool. Run this once in a terminal, pick Claude Code, Cursor or Codex from the list, and follow the next steps it prints (or the AI agents view in the Uploader window):", c, { size = 12 }).LayoutOrder = 3
 		commandRow(deps.runCommand .. " setup", c, 4)
 		label("Another MCP tool? \"" .. deps.runCommand .. " setup --print\" shows the settings to add by hand.", c, { size = 12, role = "subText" }).LayoutOrder = 6
 		label("3. Turn on \"Let AI agents use PixelForge\" above, then ask your agent, for example: \"Make shop icons for every pet in ReplicatedStorage/Pets, check them, and upload them.\"", c, { size = 12 }).LayoutOrder = 7

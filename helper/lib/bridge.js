@@ -418,7 +418,7 @@ function createBridge(opts) {
 		const mode = permissions.resolve(runtime.agentPermissions(), job.categories, grants);
 		if (mode === "block") {
 			const names = job.categories.map(permissions.label).join(" + ");
-			finish(job, { ok: false, job: job.id, error: "The user has blocked agents from \"" + names + "\". They can change this in the PixelForge Agent panel in Studio or the Uploader's Agent tab." });
+			finish(job, { ok: false, job: job.id, error: "The user has blocked agents from \"" + names + "\". They can change this in the PixelForge Agent panel in Studio or the AI agents view in the Uploader window." });
 			return job.response;
 		}
 		if (!sessionAlive()) {

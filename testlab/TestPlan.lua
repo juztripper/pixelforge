@@ -115,7 +115,7 @@ AI AGENTS  (Uploader 2.7+; AI tools set up with
   [ ] setup lists Claude Code / Cursor / Codex with found status; pick one
       number: ONLY that tool changes, its next steps print, and following them
       shows "pixelforge" connected in the tool. Running it again says already
-      connected. The Uploader's Agent tab buttons do the same per tool.
+      connected. The Uploader window's AI agents view does the same per tool.
   [ ] Toolbar > Agent: the dock opens; turn on "Let AI agents use PixelForge"
       with the Uploader closed: pill "Uploader not running"; start it: the
       pill turns "Connected" and the dashboard's Studio line goes green.
@@ -130,12 +130,14 @@ AI AGENTS  (Uploader 2.7+; AI tools set up with
       the agent reports it and does not retry. Allow this session: the next
       upload goes straight through.
   [ ] Block "Save PNGs" in the dock: the agent's save fails with the block
-      message; the dashboard's Agent tab shows Block too.
+      message; the Uploader window's AI agents view shows Block too.
   [ ] Second Studio window with agents on: "Busy in another Studio".
   [ ] Agent preview_ui on the StarterGui shop grid: icons fill the slots;
       turning agent access off restores the original images.
-  [ ] Uploader dashboard: Tab / ← → switch views, every button works by click
-      and by key, q restores the terminal.
+  [ ] Uploader window: ←→/Tab switch views; ↑↓ + Enter and clicking a row both
+      work; nothing is cut off in a small window (rows wrap, the list scrolls,
+      "more" markers show); an agent's upload request pops a box (Allow once /
+      session / Deny); q restores the terminal.
 
 REGRESSION SWEEP
   [ ] Whole view capture  [ ] 4K capture  [ ] Workflow batch (variants)

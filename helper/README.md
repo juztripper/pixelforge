@@ -98,19 +98,22 @@ this once.
 
 ## The dashboard
 
-In a terminal it shows a small app with three views. Switch with **Tab** or
-the arrow keys; every button works with a **click** or with the key shown on
-it (turn clicking off in Settings if you prefer selecting text with a plain
-drag). `q` quits and leaves your terminal as it was.
+In a terminal it shows a small app with three views: **Home**, **AI agents**
+and **Settings**. Switch with ←→ or Tab (or click the view's name). In each
+view, ↑↓ moves the highlighted bar and **Enter** picks it, or just click a
+row. When something needs a choice (an agent asking to upload, a permission,
+setting up an AI tool) a box opens with the options listed. The line at the
+bottom explains whatever is highlighted. `q` quits and leaves your terminal as
+it was.
 
-- **Home**: whether it's running, where icons upload and save, this session's
-  counts, whether Studio is connected, what an AI agent is doing, Batch Export
-  progress, and recent activity. `o` opens the save folder; `t` tests your key.
-- **Agent**: connected AI tools, what agents may do (below), a set-up button
-  for each AI tool (with the next steps right below it), and the agent's
-  recent actions.
-- **Settings**: change your API key, creator (account or group), and save
-  folder (opens a folder picker), test the key, open the save folder.
+- **Home**: whether it's running, where icons upload and save, whether Studio
+  is connected, what an AI agent is doing, Batch Export progress, and recent
+  activity.
+- **AI agents**: connected tools, what agents may do (below), and one row per
+  AI tool to connect it (you see exactly what changes before confirming).
+- **Settings**: your API key, creator (account or group), save folder (opens
+  a folder picker), a key test, and whether mouse clicks are on (turn them off
+  to select text with a plain drag).
 
 Every upload in the activity list shows how long Roblox took (for example
 `Uploaded Sword · 2.1s`), and the Session line shows the average. If those
@@ -134,7 +137,7 @@ wire the image ids into your game.
    of the ones you want. For each, it adds PixelForge's MCP server and its
    icon-making skill (your other servers and settings are kept; running it
    again changes nothing), then prints exactly what to do next in that tool.
-   The Uploader's Agent tab has the same per-tool buttons.
+   The Uploader window's AI agents view does the same, one tool at a time.
 
    | Tool | Then, in the tool |
    | --- | --- |
