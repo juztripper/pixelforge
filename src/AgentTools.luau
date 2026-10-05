@@ -237,6 +237,11 @@ local function coerce(spec, value: any): any
 	local kind = spec.kind
 	if kind == "num" then
 		if type(value) ~= "number" or value ~= value or math.abs(value) > 1e7 then return nil end
+		if spec.wrap then
+			-- Angles wrap instead of clamping: 215 means -145, not 180.
+			local wrapped = (value + 180) % 360 - 180
+			return if wrapped == -180 and value > 0 then 180 else wrapped
+		end
 		return if spec.min then math.clamp(value, spec.min, spec.max) else value
 	elseif kind == "bool" then
 		return if type(value) == "boolean" then value else nil
@@ -304,9 +309,9 @@ function AgentTools.create(deps)
 		framingMode = { kind = "enum", options = { "Auto", "Manual" } },
 		fitPadding = { kind = "num", min = 0, max = 20 },
 		fov = { kind = "num", min = R.fovMin, max = R.fovMax },
-		orbitYaw = { kind = "num", min = R.yawMin, max = R.yawMax },
+		orbitYaw = { kind = "num", min = R.yawMin, max = R.yawMax, wrap = true },
 		orbitPitch = { kind = "num", min = R.pitchMin, max = R.pitchMax },
-		orbitRoll = { kind = "num", min = R.rollMin, max = R.rollMax },
+		orbitRoll = { kind = "num", min = R.rollMin, max = R.rollMax, wrap = true },
 		orbitDistance = { kind = "num", min = R.distMin, max = R.distMax },
 		panX = { kind = "num", min = R.panMin, max = R.panMax },
 		panY = { kind = "num", min = R.panMin, max = R.panMax },

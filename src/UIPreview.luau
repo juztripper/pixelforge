@@ -16,13 +16,18 @@
 --     over, Batch close and plugin unload,
 --   * recover() runs at load and restores any element still carrying the
 --     attribute, so even a crash or a save mid-preview self-heals on reopen.
--- Nothing is created, uploaded, or written outside these two properties.
+-- A hidden container (a shop frame that opens in game, a disabled ScreenGui)
+-- is switched on for the preview the same way: marker first, switched back
+-- off by stop() and recover().
+-- Nothing is created, uploaded, or written outside these properties.
 
 local Selection = game:GetService("Selection")
 
 local UIPreview = {}
 
 local ATTRIBUTE = "PixelForgePreviewOriginal"
+-- On a container we made visible: which property to switch back off.
+local SHOWN_ATTRIBUTE = "PixelForgePreviewShown"
 
 local function isImageElement(inst: Instance): boolean
 	return inst:IsA("ImageLabel") or inst:IsA("ImageButton")
@@ -39,6 +44,17 @@ local function restoreElement(element: Instance)
 	end)
 end
 
+-- Switch a container we revealed back off and drop our marker.
+local function unreveal(node: Instance)
+	pcall(function()
+		local property = node:GetAttribute(SHOWN_ATTRIBUTE)
+		if property == "Visible" or property == "Enabled" then
+			(node :: any)[property] = false
+		end
+		node:SetAttribute(SHOWN_ATTRIBUTE, nil)
+	end)
+end
+
 -- Every place a borrowed element can live (StarterGui templates, Workspace
 -- SurfaceGuis, storage templates). A full sweep only runs at plugin load.
 local function recoverAll()
@@ -48,6 +64,9 @@ local function recoverAll()
 			for _, d in service:GetDescendants() do
 				if isImageElement(d) and d:GetAttribute(ATTRIBUTE) ~= nil then
 					restoreElement(d)
+				end
+				if d:GetAttribute(SHOWN_ATTRIBUTE) ~= nil then
+					unreveal(d)
 				end
 			end
 		end
@@ -73,9 +92,34 @@ local function visibilityProblem(element: GuiObject): string?
 	return nil
 end
 
+-- Make every hidden ancestor of an element visible up to its ScreenGui (or
+-- SurfaceGui), recording each one in `revealed` for stop().
+local function reveal(element: Instance, revealed: { Instance })
+	local node: Instance? = element
+	while node do
+		local property = nil
+		if node:IsA("LayerCollector") then
+			if not (node :: any).Enabled then property = "Enabled" end
+		elseif node:IsA("GuiObject") and not (node :: any).Visible then
+			property = "Visible"
+		end
+		if property and node:GetAttribute(SHOWN_ATTRIBUTE) == nil then
+			local target = node
+			local ok = pcall(function()
+				target:SetAttribute(SHOWN_ATTRIBUTE, property);
+				(target :: any)[property] = true
+			end)
+			if ok then table.insert(revealed, target) end
+		end
+		if node:IsA("LayerCollector") then break end
+		node = node.Parent
+	end
+end
+
 function UIPreview.create()
 	local api = {}
 	local targets: { GuiObject } = {}
+	local revealed: { Instance } = {}
 	local connections: { RBXScriptConnection } = {}
 	local listeners = {}
 
@@ -104,6 +148,10 @@ function UIPreview.create()
 			restoreElement(element)
 		end
 		table.clear(targets)
+		for _, node in revealed do
+			unreveal(node)
+		end
+		table.clear(revealed)
 		notify()
 	end
 
@@ -183,6 +231,9 @@ function UIPreview.create()
 					end
 				end))
 			end
+		end
+		for _, element in targets do
+			reveal(element, revealed)
 		end
 		notify()
 		local problem = visibilityProblem(targets[1])
