@@ -22,7 +22,7 @@ Changelog.ENTRIES = {
 		changes = {
 			"AI agents can use PixelForge: Claude Code, Cursor, Codex or any MCP tool can find your models, compare camera angles and effects on contact sheets, capture a whole consistent set, fix the weak icons, save or upload them, and hand you the image ids to wire into your game. Open the new Agent button on the PixelForge toolbar to turn it on and to see what the agent is doing.",
 			"You stay in control: choose per action whether agents may do it, must ask first, or are blocked (uploads and preset changes ask by default). Approve in the Agent panel or the Uploader window, once or for the whole session, and stop agent work any time. Agents capture temporary copies, so your models are never moved or edited.",
-			"Connect your AI tools with one command: npx @rippersgames/pixelforge-uploader setup finds Claude Code, Cursor and Codex on your computer and adds PixelForge's tools and its icon-making skill to each.",
+			"Connect your AI tool in one step: run npx @rippersgames/pixelforge-uploader setup, pick Claude Code, Cursor or Codex, and follow the short next steps it prints (or use the Agent tab in the Uploader window). Other MCP tools: setup --print shows what to add by hand.",
 			"The Uploader got a new look: Home, Agent and Settings views with buttons you can click, live agent approvals and activity, and agent permissions. Update it with npx @rippersgames/pixelforge-uploader@latest.",
 		},
 	},

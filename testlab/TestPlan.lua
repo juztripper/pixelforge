@@ -112,9 +112,10 @@ POSING  (any R15 rig with Animation objects inside, e.g. the demo Avatar
 
 AI AGENTS  (Uploader 2.7+; AI tools set up with
            npx @rippersgames/pixelforge-uploader setup)
-  [ ] setup with Claude Code, Cursor and Codex installed: all three report
-      "PixelForge tools added"; running it again says "already set up"; each
-      tool lists the pixelforge MCP server and the pixelforge-icons skill.
+  [ ] setup lists Claude Code / Cursor / Codex with found status; pick one
+      number: ONLY that tool changes, its next steps print, and following them
+      shows "pixelforge" connected in the tool. Running it again says already
+      connected. The Uploader's Agent tab buttons do the same per tool.
   [ ] Toolbar > Agent: the dock opens; turn on "Let AI agents use PixelForge"
       with the Uploader closed: pill "Uploader not running"; start it: the
       pill turns "Connected" and the dashboard's Studio line goes green.

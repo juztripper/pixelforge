@@ -106,8 +106,9 @@ drag). `q` quits and leaves your terminal as it was.
 - **Home**: whether it's running, where icons upload and save, this session's
   counts, whether Studio is connected, what an AI agent is doing, Batch Export
   progress, and recent activity. `o` opens the save folder; `t` tests your key.
-- **Agent**: connected AI tools, what agents may do (below), a one-click
-  install for Claude Code, and the agent's recent actions.
+- **Agent**: connected AI tools, what agents may do (below), a set-up button
+  for each AI tool (with the next steps right below it), and the agent's
+  recent actions.
 - **Settings**: change your API key, creator (account or group), and save
   folder (opens a folder picker), test the key, open the save folder.
 
@@ -128,12 +129,22 @@ sheets, capture a consistent set, fix the weak icons, save or upload them, and
 wire the image ids into your game.
 
 1. **Connect your AI tool** (once):
-   `npx @rippersgames/pixelforge-uploader setup` finds **Claude Code, Cursor and
-   Codex** on your computer and adds PixelForge's MCP server and its
-   icon-making skill to each (other servers and settings are kept; running it
-   again changes nothing). Restart those tools. `setup cursor` (or `claude`,
-   `codex`) sets up just one. Another MCP tool? `setup --print` shows the
-   settings to add by hand, and `skill` prints the playbook.
+   Run `npx @rippersgames/pixelforge-uploader setup`. It lists **Claude Code,
+   Cursor and Codex** (and whether each is on your computer); type the numbers
+   of the ones you want. For each, it adds PixelForge's MCP server and its
+   icon-making skill (your other servers and settings are kept; running it
+   again changes nothing), then prints exactly what to do next in that tool.
+   The Uploader's Agent tab has the same per-tool buttons.
+
+   | Tool | Then, in the tool |
+   | --- | --- |
+   | Claude Code | Restart it, type `/mcp`: `pixelforge` should say connected. |
+   | Cursor | Restart it, open Settings > Tools & MCP: `pixelforge` should have a green dot (switch it on if not). Use the Agent chat. |
+   | Codex | Restart it (reload the window in the IDE extension), type `/mcp`: `pixelforge` should be listed. |
+
+   Scripts can name the tools: `setup claude cursor`. Another MCP tool, or
+   prefer doing it yourself? `setup --print` (or `setup --print cursor`) shows
+   every step by hand, and `skill` prints the playbook.
 2. **In Roblox Studio:** click **Agent** on the PixelForge toolbar and turn on
    *Let AI agents use PixelForge*.
 3. Ask, for example: *"Make shop icons for every pet in ReplicatedStorage/Pets,

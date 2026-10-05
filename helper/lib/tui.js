@@ -207,9 +207,9 @@ function viewHome(s, W, state) {
 function viewAgent(s, W, state) {
 	s.blank();
 	s.row(field("Studio", studioLine(state)));
-	const clients = (state.clients || []).slice().sort((a, b) => b.lastSeen - a.lastSeen);
-	s.row(field("Agents", clients.length
-		? clients.slice(0, 3).map((c) => col("orange", c.name) + col("gray", " · " + c.calls + " calls · " + ago(c.lastSeen))).join(col("gray", "   "))
+	const agents = (state.clients || []).slice().sort((a, b) => b.lastSeen - a.lastSeen);
+	s.row(field("Agents", agents.length
+		? agents.slice(0, 3).map((c) => col("orange", c.name) + col("gray", " · " + c.calls + " calls · " + ago(c.lastSeen))).join(col("gray", "   "))
 		: col("gray", "none yet (connect one below)")));
 	s.blank();
 	s.row("  " + bold("What can agents do?") + col("gray", "   click a choice or press its number to cycle"));
@@ -233,10 +233,17 @@ function viewAgent(s, W, state) {
 	s.row("  ", { key: "r", label: "Reset to recommended", run: resetPermissions }, " ",
 		{ key: "x", label: "Stop agent work", run: () => runtime.bridge && runtime.bridge.stopAll("terminal") });
 	s.blank();
-	s.row("  " + bold("Connect an AI tool"));
-	s.row("   ", { key: "i", label: "Set up Claude Code, Cursor and Codex", kind: "primary", run: installTools },
-		col("gray", "  every one found here"));
-	s.row("   " + col("gray", "Same as " + C.RUN_COMMAND + " setup. Then ask: \"Make shop icons for my pets\""));
+	s.row("  " + bold("Connect an AI tool") + col("gray", "   pick one; it adds PixelForge's tools and icon skill"));
+	if (!ui.toolStatus) ui.toolStatus = clients.statusAll({ run: NO_CLI });
+	for (const t of ui.toolStatus) {
+		const note = t.configured ? col("green", "● connected") : t.found ? col("gray", "found on this computer") : col("gray", "not found");
+		s.row("   ", { key: TOOL_KEYS[t.id], label: pad((t.configured ? "Redo " : "Set up ") + t.name, 18), kind: t.configured ? "button" : "primary", run: () => setupTool(t.id) }, "  " + note);
+	}
+	s.row("   " + col("gray", "Another MCP tool? " + C.RUN_COMMAND + " setup --print"));
+	for (const raw of ui.setupNotes || []) {
+		const line = truncate(raw, W - 4);
+		s.row("   " + (line.startsWith("✗") ? col("red", line) : line.startsWith("✓") ? col("green", line) : line));
+	}
 	s.blank();
 	const act = (state.activity || []).slice(-5);
 	if (act.length) {
@@ -306,6 +313,10 @@ function scheduleRender() {
 // ---------- actions ----------
 
 function setTab(id) {
+	if (id !== ui.tab) {
+		ui.setupNotes = null;
+		ui.toolStatus = null; // re-check when the Agent tab opens again
+	}
 	ui.tab = id;
 	scheduleRender();
 }
@@ -353,15 +364,19 @@ async function testKey() {
 	flash(res.message, res.ok ? "ok" : "error");
 }
 
-function installTools() {
-	const results = clients.install();
+// Per-tool setup from the Agent tab. Status checks skip the tools' CLIs
+// (spawning one per repaint would stall the dashboard); installs use them.
+const TOOL_KEYS = { claude: "c", cursor: "u", codex: "d" };
+const NO_CLI = () => ({ error: new Error("skipped"), status: null });
+
+function setupTool(id) {
+	const results = clients.install([id]);
 	const text = clients.describe(results);
-	for (const line of text.split("\n")) runtime.log(line, line.startsWith("✗") ? "error" : line.startsWith("✓") ? "ok" : "info");
-	if (!results.length) return flash("No Claude Code, Cursor or Codex found. See " + C.RUN_COMMAND + " setup --print", "warn");
-	const failed = results.filter((r) => r.error || r.mcp === "manual");
-	flash(failed.length
-		? "Set up " + (results.length - failed.length) + " of " + results.length + ". Details in Recent on Home."
-		: "✓ Set up " + results.map((r) => r.tool).join(", ") + ". Restart them, then ask for icons.", failed.length ? "warn" : "ok");
+	ui.setupNotes = text.split("\n");
+	ui.toolStatus = null;
+	for (const line of ui.setupNotes) if (/^[✓✗]/.test(line)) runtime.log(line, line.startsWith("✗") ? "error" : "ok");
+	const r = results[0];
+	flash(r && !r.error && r.mcp !== "manual" ? "✓ " + r.tool + " is set up. Follow the next steps below." : "Almost: see the steps below.", r && !r.error ? "ok" : "warn");
 }
 
 // ---------- line prompts (API key, creator, typed folder) ----------

@@ -3,9 +3,9 @@
 // users have always run); the rest serve AI agents and scripts:
 //   serve            run without the dashboard (background / CI)
 //   mcp              MCP server over stdio (what AI tools launch)
-//   setup [tool]     connect Claude Code, Cursor and Codex (every one found,
-//                    or just `claude` | `cursor` | `codex`; `--print` = by hand)
-//   skill [--cursor] print the agent playbook (for AGENTS.md / Cursor rules)
+//   setup [tools]    connect AI tools: asks which (Claude Code, Cursor, Codex),
+//                    or `setup claude cursor`; `--print [tool]` = by-hand steps
+//   skill            print the agent playbook (--file: as SKILL.md, --cursor: rule)
 //   tools [name]     list the agent tools, or show one in full
 //   call <tool> [json|@file]   call a tool; images are written as PNG files
 //   status | wait <job>        shortcuts for `call status` / `call wait`
@@ -28,10 +28,11 @@ Usage: ${C.RUN_COMMAND} [command]
   serve               Run without the dashboard (logs only)
   reconfigure         Re-run the Roblox upload setup
   mcp                 MCP server for AI tools (they launch this themselves)
-  setup [tool]        Connect your AI tools: Claude Code, Cursor and Codex
-                      (all found on this computer, or claude | cursor | codex;
-                      --print shows the settings to add by hand)
-  skill [--cursor]    Print the agent playbook for AGENTS.md / Cursor rules
+  setup [tools]       Connect your AI tools. Asks which ones, or name them:
+                      setup claude | cursor | codex (several are fine).
+                      setup --print [tool] shows by-hand steps for any tool.
+  skill               Print the agent playbook (for AGENTS.md); --file gives
+                      the SKILL.md file, --cursor a Cursor rule
   tools [name]        List the agent tools, or describe one
   call <tool> [args]  Call a tool; args = JSON or @file.json
                       (--out <dir> for images, --client <name>)
@@ -107,6 +108,64 @@ function describeTool(name) {
 	return t.name + " — " + t.title + "\n\n" + t.description + "\n\nArguments (JSON schema):\n" + JSON.stringify(t.inputSchema, null, 2);
 }
 
+// `setup`: the user picks the tools. Names on the command line, or a
+// numbered list when run in a terminal; nothing is ever set up unasked.
+async function setupCommand(args) {
+	if (args[0] === "--print") {
+		if (args[1] && !clients.byId(args[1])) {
+			console.error("Unknown tool: " + args[1] + " (claude, cursor, codex or other).");
+			return 2;
+		}
+		console.log(clients.manualText(args[1]));
+		return 0;
+	}
+	let ids = args;
+	const unknown = ids.filter((id) => !clients.byId(id));
+	if (unknown.length) {
+		console.error("Unknown tool: " + unknown.join(", ") + " (claude, cursor, codex or other).");
+		return 2;
+	}
+	if (!ids.length) {
+		const status = clients.statusAll();
+		const choices = status.concat([{ id: "other", name: "Another MCP tool", other: true }]);
+		console.log("Connect PixelForge to your AI tools.\n");
+		choices.forEach((c, i) => {
+			const note = c.other ? "show the steps to do it by hand"
+				: c.configured ? "found, already connected" : c.found ? "found" : "not found on this computer";
+			console.log("  " + (i + 1) + "  " + c.name.padEnd(18) + note);
+		});
+		console.log("");
+		if (!process.stdin.isTTY) {
+			console.log("Run it in a terminal to choose, or name the tools: " + C.RUN_COMMAND + " setup claude cursor");
+			return 0;
+		}
+		const answer = await ask("Which ones? Type their numbers (for example 1 2), or press Enter to cancel: ");
+		ids = [];
+		for (const token of answer.split(/[\s,]+/).filter(Boolean)) {
+			const choice = choices[Number(token) - 1];
+			if (!choice) {
+				console.error("\"" + token + "\" isn't on the list. Nothing was changed.");
+				return 2;
+			}
+			if (!ids.includes(choice.id)) ids.push(choice.id);
+		}
+		if (!ids.length) {
+			console.log("Cancelled. Nothing was changed.");
+			return 0;
+		}
+		console.log("");
+	}
+	const results = clients.install(ids.filter((id) => id !== "other"));
+	if (results.length) console.log(clients.describe(results));
+	if (ids.includes("other")) console.log((results.length ? "\n" : "") + clients.manualText("other"));
+	return results.some((r) => r.error) ? 1 : 0;
+}
+
+function ask(question) {
+	const rl = require("readline").createInterface({ input: process.stdin, output: process.stdout });
+	return new Promise((resolve) => rl.question(question, (a) => { rl.close(); resolve(a.trim()); }));
+}
+
 async function main(argv) {
 	const cmd = argv[0];
 	switch (cmd) {
@@ -129,21 +188,10 @@ async function main(argv) {
 		}
 		case "mcp":
 			return require("./mcp").run();
-		case "setup": {
-			if (argv[1] === "--print") {
-				console.log(clients.setupText());
-				return 0;
-			}
-			if (argv[1] && !clients.TOOLS.some((t) => t.id === argv[1])) {
-				console.error("Unknown tool: " + argv[1] + " (use claude, cursor or codex, or --print).");
-				return 2;
-			}
-			const results = clients.install(argv[1]);
-			console.log(clients.describe(results));
-			return results.some((r) => r.error) ? 1 : 0;
-		}
+		case "setup":
+			return setupCommand(argv.slice(1));
 		case "skill":
-			process.stdout.write(clients.skillText(argv[1] === "--cursor" ? "cursor" : "plain"));
+			process.stdout.write(clients.skillText(argv[1] === "--cursor" ? "cursor" : argv[1] === "--file" ? "skill" : "plain"));
 			return 0;
 		case "tools":
 			console.log(argv[1] ? describeTool(argv[1]) : tools.TOOLS.map((t) => t.name.padEnd(12) + t.title).join("\n"));

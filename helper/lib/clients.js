@@ -4,10 +4,12 @@
 // The playbook agents follow ships in this package (skill/SKILL.md) because
 // it must reach buyers without repository access.
 //
-// `setup` installs for every tool it detects (Claude Code, Cursor, Codex):
-// the skill goes to the tool's personal skills folder and the MCP server is
-// registered through the tool's own CLI when it has one, else by a careful
-// edit of its config file (existing entries and other servers are kept).
+// The user always picks which tools to connect (`setup` asks; `setup <tool>`
+// and the dashboard's per-tool buttons are explicit). For each tool the skill
+// goes to its personal skills folder and the MCP server is registered through
+// the tool's own CLI when it has one, else by a careful edit of its config
+// file (existing entries and other servers are kept). Every tool also carries
+// plain next steps and by-hand steps, printed after setup and by `--print`.
 
 const fs = require("fs");
 const os = require("os");
@@ -27,29 +29,6 @@ const CODEX_TOML = [
 	"args = [" + ARGS.map((a) => "\"" + a + "\"").join(", ") + "]",
 	"tool_timeout_sec = 120",
 ];
-
-// Manual instructions, for tools we can't detect and for `setup --print`.
-const MANUAL = [
-	{ name: "Claude Code", lines: ["claude mcp add --scope user " + SERVER + " -- " + MCP_LINE] },
-	{
-		name: "Cursor (~/.cursor/mcp.json)",
-		lines: ["{ \"mcpServers\": { \"" + SERVER + "\": { \"command\": \"" + CMD + "\", \"args\": " + JSON.stringify(ARGS).replace(/,/g, ", ") + " } } }"],
-	},
-	{ name: "Codex (~/.codex/config.toml)", lines: CODEX_TOML },
-	{ name: "Any other MCP client", lines: ["a stdio server named \"" + SERVER + "\" running: " + MCP_LINE] },
-];
-
-function setupText() {
-	const out = [];
-	for (const m of MANUAL) {
-		out.push(m.name);
-		for (const l of m.lines) out.push("    " + l);
-		out.push("");
-	}
-	out.push("The icon-making playbook: " + C.RUN_COMMAND + " skill (save it as <tool>/skills/" + SKILL_NAME + "/SKILL.md,");
-	out.push("or append it to AGENTS.md). Then in Roblox Studio: PixelForge toolbar > Agent > turn it on.");
-	return out.join("\n");
-}
 
 // The playbook: the SKILL.md file, plain Markdown for AGENTS.md, or a Cursor rule.
 function skillText(format) {
@@ -160,25 +139,56 @@ function editCodexConfig(file, { server, skillsFlag }) {
 	return mcp;
 }
 
-// ---------- per-tool installers ----------
-// Each returns { tool, skill?, mcp: "added" | "already" | "manual", error?, manual? }.
+// ---------- the tools ----------
+// status(home, run) -> { found, configured }; install(home, run) ->
+// { tool, skill, mcp: "added" | "already" | "manual", manual? }.
+
+const readJson = (file) => {
+	try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch (_) { return null; }
+};
+const hasSkill = (dir) => fs.existsSync(path.join(dir, "skills", SKILL_NAME, "SKILL.md"));
+const STUDIO_STEP = "In Roblox Studio: PixelForge toolbar > Agent > turn on \"Let AI agents use PixelForge\".";
+const ASK_STEP = "Ask, for example: \"Use PixelForge to make shop icons for every pet in ReplicatedStorage/Pets.\"";
 
 const TOOLS = [
 	{
 		id: "claude",
 		name: "Claude Code",
-		detect: (home, run) => fs.existsSync(path.join(home, ".claude")) || !!runCli("claude", ["--version"], run),
+		status(home, run) {
+			const dir = path.join(home, ".claude");
+			const config = readJson(path.join(home, ".claude.json"));
+			return {
+				found: fs.existsSync(dir) || !!runCli("claude", ["--version"], run),
+				configured: !!(config && config.mcpServers && config.mcpServers[SERVER]) && hasSkill(dir),
+			};
+		},
 		install(home, run) {
 			const out = { tool: this.name, skill: writeSkill(path.join(home, ".claude", "skills")) };
 			out.mcp = cliAdd("claude", ["mcp", "add", "--scope", "user", SERVER, "--", ...C.MCP_COMMAND], run) || "manual";
-			if (out.mcp === "manual") out.manual = MANUAL[0].lines[0];
+			if (out.mcp === "manual") out.manual = this.manual[1];
 			return out;
 		},
+		next: [
+			"Restart Claude Code (quit and run `claude` again).",
+			"Type /mcp: \"pixelforge\" should say connected. Claude uses the pixelforge-icons skill when you ask for icons.",
+		],
+		manual: [
+			"In a terminal, add the MCP server for all your projects:",
+			"claude mcp add --scope user " + SERVER + " -- " + MCP_LINE,
+			"Add the skill: save the output of `" + C.RUN_COMMAND + " skill --file` as ~/.claude/skills/" + SKILL_NAME + "/SKILL.md",
+		],
 	},
 	{
 		id: "cursor",
 		name: "Cursor",
-		detect: (home) => fs.existsSync(path.join(home, ".cursor")),
+		status(home) {
+			const dir = path.join(home, ".cursor");
+			const config = readJson(path.join(dir, "mcp.json"));
+			return {
+				found: fs.existsSync(dir),
+				configured: !!(config && config.mcpServers && config.mcpServers[SERVER]) && hasSkill(dir),
+			};
+		},
 		install(home) {
 			return {
 				tool: this.name,
@@ -186,11 +196,29 @@ const TOOLS = [
 				mcp: addToCursorConfig(path.join(home, ".cursor", "mcp.json")),
 			};
 		},
+		next: [
+			"Restart Cursor.",
+			"Open Cursor Settings > Tools & MCP (just MCP in older versions): \"pixelforge\" should be listed with a green dot; switch it on if it is off.",
+			"Use the Agent chat (not Ask): the pixelforge-icons skill loads when you ask for icons.",
+		],
+		manual: [
+			"Open ~/.cursor/mcp.json (Cursor Settings > Tools & MCP > New MCP server opens it) and add inside \"mcpServers\":",
+			"\"" + SERVER + "\": { \"command\": \"" + CMD + "\", \"args\": " + JSON.stringify(ARGS).replace(/,/g, ", ") + " }",
+			"Add the skill: save the output of `" + C.RUN_COMMAND + " skill --file` as ~/.cursor/skills/" + SKILL_NAME + "/SKILL.md",
+		],
 	},
 	{
 		id: "codex",
 		name: "Codex",
-		detect: (home, run) => fs.existsSync(path.join(home, ".codex")) || !!runCli("codex", ["--version"], run),
+		status(home, run) {
+			const dir = path.join(home, ".codex");
+			let toml = "";
+			try { toml = fs.readFileSync(path.join(dir, "config.toml"), "utf8"); } catch (_) {}
+			return {
+				found: fs.existsSync(dir) || !!runCli("codex", ["--version"], run),
+				configured: /^\s*\[mcp_servers\.pixelforge\]\s*$/m.test(toml) && hasSkill(dir),
+			};
+		},
 		install(home, run) {
 			const file = path.join(home, ".codex", "config.toml");
 			const out = { tool: this.name, skill: writeSkill(path.join(home, ".codex", "skills")) };
@@ -201,16 +229,43 @@ const TOOLS = [
 			if (!out.mcp) out.mcp = fallback;
 			return out;
 		},
+		next: [
+			"Restart Codex (quit and run `codex` again; in the IDE extension, reload the window).",
+			"Type /mcp: \"pixelforge\" should be listed. Skills are switched on in config.toml ([features] skills = true).",
+		],
+		manual: [
+			"Run `codex mcp add " + SERVER + " -- " + MCP_LINE + "`, or add to ~/.codex/config.toml:",
+			...CODEX_TOML,
+			"Add the skill: save the output of `" + C.RUN_COMMAND + " skill --file` as ~/.codex/skills/" + SKILL_NAME + "/SKILL.md, and add `skills = true` under [features].",
+		],
 	},
 ];
 
-// Install for one tool (by id) or for every tool found on this machine.
-// opts: { home, run } are test seams. Never throws.
-function install(only, opts) {
+// Any other MCP client: by-hand steps only.
+const OTHER = {
+	id: "other",
+	name: "Another MCP tool",
+	manual: [
+		"Add a stdio MCP server named \"" + SERVER + "\" with command \"" + CMD + "\" and arguments " + JSON.stringify(ARGS) + ".",
+		"Give your agent the playbook: `" + C.RUN_COMMAND + " skill` prints it (paste it into AGENTS.md or your tool's rules).",
+	],
+};
+
+const byId = (id) => TOOLS.find((t) => t.id === id) || (id === OTHER.id ? OTHER : null);
+
+// What the picker and dashboard show: [{ id, name, found, configured }].
+function statusAll(opts) {
 	opts = opts || {};
 	const home = opts.home || os.homedir();
-	const picked = TOOLS.filter((t) => (only ? t.id === only : t.detect(home, opts.run)));
-	return picked.map((t) => {
+	return TOOLS.map((t) => Object.assign({ id: t.id, name: t.name }, t.status(home, opts.run)));
+}
+
+// Install for the tools the user picked (ids). opts: { home, run } are test
+// seams. Never throws: failures come back as { tool, error }.
+function install(ids, opts) {
+	opts = opts || {};
+	const home = opts.home || os.homedir();
+	return ids.map(byId).filter((t) => t && t.install).map((t) => {
 		try {
 			return t.install(home, opts.run);
 		} catch (err) {
@@ -219,21 +274,44 @@ function install(only, opts) {
 	});
 }
 
+// After setup: what happened, then exactly what to do next in each tool.
 function describe(results) {
-	if (!results.length) {
-		return "No Claude Code, Cursor or Codex install was found on this computer. Set your tool up by hand:\n\n" + setupText();
-	}
 	const lines = [];
 	for (const r of results) {
+		const tool = TOOLS.find((t) => t.name === r.tool);
+		lines.push("");
 		if (r.error) {
 			lines.push("✗ " + r.tool + ": " + r.error);
+			lines.push("  Set it up by hand instead:");
+			for (const l of tool.manual) lines.push("    " + l);
 			continue;
 		}
-		const mcp = r.mcp === "added" ? "PixelForge tools added" : r.mcp === "already" ? "PixelForge tools were already set up" : "add the tools by hand: " + r.manual;
-		lines.push("✓ " + r.tool + ": " + mcp + "; icon skill in " + r.skill);
+		lines.push("✓ " + r.tool + (r.mcp === "already" ? ": PixelForge was already connected (skill refreshed)." : ": PixelForge tools added, icon skill installed."));
+		if (r.mcp === "manual") {
+			lines.push("  " + r.tool + "'s command line wasn't found, so add the tools by hand:");
+			lines.push("    " + r.manual);
+		}
+		lines.push("  Next:");
+		tool.next.concat([STUDIO_STEP, ASK_STEP]).forEach((l, i) => lines.push("    " + (i + 1) + ". " + l));
 	}
-	lines.push("Restart those tools, then in Roblox Studio: PixelForge toolbar > Agent > turn it on.");
+	return lines.join("\n").replace(/^\n/, "");
+}
+
+// By-hand steps for one tool or all of them (`setup --print [tool]`).
+function manualText(id) {
+	const list = id ? [byId(id)].filter(Boolean) : TOOLS.concat([OTHER]);
+	const lines = [];
+	for (const t of list) {
+		lines.push(t.name);
+		t.manual.forEach((l) => lines.push("    " + l));
+		if (t.next) {
+			lines.push("  Then:");
+			t.next.forEach((l) => lines.push("    " + l));
+		}
+		lines.push("");
+	}
+	lines.push(STUDIO_STEP);
 	return lines.join("\n");
 }
 
-module.exports = { TOOLS, MCP_LINE, setupText, skillText, install, describe, addToCursorConfig, editCodexConfig };
+module.exports = { TOOLS, OTHER, MCP_LINE, byId, statusAll, install, describe, manualText, skillText, addToCursorConfig, editCodexConfig };
