@@ -157,7 +157,7 @@ Your AI tool starts the Uploader by itself when it needs it (no window). If you
 also want the dashboard, start it first with the usual command.
 
 **What agents may do.** Each category is Allow, Ask or Block; change them in
-the Agent view here or in Studio's Agent panel (they stay in sync):
+the AI agents view here or in Studio's Agent panel (they stay in sync):
 
 | Category | Default | Covers |
 | --- | --- | --- |
