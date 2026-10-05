@@ -1440,8 +1440,13 @@ do
 	batchShared.workflows = { store = workflowStore, compile = compileWorkflow }
 	batchShared.isRunning = function() return handle.isRunning() end
 	batchShared.isOpen = function() return batchWidget.Enabled end
-	-- Agents need the viewport: an idle Batch dock steps aside (its review is kept).
+	-- Agents need the viewport: an idle Batch dock steps aside (its review is
+	-- kept) and comes back when the agent is done.
 	batchShared.close = function() batchWidget.Enabled = false end
+	batchShared.open = function()
+		batchUserReady = true
+		batchWidget.Enabled = true
+	end
 	notifyMassBusy = function()
 		if not batchWidget.Enabled then
 			batchUserReady = true
@@ -1552,6 +1557,25 @@ do
 
 	local capturing = false
 	agentBusy = function() return capturing end
+
+	-- Agents borrow Studio the way Batch does, and always hand it back as they
+	-- found it when the call ends: the user's own camera (type, position,
+	-- focus, FOV) and the capture session or Batch dock they had open.
+	local agentSnapshot = StudioSnapshot.create()
+	local held = nil -- { session, editing, batch } while borrowed
+	local function giveBack()
+		local h = held
+		held = nil
+		if not h then return end
+		pcall(agentSnapshot.restore)
+		if RunService:IsRunning() or hud.isActive() or batchShared.isOpen() then return end
+		if h.session then
+			setSessionActive(true)
+			if h.editing then editorCallbacks.openDock() end
+		elseif h.batch then
+			batchShared.open()
+		end
+	end
 
 	local function presetIndex(name)
 		for i, p in presets do
@@ -1670,15 +1694,26 @@ do
 				error("Batch Export is running in Studio. Wait for it to finish, then try again.", 0)
 			end
 			if hud.isBusy() then error("The user is capturing right now. Try again in a moment.", 0) end
-			if batchShared.isOpen() then
-				batchShared.close()
-				task.wait() -- let Batch leave its Adjust stage (deferred signals)
+			if not held then
+				held = {
+					session = hud.isActive() or state.captureSuspended == true,
+					editing = state.captureSuspended == true,
+					batch = batchShared.isOpen(),
+				}
+				if held.batch then
+					batchShared.close()
+					task.wait() -- let Batch leave its Adjust stage (deferred signals)
+				end
+				-- Closing the session hands the user's own camera back first, so
+				-- the snapshot below is their real Studio view.
+				if held.session then setSessionActive(false) end
+				agentSnapshot.take()
 			end
-			if hud.isActive() or state.captureSuspended then setSessionActive(false) end
 			capturing = true
 		end,
 		endCapture = function()
 			capturing = false
+			giveBack()
 		end,
 	})
 
@@ -1710,6 +1745,7 @@ do
 		else
 			bridge.stop()
 			tools.cleanup()
+			giveBack()
 			setStatus("AI agent access is off.")
 		end
 	end
@@ -1746,6 +1782,7 @@ do
 	plugin.Unloading:Connect(function()
 		pcall(bridge.stop)
 		pcall(tools.cleanup)
+		pcall(agentSnapshot.restore)
 	end)
 end
 

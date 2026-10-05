@@ -1831,8 +1831,12 @@ function AgentTools.create(deps)
 			if inst then table.insert(guis, inst) else table.insert(missing, tostring(path)) end
 		end
 		if #guis == 0 then fail("Give gui paths (ImageLabels or the frame holding them), e.g. \"StarterGui/Shop/Grid\".") end
+		-- Binding reads the selection; give the user's own selection back after.
+		local before = Selection:Get()
 		Selection:Set(guis)
-		local bound, warning = uiPreview.bindSelection()
+		local okBind, bound, warning = pcall(uiPreview.bindSelection)
+		pcall(function() Selection:Set(before) end)
+		if not okBind then fail(tostring(bound)) end
 		if bound == 0 then fail(warning or "No image elements found there.") end
 		releasePreview()
 		for _, shot in list do

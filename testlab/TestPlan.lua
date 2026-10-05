@@ -1,5 +1,5 @@
 --[[
-PIXELFORGE 2.5.0 · TEST LAB
+PIXELFORGE 2.7.0 · TEST LAB
 ===========================
 Every station in Workspace has a sign. The lighting is deliberately "hostile"
 (Future lighting + Bloom + SunRays + Atmosphere + ColorCorrection): it is what
@@ -8,9 +8,9 @@ clean everywhere.
 
 SETUP (once)
   [ ] Plugins > Manage Plugins: disable the Creator Store copy of PixelForge.
-  [ ] Start the Uploader from the repo (VS Code's Node):
-        $env:ELECTRON_RUN_AS_NODE=1; & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" helper\src.js
-  [ ] Click the PixelForge Capture button. "What's new in 2.5.0" should show once.
+  [ ] Start the Uploader from the repo: node helper/src.js
+        (Windows without Node: $env:ELECTRON_RUN_AS_NODE=1; & "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe" helper\src.js)
+  [ ] Click the PixelForge Capture button. "What's new" should show once.
 
 1 · BLOOM HALO  (1_WhiteBike_Bloom)
   [ ] Capture (Keep glow & bloom OFF, default): no white halo around the bike.
@@ -152,6 +152,11 @@ AI AGENTS  (Uploader 2.7+; AI tools set up with
       the Library), then the Library dock shows the folder; remove keeps the
       images on Roblox.
   [ ] Pivot: "orbit around the pet's head" (centerPart) rotates around it.
+  [ ] Hand-back: with your own Studio camera somewhere odd (and once with
+      the capture session open, once with Batch Export open), let the agent
+      capture: afterwards the camera is exactly where it was and moves
+      normally (not stuck Scriptable), same FOV; the session or Batch dock
+      is back as it was. Same after turning agent access off mid-run.
   [ ] Uploader window: ←→/Tab switch views; ↑↓ + Enter and clicking a row both
       work; nothing is cut off in a small window (rows wrap, the list scrolls,
       "more" markers show); an agent's upload request pops a box (Allow once /
