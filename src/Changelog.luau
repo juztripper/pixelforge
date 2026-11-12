@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.7.1"
+Changelog.VERSION = "2.7.2"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,13 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.7.2",
+		date = "2026-11-12",
+		changes = {
+			"Fixed big captures (like 1024 px) coming out with the sky behind the model instead of a transparent background on some PCs. Since Roblox's new Device Simulator, PixelForge's high-resolution mode stopped drawing the background on some Windows graphics setups; PixelForge now notices, captures at screen resolution instead, and tells you. For the sharpest icons, make the capture frame bigger on screen.",
+		},
+	},
 	{
 		version = "2.7.1",
 		date = "2026-10-06",

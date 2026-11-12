@@ -309,4 +309,46 @@ do
 	expect(channel(outlined, 4 * size + 4, 3), 60, "halo preserved beyond the stroke")
 end
 
+-- Matte sanity check: a working pair is not flagged; identical white/black
+-- frames over a sky that the clean plate also shows (the Device Simulator
+-- render failure) are flagged; a subject that fills the frame is never flagged.
+do
+	local size = 64
+	local function frames(leak: boolean, fill: boolean)
+		local n = size * size * 4
+		local white, black = buffer.create(n), buffer.create(n)
+		local graded, plate = buffer.create(n), buffer.create(n)
+		for y = 0, size - 1 do
+			for x = 0, size - 1 do
+				local o = (y * size + x) * 4
+				local inside = fill or (x >= 24 and x < 40 and y >= 24 and y < 40)
+				for c = 0, 2 do
+					local sky = if c == 2 then 220 else 160
+					if inside then
+						buffer.writeu8(white, o + c, 90)
+						buffer.writeu8(black, o + c, 90)
+						buffer.writeu8(graded, o + c, 90)
+						buffer.writeu8(plate, o + c, sky)
+					else
+						buffer.writeu8(white, o + c, if leak then sky else 255)
+						buffer.writeu8(black, o + c, if leak then sky else 0)
+						buffer.writeu8(graded, o + c, sky)
+						buffer.writeu8(plate, o + c, sky)
+					end
+				end
+			end
+		end
+		return white, black, graded, plate
+	end
+	local w, b, g, p = frames(false, false)
+	assert(not CaptureMath.matteBackgroundLeaked(w, b, g, p, size, size), "working matte must not be flagged")
+	w, b, g, p = frames(true, false)
+	assert(CaptureMath.matteBackgroundLeaked(w, b, g, p, size, size), "leaked sky must be flagged")
+	w, b, g, p = frames(true, true)
+	assert(not CaptureMath.matteBackgroundLeaked(w, b, g, p, size, size), "frame-filling subject must not be flagged")
+	-- Stale frames: all four passes identical (subject never hidden).
+	w, b, g, p = frames(true, false)
+	assert(CaptureMath.matteBackgroundLeaked(g, g, g, g, size, size), "stale identical frames must be flagged")
+end
+
 print("CaptureMath synthetic regressions passed")

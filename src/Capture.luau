@@ -801,6 +801,12 @@ local function beginHighResolutionSimulation(
 	return restore
 end
 
+-- Set once a high-resolution simulator capture leaks the background (see
+-- CaptureMath.matteBackgroundLeaked). Studio's renderer on that PC cannot be
+-- trusted at the borrowed resolution, so the rest of this Studio session
+-- captures at the native framebuffer (upscaled) instead of retrying each time.
+local simulatorUnreliable = false
+
 -- deps: state, CaptureMath, modelBoundingSphere,
 --       getSelectedModel, setStatus, captureButton, uploadButton,
 --       previewImage, overlayGui, editor,
@@ -851,7 +857,7 @@ function Capture.create(deps)
 	-- scale-free, so they map straight onto the screenshot even when the OS
 	-- display scale makes the EditableImage larger than Camera.ViewportSize.
 	-- Without cropRect the crop falls back to the centered aspect fit.
-	local function captureTarget(target: Instance, opts: any): (buffer?, string?)
+	local function captureOnce(target: Instance, opts: any, allowSimulator: boolean): (buffer?, string?, any?, boolean?)
 		-- Final backend guard: UI/preset/workflow ingress also sanitises these,
 		-- but headless callers must never allocate or silently relabel a buffer
 		-- outside the supported contract.
@@ -915,6 +921,8 @@ function Capture.create(deps)
 		local geomSnap: GeometrySnapshot? = nil
 		local subjectVisualSnap: GeometrySnapshot? = nil
 		local cropPlan: CropReadPlan? = nil
+		local usedSimulator = false
+		local matteLeaked = false
 
 		local setupOk, setupErr = pcall(function()
 			local hadOverlay = overlayGui.Enabled
@@ -952,8 +960,13 @@ function Capture.create(deps)
 				pushCleanup(function() restoreVFX(vfxSnap) end)
 			end
 
-			local simulatorRestore = beginHighResolutionSimulation(iconWidth, iconHeight, computeCrop)
-			if simulatorRestore then pushCleanup(simulatorRestore) end
+			local simulatorRestore = if allowSimulator
+				then beginHighResolutionSimulation(iconWidth, iconHeight, computeCrop)
+				else nil
+			if simulatorRestore then
+				usedSimulator = true
+				pushCleanup(simulatorRestore)
+			end
 		end)
 		if not setupOk then
 			runCleanup()
@@ -1114,6 +1127,16 @@ function Capture.create(deps)
 				task.wait(0.05)
 				local whiteBuf = grabCropRegion()
 
+				-- The borrowed high-res simulator can fail to render the background
+				-- swap on some GPUs; bail out so captureTarget retries natively.
+				if usedSimulator and CaptureMath.matteBackgroundLeaked(
+					whiteBuf, blackBuf, gradedBuf, gradedBackgroundBuf,
+					region.readSize.X, region.readSize.Y
+				) then
+					matteLeaked = true
+					return
+				end
+
 				-- Write back into gradedBuf: the extra clean plate replaces the old
 				-- output allocation, so peak full-frame buffer count does not grow.
 				local combined = CaptureMath.reverseBlend(
@@ -1164,6 +1187,9 @@ function Capture.create(deps)
 
 		runCleanup()
 
+		if matteLeaked then
+			return nil, "the high-resolution capture did not remove the background", nil, true
+		end
 		if not ok then
 			return nil, tostring(err)
 		end
@@ -1171,6 +1197,20 @@ function Capture.create(deps)
 			return nil, "no pixel buffer produced"
 		end
 		return capturedBuf, nil, { silhouette = silhouetteInfo }
+	end
+
+	-- Public capture entry (single capture, Batch, agents). A leaked matte under
+	-- the borrowed simulator retries once at native resolution and disables the
+	-- simulator for the session; info.simulatorFallback tells the UI.
+	local function captureTarget(target: Instance, opts: any): (buffer?, string?, any?)
+		local buf, err, info, leaked = captureOnce(target, opts, not simulatorUnreliable)
+		if leaked then
+			simulatorUnreliable = true
+			warn("[PixelForge] Studio's Device Simulator did not render the capture background at high resolution on this PC. Capturing at screen resolution for the rest of this session (make the capture frame bigger for sharper icons).")
+			buf, err, info = captureOnce(target, opts, false)
+			if info then info.simulatorFallback = true end
+		end
+		return buf, err, info
 	end
 
 	-- Re-entrancy guard. captureTarget mutates global scene state (spawns a fog
@@ -1237,6 +1277,7 @@ function Capture.create(deps)
 			fitPadding = state.fitPadding,
 		}
 		local capturedBuf, err, info = captureTarget((model :: any), captureOpts)
+		local simulatorFallback = info ~= nil and info.simulatorFallback == true
 
 		-- Silhouette Fit: teach the live camera what the capture measured so the
 		-- viewport frame matches the icon. When the refinement had to stop short
@@ -1352,7 +1393,14 @@ function Capture.create(deps)
 		uploadButton.TextTransparency = 0
 		captureButton.Text = "Retake"
 		if onCaptureReady then onCaptureReady() end
-		setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
+		if simulatorFallback then
+			setStatus(string.format(
+				"Captured %d×%d at screen resolution: Studio's high-res mode failed on this PC. Make the frame bigger for a sharper icon.",
+				state.iconWidth, state.iconHeight
+			))
+		else
+			setStatus(string.format("Captured %d×%d. Preview ready.", state.iconWidth, state.iconHeight))
+		end
 	end
 
 	-- Wrapper enforcing the guard: a click while capturing is a no-op, and the
