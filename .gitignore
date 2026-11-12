@@ -50,3 +50,20 @@ testlab/testlab.project.json
 # Studio lock files for open places
 *.rbxlx.lock
 *.rbxl.lock
+
+# Video production (see video/README.md): source is tracked, media and builds are not
+video/footage/
+video/audio/
+video/tools/bin/
+video/tools/.obs-websocket.json
+video/tools/.backup/
+video/place/*.project.json
+video/remotion/node_modules/
+video/remotion/out/
+video/remotion/public/footage
+video/remotion/public/audio
+video/remotion/public/icons
+video/remotion/public/stills
+video/remotion/public/agent
+video/.venv/
+video/tools/.next-shot
