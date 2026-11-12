@@ -476,6 +476,51 @@ function CaptureMath.reverseBlend(
 	return out
 end
 
+-- Sanity check for the matte pair. Pixels where the graded pass equals the
+-- subject-hidden clean plate are background, and a working fog/backstop makes
+-- the white and black passes differ there (alpha ~0). When the renderer did
+-- not pick up the background swap (seen with Studio's Device Simulator at high
+-- resolution on some Windows GPUs: "Error creating texture: 80070057"), the
+-- passes are identical and that background comes out fully opaque sky. Returns
+-- true only when most known background is opaque; too little known background
+-- (subject fills the frame, exposure shift) answers false.
+local LEAK_PLATE_TOLERANCE = 3
+local LEAK_MIN_BACKGROUND_FRACTION = 0.02
+local LEAK_OPAQUE_FRACTION = 0.5
+
+function CaptureMath.matteBackgroundLeaked(
+	whiteBuf: buffer,
+	blackBuf: buffer,
+	colorBuf: buffer,
+	backgroundBuf: buffer,
+	width: number,
+	height: number
+): boolean
+	local readu8 = buffer.readu8
+	local n = width * height
+	local stride = math.max(1, math.floor(n / 65536))
+	local samples, background, opaque = 0, 0, 0
+	for i = 0, n - 1, stride do
+		local o = i * 4
+		samples += 1
+		if math.abs(readu8(colorBuf, o) - readu8(backgroundBuf, o)) <= LEAK_PLATE_TOLERANCE
+			and math.abs(readu8(colorBuf, o + 1) - readu8(backgroundBuf, o + 1)) <= LEAK_PLATE_TOLERANCE
+			and math.abs(readu8(colorBuf, o + 2) - readu8(backgroundBuf, o + 2)) <= LEAK_PLATE_TOLERANCE then
+			background += 1
+			-- Same test as reverseBlend's SNAP_HI: every channel within ~5/255.
+			if readu8(whiteBuf, o) - readu8(blackBuf, o) <= 5
+				and readu8(whiteBuf, o + 1) - readu8(blackBuf, o + 1) <= 5
+				and readu8(whiteBuf, o + 2) - readu8(blackBuf, o + 2) <= 5 then
+				opaque += 1
+			end
+		end
+	end
+	if background < 64 or background < samples * LEAK_MIN_BACKGROUND_FRACTION then
+		return false
+	end
+	return opaque >= background * LEAK_OPAQUE_FRACTION
+end
+
 -- Alpha bleed (a.k.a. edge padding / dilation): fill the RGB of EVERY
 -- transparent pixel with the color of a nearby reliable visible pixel, leaving the
 -- alpha channel untouched. reverseBlend zeroes transparent pixels to black;
