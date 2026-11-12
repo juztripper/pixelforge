@@ -11,8 +11,11 @@
 //   node tools/publish-store.mjs check            read-only: cookie works, asset is ours
 //   node tools/publish-store.mjs publish [file]   upload a new version (asks first)
 //
-// One-time setup (macOS; prompts for the value so it never hits shell history):
-//   security add-generic-password -a "$USER" -s pixelforge-store-cookie -w
+// One-time setup (macOS): copy the cookie value, then run the line below. It
+// reads the clipboard, so the cookie never hits the screen or shell history
+// (the interactive -w prompt silently rejects values this long). Then clear
+// the clipboard with: pbcopy </dev/null
+//   security add-generic-password -U -a "$USER" -s pixelforge-store-cookie -w "$(pbpaste)"
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
@@ -49,7 +52,7 @@ function readCookie() {
 	raw = raw.trim();
 	if (!raw) {
 		fail(
-			`No cookie found. Store it once in the Keychain:\n  security add-generic-password -a "$USER" -s ${KEYCHAIN_SERVICE} -w\n` +
+			`No cookie found. Copy your .ROBLOSECURITY value, then store it once in the Keychain:\n  security add-generic-password -U -a "$USER" -s ${KEYCHAIN_SERVICE} -w "$(pbpaste)"\n  pbcopy </dev/null\n` +
 				"(or set PIXELFORGE_ROBLOSECURITY in this shell only)."
 		);
 	}
