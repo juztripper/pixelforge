@@ -49,6 +49,16 @@ function CaptureAppearance.apply(target: Instance, opts: any?): () -> ()
 		return true
 	end
 
+	-- Non-target emitters only: also stop emission and drop the particles that
+	-- already exist. A user on 2.7.2 still got a neighbour's particles in the
+	-- icon with the transparency modifier alone. Edit-mode particles simply
+	-- re-emit once Enabled is restored.
+	local function silenceEmitter(obj: Instance)
+		if not obj:IsA("ParticleEmitter") then return end
+		set(obj, "Enabled", false)
+		pcall(function() (obj :: any):Clear() end)
+	end
+
 	local function hideRenderer(obj: Instance)
 		-- LocalTransparencyModifier hides particles that already exist as well as
 		-- future emission, without clearing or rewriting the authored curve.
@@ -76,6 +86,7 @@ function CaptureAppearance.apply(target: Instance, opts: any?): () -> ()
 				or (particleMode == "Hidden" and PARTICLE_CLASSES[descendant.ClassName])
 			then
 				hideRenderer(descendant)
+				if not belongsToTarget then silenceEmitter(descendant) end
 			elseif particleMode == "Upright sprites" and descendant:IsA("ParticleEmitter") then
 				-- This changes only billboard orientation. It deliberately does
 				-- not claim to redirect particle travel, which remains authored.

@@ -39,12 +39,18 @@ type GeometrySnapshot = { restorations: { { obj: any, prop: string, value: any }
 
 local function neutralizeLighting(): LightingSnapshot
 	local snap: LightingSnapshot = { effects = {} }
-	for _, child in Lighting:GetChildren() do
-		if DISABLE_EFFECT_CLASSES[child.ClassName] then
-			table.insert(snap.effects, { effect = child, enabled = (child :: any).Enabled })
-			;(child :: any).Enabled = false
+	local function visit(parent: Instance?)
+		if not parent then return end
+		for _, child in parent:GetChildren() do
+			if DISABLE_EFFECT_CLASSES[child.ClassName] then
+				table.insert(snap.effects, { effect = child, enabled = (child :: any).Enabled })
+				;(child :: any).Enabled = false
+			end
 		end
 	end
+	visit(Lighting)
+	-- Post effects parented to the camera render exactly like Lighting's.
+	visit(Workspace.CurrentCamera)
 	return snap
 end
 
@@ -298,6 +304,19 @@ local function hideOtherGeometry(model: Model, backdrop: Part, modelBoundingSphe
 				record(descendant, "Visible")
 				;(descendant :: any).Visible = false
 			end
+		elseif descendant:IsA("BasePart") then
+			-- Neon glows through the engine's own bloom, so a Neon part BEYOND
+			-- the radius above (which only fog would cover, and Atmosphere
+			-- switches legacy fog off) still spills white onto the subject's
+			-- edges in the colour pass. Hide every non-target one, any distance.
+			if (descendant :: any).Material == Enum.Material.Neon
+				and (descendant :: any).Transparency < 1
+				and descendant ~= backdrop
+				and descendant ~= model
+				and not descendant:IsDescendantOf(model) then
+				record(descendant, "Transparency")
+				;(descendant :: any).Transparency = 1
+			end
 		end
 	end
 
@@ -316,6 +335,30 @@ local function restoreGeometry(snap: GeometrySnapshot)
 	for _, r in snap.restorations do
 		pcall(function() (r.obj :: any)[r.prop] = r.value end)
 	end
+end
+
+-- Neon parts glow on their own (the engine blooms them even with every
+-- BloomEffect disabled), so in the black/white matte pair that glow reads as a
+-- soft partial-alpha ring around the part: a tinted halo, and outlines that
+-- trace the ring instead of the model. Swap the subject's Neon to SmoothPlastic
+-- for the matte pair only. The silhouette is identical and the final colour
+-- still comes from the graded pass, where the part is still Neon.
+local function flattenSubjectNeon(target: Instance): GeometrySnapshot
+	local snap: GeometrySnapshot = { restorations = {} }
+	local function visit(obj: Instance)
+		if not obj:IsA("BasePart") then return end
+		local okRead, material = pcall(function() return (obj :: any).Material end)
+		if not okRead or material ~= Enum.Material.Neon then return end
+		local okSet = pcall(function() (obj :: any).Material = Enum.Material.SmoothPlastic end)
+		if okSet then
+			table.insert(snap.restorations, { obj = obj, prop = "Material", value = material })
+		end
+	end
+	visit(target)
+	for _, descendant in target:GetDescendants() do
+		visit(descendant)
+	end
+	return snap
 end
 
 -- Hide only the SUBJECT'S rendered pixels long enough to capture a graded
@@ -1120,6 +1163,10 @@ function Capture.create(deps)
 				retroRestore = applyRetroLighting()
 				pushCleanup(function()
 					if retroRestore then retroRestore(); retroRestore = nil end
+				end)
+				local neonSnap: GeometrySnapshot? = flattenSubjectNeon(target)
+				pushCleanup(function()
+					if neonSnap then restoreGeometry(neonSnap); neonSnap = nil end
 				end)
 				task.wait(0.1)
 				local blackBuf = grabCropRegion()

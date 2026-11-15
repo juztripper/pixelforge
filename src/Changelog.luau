@@ -7,7 +7,7 @@
 
 local Changelog = {}
 
-Changelog.VERSION = "2.7.2"
+Changelog.VERSION = "2.7.3"
 
 export type Entry = {
 	version: string,
@@ -16,6 +16,15 @@ export type Entry = {
 }
 
 Changelog.ENTRIES = {
+	{
+		version = "2.7.3",
+		date = "2026-11-15",
+		changes = {
+			"Neon models: fixed the soft tinted ring around Neon parts, which also pushed the outline away from the model and made a black stroke look blue. The edge now follows the solid part.",
+			"Fixed a white rim on the model when a Neon part sat somewhere behind it. Neon parts that are not part of your model are now hidden for the capture at any distance.",
+			"Particles from other models no longer land in the icon: nearby emitters are now switched off and cleared for the capture, then restored.",
+		},
+	},
 	{
 		version = "2.7.2",
 		date = "2026-11-12",
